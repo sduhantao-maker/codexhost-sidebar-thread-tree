@@ -232,7 +232,8 @@ export interface SidebarThreadTreeHandlers {
    * The Thread's own Desktop row when Desktop has it mounted, even hidden. Rows codexhost draws
    * hand Desktop's row actions (pin, rename, archive) to it, so they act as Desktop's own do.
    */
-  native(threadId: string): HTMLElement | null;
+  native(threadId: string, source?:Element): HTMLElement | null;
+  canOpenHeaderMenu?(threadId: string): boolean;
   /**
    * Opens Desktop's own menu of a Thread that has no Desktop row, such as a delegated Thread
    * started in a folder that is not a project: the menu Desktop shows for the open Thread.
@@ -372,11 +373,11 @@ function menuButton(ownerDocument: Document, label: string): HTMLButtonElement {
  * Thread's native row, with its label and icon, so the row offers what a native row offers. A
  * Thread Desktop has no row for gets one button instead, which opens Desktop's own menu of it.
  */
-function syncActions(row: HTMLElement, native: HTMLElement | null, menuLabel: string): void {
+function syncActions(row: HTMLElement, native: HTMLElement | null, menuLabel: string, allowHeaderMenu = true): void {
   const actions = native ? nativeActions(native) : [];
   let box = row.querySelector<HTMLElement>(`:scope > .${SIDEBAR_TREE_ACTIONS_CLASS}`);
   // A Desktop row without actions, such as one whose actions Desktop disabled, offers none.
-  if (native && actions.length === 0) {
+  if ((native || !allowHeaderMenu) && actions.length === 0) {
     box?.remove();
     return;
   }
@@ -1251,8 +1252,9 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
     if (!found || !labels || !found.row.hasAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE)) return;
     syncActions(
       found.row,
-      currentHandlers.get(container)?.native(found.threadId) ?? null,
+      currentHandlers.get(container)?.native(found.threadId,found.row) ?? null,
       labels.actions,
+      currentHandlers.get(container)?.canOpenHeaderMenu?.(found.threadId),
     );
   };
   container.addEventListener("mouseover", offerActions, { signal });
@@ -1267,7 +1269,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       const found = rowOf(event.target);
       if (!found) return;
       const handlers = currentHandlers.get(container);
-      const native = handlers?.native(found.threadId);
+      const native = handlers?.native(found.threadId,found.row);
       if (native) replay(native, "contextmenu", event);
       else handlers?.menu(found.threadId, found.row);
     },
@@ -1288,7 +1290,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
       if (!row || !threadId || row.getAttribute("aria-current") !== "page") return;
       const title = currentHandlers
         .get(container)
-        ?.native(threadId)
+        ?.native(threadId,container)
         ?.querySelector(NATIVE_TITLE_SELECTOR);
       if (title) replay(title, "dblclick", event);
     },
@@ -1324,7 +1326,7 @@ function wireContainer(container: HTMLElement, signal: AbortSignal): void {
         );
         if (threadId)
           pressNativeAction(
-            handlers.native(threadId),
+            handlers.native(threadId,container),
             action.getAttribute(SIDEBAR_TREE_ACTION_ATTRIBUTE) ?? "",
           );
         return;

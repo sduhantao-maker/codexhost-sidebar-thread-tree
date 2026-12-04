@@ -43,6 +43,103 @@ import {
 } from "../src/sidebar-tree.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
 
+it("does not repeat a visible project tree on a recent child's native row", () => {
+  const h = createHarness();
+  const project = document.createElement("div"),
+    recent = document.createElement("div");
+  project.setAttribute("data-app-action-sidebar-project-list-id", "example-project");
+  recent.setAttribute("data-sidebar-project-container-id", "chats");
+  recent.setAttribute("data-app-action-sidebar-section", "");
+  recent.setAttribute("data-app-action-sidebar-section-heading", "Recents");
+  document.body.append(project, recent);
+  const parent = makeListRow(project, "p", "Parent"),
+    child = makeListRow(recent, "c", "Child");
+  h.setRows([child.row, parent.row]);
+  const show = (status: "idle" | "running") =>
+    h.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, status, "Child") },
+    });
+  show("idle");
+  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  must(
+    parent.item.querySelector<HTMLButtonElement>("[data-codexhost-sidebar-tree-toggle]"),
+  ).click();
+  expect(parent.item.querySelector(".cxh-tree-children")?.textContent).toContain("Child");
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  show("running");
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  show("idle");
+  h.setRows([child.row]);
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  h.dispose();
+  expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+});
+
+it("updates real SSH parent rows when remote delegations arrive, finish, disappear or reconnect", () => {
+  const hostId = "remote-ssh-discovered:example";
+  const parent = "00000000-0000-4000-8000-000000000001";
+  const child = "00000000-0000-4000-8000-000000000002";
+  const callbacks = new Map<string, (s: ThreadTreeSnapshot | null) => void>();
+  const stop = vi.fn();
+  const h = createHarness(
+    {},
+    {
+      watchHostTree(host, cb) {
+        callbacks.set(host, cb);
+        return stop;
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const row = (id: string, host = hostId) => {
+    const r = makeListRow(list, id, id, { hostId: host, isLocal: false });
+    r.row.element.setAttribute("data-app-action-sidebar-thread-id", "local:" + id);
+    r.row.element.setAttribute("data-app-action-sidebar-thread-host-id", host);
+    return r;
+  };
+  const p = row(parent),
+    c = row(child),
+    other = row(child, "remote-ssh-discovered:other");
+  h.setRows([c.row, p.row, other.row]);
+  const emit = must(callbacks.get(hostId));
+  const tree = (status: "running" | "idle", linked = true) =>
+    threadTreeSnapshotSchema.parse({
+      revision: 1,
+      truncated: false,
+      parents: linked ? { [child]: parent } : {},
+      nodes: {
+        [parent]: makeNode(CODEX, "idle", "Parent"),
+        [child]: makeNode(CODEX, status, "Child"),
+      },
+    });
+  const hidden = () => c.item.hasAttribute("data-cx-sidebar-thread-tree-hidden");
+  emit(tree("idle", false));
+  expect(hidden()).toBe(false);
+  c.row.element.setAttribute("aria-busy","true");
+  emit(tree("running"));
+  expect(hidden()).toBe(false);
+  expect(p.row.element.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).not.toBeNull();
+  c.row.element.removeAttribute("aria-busy");
+  emit(tree("idle"));
+  expect(hidden()).toBe(true);
+  expect(other.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  emit(null);
+  expect(hidden()).toBe(false);
+  emit(tree("idle"));
+  expect(hidden()).toBe(true);
+  emit(tree("idle", false));
+  expect(hidden()).toBe(false);
+  h.setRows([]);
+  emit(tree("idle"));
+  expect(hidden()).toBe(false);
+  expect(stop).toHaveBeenCalledTimes(2);
+});
 const PI = harnessIdSchema.parse("pi");
 const CODEX = harnessIdSchema.parse("codex");
 
@@ -62,6 +159,7 @@ afterEach(() => {
 
 /** A subscription to the host's `watchUnread`, as codexhost 0.31.0 and later offer it. */
 interface UnreadSubscription {
+  host: string;
   ids: string[];
   deliver(snapshot: DesktopThreadUnreadSnapshot): void;
   stopped: boolean;
@@ -72,7 +170,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
-  host: { watchUnread?: boolean; storage?: DesktopExtensionStorageApi } = {},
+  host: { omitScopedCapability?: boolean; unreadThrows?: boolean; watchUnread?: boolean; storage?: DesktopExtensionStorageApi; watchHostTree?: DesktopExtensionApiV1["threads"]["watchHostTree"] } = {},
 ) {
   const abort = new AbortController();
   const teardowns = new Set<() => void>();
@@ -86,6 +184,7 @@ function createHarness(
   const api: DesktopExtensionApiV1 = {
     id: "sidebar-thread-tree",
     apiVersion: 1,
+    ...(host.watchHostTree && !host.omitScopedCapability ? { capabilities: { hostScopedThreads: true as const } } : {}),
     signal: abort.signal,
     sidebar: {
       observeRows(cb) {
@@ -96,6 +195,7 @@ function createHarness(
       },
     },
     threads: {
+      ...(host.watchHostTree ? {watchHostTree:host.watchHostTree} : {}),
       watchTree(cb) {
         onTree = cb;
         return () => {
@@ -104,15 +204,18 @@ function createHarness(
       },
       ...(host.watchUnread
         ? {
-            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void) {
+            watchUnread(threadIds: readonly string[], cb: (s: DesktopThreadUnreadSnapshot) => void, options?: {hostId?:string}) {
+              if(host.unreadThrows) throw new Error("optional unread unavailable");
+              let last:DesktopThreadUnreadSnapshot | undefined;
               const subscription: UnreadSubscription = {
                 ids: [...threadIds],
-                deliver: cb,
+                host: options?.hostId ?? "local",
+                deliver(values) {if(subscription.stopped || last && threadIds.every(id=>last?.[id]===values[id]))return;last=values;cb(values);},
                 stopped: false,
               };
               unreadSubscriptions.push(subscription);
               // codexhost reports every Thread as unknown at once, then the native state.
-              cb(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
+              subscription.deliver(Object.freeze(Object.fromEntries(threadIds.map((id) => [id, null]))));
               return () => {
                 subscription.stopped = true;
               };
@@ -848,6 +951,29 @@ describe("sidebar-thread-tree DOM behavior", () => {
     // The open Thread's drawn row is marked as the open one, as Desktop marks its own rows.
     const row = parent.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child-1"]`);
     expect(row?.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("uses the active page's Composer and header when a background page still has layout", async () => {
+    const { harness, drawn } = expandedChild({ childMounted: false });
+    const page = (id: string, active: boolean) => {
+      const view = mainView(id);
+      const shell = document.createElement("section");
+      shell.setAttribute("data-app-shell-active-page", String(active));
+      shell.append(must(view.trigger.parentElement), view.composer);
+      document.body.append(shell);
+      for (const element of [view.composer, view.trigger]) {
+        Object.defineProperty(element, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+      }
+      return { shell, ...view };
+    };
+    const background = page("parent", false);
+    const current = page("child-1", true);
+    const press = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    must(drawn.querySelector(".cxh-tree-title")).dispatchEvent(press);
+    await settle();
+    expect(harness.openThread).not.toHaveBeenCalled();
+    expect(current.keys).toEqual([{ key: "ArrowDown", openThread: "child-1" }]);
+    expect(background.keys).toEqual([]);
   });
 
   it("never opens the menu while the main view shows another Thread", async () => {
@@ -5397,4 +5523,275 @@ describe("the open Thread's tree on Desktop", () => {
       }
     });
   });
+});
+
+it("updates active highlights when retained pages switch without changing their Composer nodes", async () => {
+  const h = createHarness();
+  const shell = (id: string, active: boolean) => {
+    const page = document.createElement("section");
+    page.setAttribute("data-app-shell-active-page", String(active));
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", id);
+    Object.defineProperty(composer, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 32)] });
+    page.append(composer);
+    document.body.append(page);
+    return page;
+  };
+  const one = shell("child-a", true);
+  const two = shell("child-b", false);
+  const list = document.createElement("div");
+  document.body.append(list);
+  const parent = makeListRow(list, "parent", "Parent");
+  h.setRows([parent.row]);
+  h.setTree({
+    revision: 1, truncated: false,
+    parents: { "child-a": "parent", "child-b": "parent" },
+    nodes: {
+      parent: makeNode(CODEX, "idle", "Parent"),
+      "child-a": makeNode(PI, "idle", "Child A"),
+      "child-b": makeNode(PI, "idle", "Child B"),
+    },
+  });
+  const active = () =>
+    parent.item.querySelector('[aria-current="page"]')?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE);
+  expect(active()).toBe("child-a");
+  one.setAttribute("data-app-shell-active-page", "false");
+  two.setAttribute("data-app-shell-active-page", "true");
+  await vi.waitFor(() => expect(active()).toBe("child-b"));
+  two.setAttribute("inert", "");
+  await vi.waitFor(() => expect(active()).toBeUndefined());
+  two.removeAttribute("inert");
+  await vi.waitFor(() => expect(active()).toBe("child-b"));
+});
+
+it.each(["none", "local row", "local tree", "other SSH row"] as const)(
+  "highlights and reveals an unmounted SSH child only with unique ownership (%s)",
+  (collision) => {
+    const host = "remote-ssh-codex-managed:focus";
+    let receive!: (tree: ThreadTreeSnapshot | null) => void;
+    const h = createHarness({}, {
+      watchHostTree(id, callback) {
+        if (id === host) receive = callback;
+        return () => {};
+      },
+    });
+    const list = document.createElement("div");
+    const portal = document.createElement("div");
+    portal.setAttribute("data-above-composer-conversation-id", "child");
+    document.body.append(list, portal);
+    const parent = makeListRow(list, "parent", "Parent", { hostId: host, isLocal: false });
+    parent.row.element.dataset.appActionSidebarThreadHostId = host;
+    parent.row.element.dataset.appActionSidebarThreadId = "local:parent";
+    const rows = [parent.row];
+    if (collision === "local row") rows.push(makeListRow(list, "child", "Local").row);
+    if (collision === "other SSH row")
+      rows.push(makeListRow(list, "child", "Other SSH", { hostId: "remote-ssh:other", isLocal: false }).row);
+    h.setRows(rows);
+    if (collision === "local tree") {
+      h.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { child: "local-parent" },
+        nodes: { "local-parent": makeNode(CODEX, "idle", "Local parent"), child: makeNode(PI, "idle", "Local child") },
+      });
+    }
+    receive(threadTreeSnapshotSchema.parse({
+      revision: 1, truncated: false, parents: { child: "parent" },
+      nodes: { parent: makeNode(CODEX, "idle", "Parent"), child: makeNode(PI, "idle", "Child") },
+    }));
+    const toggle = must(parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`));
+    expect(toggle.getAttribute("aria-expanded")).toBe(collision === "none" ? "true" : "false");
+    if (collision !== "none") toggle.click();
+    const child = must(parent.item.querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
+    expect(child.getAttribute("aria-current")).toBe(collision === "none" ? "page" : null);
+  },
+);
+
+it("opens unmounted SSH children on the owning Host and reports isolated unread marks and icons", async () => {
+  const hosts = ["remote-ssh:one", "remote-ssh-codex-managed:two"];
+  const callbacks = new Map<string, (tree: ThreadTreeSnapshot | null) => void>();
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      watchHostTree(host, fn) {
+        callbacks.set(host, fn);
+        return () => {};
+      },
+    },
+  );
+  const roots = hosts.map((host) => {
+    const list = document.createElement("div");
+    document.body.append(list);
+    const p = makeListRow(list, "parent", "Parent", {
+      hostId: host,
+      isLocal: false,
+      agentIcon: "pi",
+    });
+    p.row.element.dataset.appActionSidebarThreadHostId = host;
+    p.row.element.dataset.appActionSidebarThreadId = "local:parent";
+    p.icon.querySelector("img")!.src = "https://example.invalid/" + encodeURIComponent(host);
+    return p;
+  });
+  h.setRows(roots.map((p) => p.row));
+  const tree = threadTreeSnapshotSchema.parse({
+    revision: 1,
+    truncated: false,
+    parents: { child: "parent" },
+    nodes: {
+      parent: makeNode(PI, "idle", "Parent"),
+      child: makeNode(PI, "idle", "Child"),
+    },
+  });
+  for (const cb of callbacks.values()) cb(tree);
+  const [one, two] = roots;
+  const [first, second] = hosts;
+  const portal=document.createElement("div");
+  portal.setAttribute("data-above-composer-conversation-id","child");
+  document.body.append(portal);
+  h.setRows(roots.map(p=>p.row));
+  expect(roots.every(p=>p.item.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`))).toBe(true);
+  const sub = must(h.unreadSubscriptions.find((s) => s.host === second));
+  sub.deliver({ child: true, parent: false });
+  await settle();
+  expect(one!.item.querySelector(".cxh-tree-summary")?.textContent).not.toMatch(/unread/i);
+  expect(two!.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
+  for (const [index, root] of roots.entries()) {
+    must(root.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).click();
+    const child = must(root.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}]`));
+    expect(child.getAttribute("aria-disabled")).not.toBe("true");
+    expect(child.getAttribute("aria-current")).toBeNull();
+    expect(child.querySelector("img")?.getAttribute("src")).toBe(
+      "https://example.invalid/" + encodeURIComponent(hosts[index]!),
+    );
+    child.click();
+    expect(h.openThread).toHaveBeenLastCalledWith("child", { hostId: hosts[index] });
+  }
+  callbacks.get(second!)!(null);
+  expect(sub.stopped).toBe(true);
+  sub.deliver({ child: true });
+  await settle();
+  expect(two!.item.querySelector(".cxh-tree-summary")).toBeNull();
+  expect(callbacks.has(first!)).toBe(true);
+});
+
+it("keeps remote rows flat on an older Host even when obsolete settings remain", async () => {
+  const watchHostTree = vi.fn(() => () => {});
+  const h = createHarness(
+    {},
+    {
+      omitScopedCapability: true,
+      watchHostTree,
+      storage: {
+        get: async () => ({ sshHistory: '{"hostId":"remote-ssh:old"}' }),
+        set: async (v) => v,
+        onChange: () => () => {},
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const child = makeListRow(list, "child", "Child", { isLocal: false, hostId: "remote-ssh:old" });
+  h.setRows([child.row]);
+  h.setTree({ revision: 1, truncated: false, parents: {}, nodes: {} });
+  await settle();
+  expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  expect(watchHostTree).not.toHaveBeenCalled();
+  expect(h.openThread).not.toHaveBeenCalled();
+});
+
+it("draws reachable SSH grandchildren newest-first even when unread subscriptions fail", () => {
+  const host = "remote-ssh:example";
+  let publish!: (tree: ThreadTreeSnapshot | null) => void;
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      unreadThrows: true,
+      watchHostTree(_host, cb) {
+        publish = cb;
+        return () => {};
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const parent = makeListRow(list, "root", "Root", { hostId: host, isLocal: false });
+  parent.row.element.dataset.appActionSidebarThreadHostId = host;
+  parent.row.element.dataset.appActionSidebarThreadId = "local:root";
+  h.setRows([parent.row]);
+  publish(
+    threadTreeSnapshotSchema.parse({
+      revision: 1,
+      truncated: false,
+      parents: { middle: "root", a: "middle", z: "middle" },
+      delegations: { a: { createdAtMs: 1 }, z: { createdAtMs: 2 } },
+      nodes: {
+        root: makeNode(CODEX, "idle", "Root"),
+        middle: makeNode(CODEX, "idle", "Middle"),
+        a: makeNode(CODEX, "idle", "Older"),
+        z: makeNode(CODEX, "waiting", "Newer"),
+      },
+    }),
+  );
+  must(parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`)).click();
+  must(
+    parent.item.querySelector<HTMLButtonElement>(
+      `.cxh-tree-children [${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`,
+    ),
+  ).click();
+  expect(
+    [...parent.item.querySelectorAll(".cxh-tree-children .cxh-tree-title")].map(
+      (n) => n.textContent,
+    ),
+  ).toEqual(["Middle", "Newer", "Older"]);
+});
+
+it("keeps known unread markers while replacing the projected set, then accepts invalidation", async () => {
+  const host = "remote-ssh:example";
+  let publish!: (s: ThreadTreeSnapshot | null) => void;
+  const h = createHarness(
+    {},
+    {
+      watchUnread: true,
+      watchHostTree(_host, cb) {
+        publish = cb;
+        return () => {};
+      },
+    },
+  );
+  const list = document.createElement("div");
+  document.body.append(list);
+  const r = makeListRow(list, "root", "Root", { hostId: host, isLocal: false });
+  r.row.element.dataset.appActionSidebarThreadHostId = host;
+  r.row.element.dataset.appActionSidebarThreadId = "root";
+  h.setRows([r.row]);
+  const emit = (ids: string[]) =>
+    publish(
+      threadTreeSnapshotSchema.parse({
+        revision: 1,
+        truncated: false,
+        parents: { ...Object.fromEntries(ids.map((id) => [id, "root"])), orphan: "unmounted" },
+        nodes: Object.fromEntries(
+          ["root", "orphan", "unmounted", ...ids].map((id) => [id, makeNode(CODEX, "idle", id)]),
+        ),
+      }),
+    );
+  emit(["a"]);
+  const first = must(h.unreadSubscriptions.at(-1));
+  expect(first.ids.sort()).toEqual(["a", "root"]);
+  first.deliver({ a: true, root: false });
+  await settle();
+  emit(["a", "b"]);
+  expect(first.stopped).toBe(false);
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
+  const second = must(h.unreadSubscriptions.at(-1)); // A real Host de-duplicates its initial all-null reply. Only the old reporting
+  // subscription signals the transition from unread to unknown at an account switch.
+  first.deliver({ a: null, root: null });
+  await settle();
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).not.toMatch(/unread/i);
+  second.deliver({ a: false, b: true, root: false });
+  await settle();
+  expect(first.stopped).toBe(true);
+  expect(r.item.querySelector(".cxh-tree-summary")?.textContent).toMatch(/unread/i);
 });

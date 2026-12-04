@@ -1,8 +1,16 @@
+import {createUnreadTracker} from "./unread-tracker.js";
+import {
+  liveHistory,
+  historyKey,
+  isHistoryKey,
+  matchesHistoryRow,
+  projectHistory,
+  type History,
+} from "./ssh-tree.js";
 import type {
   DesktopExtensionApiV1,
   DesktopExtensionStorageApi,
   DesktopSidebarRow,
-  DesktopThreadUnreadSnapshot,
   ThreadTreeNode,
   ThreadTreeSnapshot,
   ThreadTreeStatus,
@@ -64,8 +72,7 @@ import {
  * The parent relation, context handoffs and Thread states come from `api.threads.watchTree`, and
  * mounted sidebar rows come from `api.sidebar.observeRows`. codexhost before 0.29.0 reports no
  * handoffs, and the tree then shows delegations only. Desktop's unread marks come from
- * `api.threads.watchUnread`; on a host without it the tree shows none. Rows of other Hosts are
- * untouched.
+ * `api.threads.watchUnread`; on a host without it the tree shows none. SSH rows subscribe to their connected Host when the Desktop provides that capability.
  */
 
 const SIDEBAR_SELECTOR = "[data-app-action-sidebar-scroll]";
@@ -74,6 +81,10 @@ const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
 const TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
 /** Desktop marks the Composer of the open Thread with its id. */
 const COMPOSER_THREAD_ATTRIBUTE = "data-above-composer-conversation-id";
+const COMPOSER_SELECTOR = `[${COMPOSER_THREAD_ATTRIBUTE}]`;
+const VIEW_STATE_ATTRIBUTES = ["data-app-shell-active-page", "inert", "aria-hidden", "hidden"];
+const INACTIVE_VIEW_SELECTOR =
+  '[data-app-shell-active-page="false"], [inert], [aria-hidden="true"], [hidden]';
 /** Nodes whose arrival or removal changes what the tree shows. */
 const WATCHED_SELECTOR = `${SIDEBAR_SELECTOR}, [${COMPOSER_THREAD_ATTRIBUTE}]`;
 /**
@@ -195,9 +206,10 @@ function collectSampledIcons(rows: readonly DesktopSidebarRow[]): Map<string, El
     const host = row.element.querySelector<HTMLElement>(`[${AGENT_ICON_ATTRIBUTE}]`);
     if (!host) continue;
     const harnessId = host.getAttribute(AGENT_ICON_ATTRIBUTE);
-    if (!harnessId || icons.has(harnessId)) continue;
+    const key = JSON.stringify([row.hostId, harnessId]);
+    if (!harnessId || icons.has(key)) continue;
     const graphic = host.querySelector(":scope > img, :scope > svg");
-    if (graphic) icons.set(harnessId, graphic);
+    if (graphic) icons.set(key, graphic);
   }
   return icons;
 }
@@ -221,15 +233,62 @@ interface MountedRow {
   threadId: string;
 }
 
-/** One `api.threads.watchUnread` subscription. */
-interface UnreadWatch {
-  stop: () => void;
-}
-
-function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
-  if (left.size !== right.size) return false;
-  for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
-  return true;
+/** A recent child can serve as a virtual parent only when the project is not already showing that tree. */
+function preferProjectTree(
+  rows: readonly (MountedRow & SidebarThreadTreeRowInput & { renderable: boolean })[],
+  plans: Map<string, SidebarThreadTreeRowPlan>,
+  nodes: Readonly<Record<string, ThreadTreeNode>>,
+  focus: Element | null,
+): void {
+  const projectChildren = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (
+      plan?.kind !== "root" ||
+      plan.handoff?.length ||
+      !row.renderable ||
+      !row.element.closest("[data-app-action-sidebar-project-list-id]") ||
+      row.element.closest('[hidden],[inert],[aria-hidden="true"]')
+    )
+      continue;
+    let children = projectChildren.get(plan.tree.threadId);
+    if (!children) projectChildren.set(plan.tree.threadId, (children = new Set()));
+    for (const node of plan.tree.nodes) children.add(node.threadId);
+  }
+  if (!projectChildren.size) return;
+  const duplicates = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (
+      plan?.kind !== "virtual" ||
+      plan.handoff?.length ||
+      row.element.closest("[data-app-action-sidebar-project-list-id]") ||
+      row.element
+        .closest("[data-sidebar-project-container-id]")
+        ?.getAttribute("data-sidebar-project-container-id") !== "chats"
+    )
+      continue;
+    const drawn = projectChildren.get(plan.tree.threadId);
+    if (drawn) duplicates.set(row.list + ":" + plan.tree.threadId, drawn);
+  }
+  if (!duplicates.size) return;
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (plan?.kind !== "virtual" && plan?.kind !== "hidden") continue;
+    const rootId = plan.kind === "virtual" ? plan.tree.threadId : plan.rootId;
+    const drawn = duplicates.get(row.list + ":" + rootId);
+    if (!drawn) continue;
+    const hide =
+      row.renderable &&
+      drawn.has(row.threadId) &&
+      nodes[row.threadId]?.status === "idle" &&
+      !row.element.contains(focus) &&
+      !row.element.matches(
+        '[aria-busy="true"],[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"],[data-app-action-sidebar-thread-pinned="true"]',
+      ) &&
+      !row.element.querySelector('[aria-busy="true"],[role="progressbar"]');
+    plans.set(row.key, hide ? { kind: "hidden", rootId } : PLAIN);
+  }
 }
 
 export function activate(
@@ -251,6 +310,102 @@ export function activate(
   const isRowListVisible = options.isRowListVisible ?? defaultIsRowListVisible;
 
   let disposed = false;
+  interface RemoteWatch {
+    stop: () => void;
+    tree: History | null;
+    unread: ReadonlyMap<string, boolean>;
+    tracker: ReturnType<typeof createUnreadTracker>;
+  }
+  let remoteObserver: MutationObserver | undefined;
+  function newRemoteWatch(host: string): RemoteWatch {
+    const entry: RemoteWatch = {
+      stop: () => {},
+      tree: null,
+      unread: new Map(),
+      tracker: createUnreadTracker(
+        api.threads.watchUnread
+          ? (ids, cb) => api.threads.watchUnread!(ids, cb, { hostId: host })
+          : undefined,
+        (values) => {
+          if (remoteWatches.get(host) === entry && !disposed) {
+            entry.unread = values;
+            scheduleApply();
+          }
+        },
+      ),
+    };
+    return entry;
+  }
+  const historyIds = new Map<string, { host: string; id: string }>();
+  const remoteWatches = new Map<string, RemoteWatch>();
+  function reconcileRemoteRows(rows: readonly DesktopSidebarRow[]) {
+    const watch = api.threads.watchHostTree;
+    if (!api.capabilities?.hostScopedThreads || !watch) return;
+    const hosts = new Set(
+      rows.flatMap((row) =>
+        row.hostId?.startsWith("remote-ssh") && row.isConnected() ? [row.hostId] : [],
+      ),
+    );
+    for (const [host, entry] of remoteWatches)
+      if (!hosts.has(host)) {
+        remoteWatches.delete(host);
+        entry.tracker.clear();
+        entry.stop();
+      }
+    if (hosts.size && !remoteObserver && view.MutationObserver) {
+      remoteObserver = new view.MutationObserver((changes) => {
+        if (changes.some(({ target }) => target instanceof view.Element && hostsInSidebar(target)))
+          scheduleApply();
+      });
+      remoteObserver.observe(root.documentElement, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          "aria-busy",
+          "data-app-action-sidebar-thread-host-id",
+          "data-app-action-sidebar-thread-id",
+          "data-app-action-sidebar-thread-selected",
+          "data-app-action-sidebar-thread-pinned",
+        ],
+      });
+    } else if (!hosts.size && remoteObserver) {
+      remoteObserver.disconnect();
+      remoteObserver = undefined;
+    }
+    function hostsInSidebar(el: Element) {
+      const row = el.closest("[data-app-action-sidebar-thread-row]");
+      return (
+        !!row &&
+        (remoteWatches.has(row.getAttribute("data-app-action-sidebar-thread-host-id") ?? "") ||
+          observedRows.some((r) => r.element === row && r.hostId && remoteWatches.has(r.hostId)))
+      );
+    }
+    for (const host of hosts) {
+      if (remoteWatches.has(host)) continue;
+      const entry = newRemoteWatch(host);
+      remoteWatches.set(host, entry);
+      try {
+        entry.stop = watch(host, (value) => {
+          if (disposed || api.signal.aborted || remoteWatches.get(host) !== entry) return;
+          entry.tree = value ? liveHistory(host, value) : null;
+          if (!value) entry.tracker.clear();
+
+          apply();
+        });
+      } catch {
+        remoteWatches.delete(host);
+      }
+    }
+  }
+  const releaseRemoteWatches = () => {
+    const entries = [...remoteWatches.values()];
+    remoteWatches.clear();
+    remoteObserver?.disconnect();
+    for (const entry of entries) {
+      entry.tracker.clear();
+      entry.stop();
+    }
+  };
   let observedRows: readonly DesktopSidebarRow[] = [];
   let snapshot: ThreadTreeSnapshot | undefined;
   /** External Thread link snapshots from page events, keyed by provider ID. */
@@ -275,6 +430,7 @@ export function activate(
   /** The open Thread whose ancestors were already expanded for it. */
   let expandedForThreadId: string | null = null;
   /** The Threads of the latest pass, as the tree was laid out from them. */
+  let displayedParents: Readonly<Record<string,string>> = {};
   let laidOut: ReadonlyMap<string, SidebarThreadTreeThread> = new Map();
   let applyScheduled = false;
   let rafId: number | undefined;
@@ -283,11 +439,6 @@ export function activate(
   let lastTouchedRows = new Set<HTMLElement>();
   /** Desktop's unread marks of the tree's Threads; a Thread whose state is unknown is absent. */
   let unread: ReadonlyMap<string, boolean> = new Map();
-  /** The Threads the newest watch covers, sorted and joined. */
-  let unreadKey = "";
-  /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
-  let currentWatch: UnreadWatch | null = null;
-  let reportingWatch: UnreadWatch | null = null;
   /** The color the way to the open Thread is drawn in, from the extension's settings. */
   let pathColor: PathColor = "neutral";
   let stopSettings: (() => void) | null = null;
@@ -345,16 +496,25 @@ export function activate(
   };
 
   const navigate = (threadId: string): void => {
+    if (isHistoryKey(threadId)) {
+      const ref = historyIds.get(threadId);
+      if (ref)
+        void api.navigate.openThread(ref.id, { hostId: ref.host }).catch((err) => {
+          if (!api.signal.aborted) console.warn("Unable to open remote Thread", err);
+        });
+      return;
+    }
     void api.navigate.openThread(threadId).catch((error: unknown) => {
       if (!api.signal.aborted) console.warn("codexhost could not open the delegated Thread", error);
     });
   };
 
-  /** The Threads whose Composer the main view shows; Desktop shows one at a time. */
+  /** Retained Desktop pages may still have layout while another page is active. */
   const composerThreadIds = (): Set<string> => {
     const shown = new Set<string>();
     const all = new Set<string>();
-    for (const portal of root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)) {
+    for (const portal of root.querySelectorAll(COMPOSER_SELECTOR)) {
+      if (portal.closest(INACTIVE_VIEW_SELECTOR)) continue;
       const threadId = portal.getAttribute(COMPOSER_THREAD_ATTRIBUTE);
       if (!threadId) continue;
       all.add(threadId);
@@ -366,20 +526,54 @@ export function activate(
       )
         shown.add(threadId);
     }
-    // A hidden Composer of an earlier view may still name its own Thread.
+    // Desktop may hide an empty portal in the active Composer.
     return shown.size > 0 ? shown : all;
   };
 
   /** The open Thread: the Composer names it even when it has no sidebar row. */
-  const openThreadId = (rows: ReadonlyMap<string, HTMLElement[]>): string | null => {
-    const composers = composerThreadIds();
-    if (composers.size === 1) return [...composers][0] ?? null;
-    for (const [threadId, list] of rows) {
-      if (list.some((row) => row.getAttribute(ACTIVE_ATTRIBUTE) === "true")) return threadId;
+  const openThreadId = (): string | null => {
+    const active = new Set<string>();
+    for (const row of observedRows) {
+      if (
+        !row.threadId ||
+        !row.isConnected() ||
+        row.element.getAttribute(ACTIVE_ATTRIBUTE) !== "true"
+      )
+        continue;
+      const raw = row.threadId.replace(/^local:/u, "");
+      if (row.isLocal) active.add(raw);
+      else if (row.hostId && matchesHistoryRow(row, row.hostId, raw))
+        active.add(historyKey(row.hostId, raw));
     }
+    const composers = composerThreadIds();
+    if (composers.size === 1) {
+      const raw = [...composers][0]!.replace(/^local:/u, "");
+      const matches = [...active].filter(
+        (id) => id === raw || [...remoteWatches.keys()].some((host) => historyKey(host, raw) === id),
+      );
+      if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) return null;
+      const hosts = [...remoteWatches].filter(
+        ([, entry]) => entry.tree && Object.hasOwn(entry.tree.nodes, raw),
+      );
+      const sameId = observedRows.filter(
+        (row) => row.isConnected() && row.threadId?.replace(/^local:/u, "") === raw,
+      );
+      if (!hosts.length) return sameId.some((row) => !row.isLocal) ? null : raw;
+      const host = hosts[0]?.[0];
+      if (
+        hosts.length !== 1 ||
+        !host ||
+        (snapshot && Object.hasOwn(snapshot.nodes, raw)) ||
+        Object.hasOwn(handoffs.threads, raw) ||
+        sameId.some((row) => row.isLocal || row.hostId !== host)
+      )
+        return null;
+      return historyKey(host, raw);
+    }
+    if (active.size === 1) return [...active][0]!;
     return null;
   };
-
   const cancelScheduledApply = (): void => {
     if (!applyScheduled) return;
     applyScheduled = false;
@@ -394,8 +588,8 @@ export function activate(
     // The whole tree is the one the user sees: every Thread below with Threads of its own
     // follows `threadId`, so collapsing it all and expanding it again shows one level.
     const changed = [threadId];
-    if (wholeTree && snapshot) {
-      const shown = { parents: snapshot.parents, threads: laidOut };
+    if (wholeTree) {
+      const shown = { parents: displayedParents, threads: laidOut };
       changed.push(...sidebarThreadTreeBranchesBelow(shown, threadId));
     }
     const item = source.closest<HTMLElement>('[role="listitem"]');
@@ -426,14 +620,29 @@ export function activate(
 
   /** Each Thread's mounted Desktop rows, as of the latest pass. */
   let nativeRows = new Map<string, HTMLElement[]>();
-  const nativeRow = (threadId: string): HTMLElement | null =>
-    nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null;
+  const nativeRow = (threadId: string, source?: Element): HTMLElement | null => {
+    if (isHistoryKey(threadId)) {
+      const ref = historyIds.get(threadId);
+      if (!ref) return null;
+      const {host,id}=ref;
+      const matches = observedRows.filter((row) =>
+        matchesHistoryRow(row, host, id),
+      );
+      const list=source?.closest('[role="listitem"]')?.parentElement;
+      return (list && matches.find(row=>row.element.closest('[role="listitem"]')?.parentElement===list)?.element) || matches[0]?.element || null;
+    }
+    return (
+      nativeRows.get(threadId)?.find((element) => element.isConnected) ?? null
+    );
+  };
 
   /** Desktop's menu button for `threadId`, once the main view shows that Thread alone. */
   const headerMenuOf = (threadId: string): HTMLElement | null => {
     const composers = composerThreadIds();
     if (composers.size !== 1 || !composers.has(threadId)) return null;
-    const triggers = [...root.querySelectorAll<HTMLElement>(HEADER_MENU_SELECTOR)];
+    const triggers = [...root.querySelectorAll<HTMLElement>(HEADER_MENU_SELECTOR)].filter(
+      (trigger) => !trigger.closest(INACTIVE_VIEW_SELECTOR),
+    );
     const shown = triggers.filter((trigger) => trigger.getClientRects().length > 0);
     const candidates = shown.length > 0 ? shown : triggers;
     const trigger = candidates.length === 1 ? candidates[0] : undefined;
@@ -450,7 +659,7 @@ export function activate(
    * user asks for another menu meanwhile, nothing opens, so the menu never acts on another Thread.
    */
   const openMenu = (threadId: string): void => {
-    if (disposed || api.signal.aborted) return;
+    if (disposed || api.signal.aborted || isHistoryKey(threadId)) return;
     const request = (menuRequest += 1);
     const current = (): boolean => !disposed && !api.signal.aborted && request === menuRequest;
     void (async () => {
@@ -496,81 +705,64 @@ export function activate(
     open: navigate,
     native: nativeRow,
     menu: openMenu,
+    canOpenHeaderMenu: id => !isHistoryKey(id),
     toggleHandoff,
   };
 
-  const stopWatch = (watch: UnreadWatch | null): void => {
-    try {
-      watch?.stop();
-    } catch {
-      // The host is unloading the extension and reclaims the watch itself.
-    }
-  };
-
-  const setUnread = (next: ReadonlyMap<string, boolean>): void => {
-    if (sameUnread(next, unread)) return;
-    unread = next;
-    scheduleApply();
-  };
-
-  /**
-   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
-   * a watch starts, so the previous watch keeps the marks until the new one knows something.
-   */
-  const watchUnread = (threadIds: readonly string[]): void => {
-    const threads = api.threads;
-    if (!threads.watchUnread || disposed || api.signal.aborted) return;
-    const ids = [...new Set(threadIds)].sort();
-    const key = ids.join("\n");
-    if (key === unreadKey) return;
-    unreadKey = key;
-    // A watch that never reported is replaced outright.
-    if (currentWatch !== reportingWatch) stopWatch(currentWatch);
-    currentWatch = null;
-    if (ids.length === 0) {
-      stopWatch(reportingWatch);
-      reportingWatch = null;
-      setUnread(new Map());
-      return;
-    }
-    const entry: UnreadWatch = { stop: () => undefined };
-    currentWatch = entry;
-    const receive = (snapshot: DesktopThreadUnreadSnapshot): void => {
-      if (disposed || (entry !== currentWatch && entry !== reportingWatch)) return;
-      const known = new Map<string, boolean>();
-      for (const [threadId, value] of Object.entries(snapshot)) {
-        // Null means Desktop's state is not known; it is not a read mark.
-        if (typeof value === "boolean") known.set(threadId, value);
-      }
-      if (entry !== reportingWatch) {
-        if (known.size === 0) return;
-        const previous = reportingWatch;
-        reportingWatch = entry;
-        if (previous !== null && previous !== entry) stopWatch(previous);
-      }
-      setUnread(known);
-    };
-    try {
-      entry.stop = threads.watchUnread(ids, receive);
-    } catch (error) {
-      // The host refused the watch, or is unloading the extension: no marks from it.
-      if (currentWatch === entry) currentWatch = null;
-      if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
-    }
-  };
-
+  const localUnread = createUnreadTracker(
+    api.threads.watchUnread ? (ids, cb) => api.threads.watchUnread!(ids, cb) : undefined,
+    (values) => {
+      unread = values;
+      if (!disposed && !api.signal.aborted) scheduleApply();
+    },
+  );
+  const watchUnread = localUnread.set;
   const apply = (): void => {
     cancelScheduledApply();
-    if (disposed || api.signal.aborted || !snapshot) return;
+    if (disposed || api.signal.aborted) return;
 
-    const parents: Readonly<Record<string, string>> = snapshot.parents;
-    const nodes: Readonly<Record<string, ThreadTreeNode>> = snapshot.nodes;
+    let parents: Readonly<Record<string, string>> = snapshot?.parents ?? {};
+    const nodes: Record<string, ThreadTreeNode> = { ...snapshot?.nodes };
     const { mounted, sharedItems } = localMountedRows();
+    const sources = [...remoteWatches.values()].flatMap(entry => entry.tree ? [entry.tree] : []);
+    const remoteOrder=new Map<string,number>();
+    historyIds.clear();
+    for (const history of sources) {
+      const remote = projectHistory(
+        history,
+        observedRows,
+        (row) => {
+          const item = row.element.closest<HTMLElement>('[role="listitem"]');
+          return (
+            !!item &&
+            item !== row.element &&
+            !sharedItems.has(item) &&
+            isRowListVisible(row.element) &&
+            canRenderSidebarThreadTree(row.element)
+          );
+        },
+      );
+      const entry=remoteWatches.get(history.hostId);
+      if(entry) entry.tracker.set([...remote.rawIds.values()]);
+      mounted.push(...remote.mounted);
+      parents = { ...parents, ...remote.parents };
+      for (const [key, id] of remote.rawIds) {
+        historyIds.set(key, { host: history.hostId, id });
+        const order=history.times.get(id); if(order!==undefined) remoteOrder.set(key,order);
+        const node = history.nodes[id];
+        if (node) nodes[key] = node;
+
+      }
+    }
     const rows = byThread(mounted);
     nativeRows = rows;
     const sampledIcons = collectSampledIcons(observedRows);
 
-    const current = openThreadId(rows);
+    const unreadOf=(id:string)=>{
+      const ref=historyIds.get(id);
+      return ref ? remoteWatches.get(ref.host)?.unread.get(ref.id)===true : unread.get(id)===true;
+    };
+    const current = openThreadId();
     // Opening a Thread expands its ancestors once; they can be collapsed again afterwards.
     // They are expanded for this window only and not remembered: only what the user expands is.
     // They stay expanded after another Thread is opened, so rows never move under the pointer.
@@ -616,8 +808,8 @@ export function activate(
         archived: node.archived,
         deleted: corroborated.has(threadId) ? false : isDeleted(threadId, node, rows),
         // The newest delegation first; Threads without a delegation time keep their id order.
-        order: delegationOrder(delegationTimes, threadId),
-        unread: unread.get(threadId) === true,
+        order: historyIds.has(threadId) ? remoteOrder.get(threadId) ?? -1 : delegationOrder(delegationTimes, threadId),
+        unread: unreadOf(threadId),
       });
     }
     for (const [threadId, status] of Object.entries(handoffs.statuses)) {
@@ -627,9 +819,10 @@ export function activate(
         archived: false,
         deleted: false,
         order: delegationOrder(delegationTimes, threadId),
-        unread: unread.get(threadId) === true,
+        unread: unreadOf(threadId),
       });
     }
+    displayedParents = parents;
     laidOut = threads;
     // The open Thread's tree is drawn in the path color, at full strength along this way.
     const way = new Set(
@@ -651,10 +844,13 @@ export function activate(
         broken.add(`${row.list}\u0000${plan.tree.threadId}`);
     }
 
-    const harnessInfo = (harnessId: string): SidebarHarnessIcon => {
-      const described = api.harnesses.describe(harnessId);
+    const harnessInfo = (harnessId: string, hostId: string): SidebarHarnessIcon => {
+      const described =
+        hostId === "local"
+          ? api.harnesses.describe(harnessId)
+          : api.harnesses.describe(harnessId, { hostId });
       const name = described?.name ?? (harnessId === "codex" ? "Codex" : harnessId);
-      const sampled = sampledIcons.get(harnessId);
+      const sampled = sampledIcons.get(JSON.stringify([hostId, harnessId]));
       const iconUrl = described?.icon;
       return {
         name,
@@ -663,7 +859,6 @@ export function activate(
         signature: `${harnessId}|${name}|${iconSignature(sampled, iconUrl)}`,
       };
     };
-
     const nativeTitle = (threadId: string): string | undefined =>
       rows.get(threadId)?.[0]?.getAttribute(TITLE_ATTRIBUTE)?.trim() || undefined;
     /** The agent codexhost marks on a Thread's Desktop row. */
@@ -678,7 +873,7 @@ export function activate(
       const fallback =
         !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
       const harnessId = node?.harnessId ?? fallback?.agent ?? nativeAgent(threadId) ?? "codex";
-      const harness = harnessInfo(harnessId);
+      const harness = harnessInfo(harnessId, historyIds.get(threadId)?.host ?? "local");
       const describedTitle = node
         ? node.title?.trim() || undefined
         : fallback?.title?.trim() || undefined;
@@ -747,9 +942,21 @@ export function activate(
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
 
+    preferProjectTree(planned, plans, nodes, root.activeElement);
     const resolved = planned.map((row) => {
       const plan = plans.get(row.key) ?? PLAIN;
+      // Keep the native monitoring row available until the remote owner confirms idle.
+      const keepNative =
+        plan.kind === "hidden" &&
+        isHistoryKey(row.threadId) &&
+        (nodes[row.threadId]?.status !== "idle" ||
+          row.element.contains(root.activeElement) ||
+          row.element.matches(
+            '[aria-busy="true"],[data-app-action-sidebar-thread-active="true"],[data-app-action-sidebar-thread-selected="true"]',
+          ) ||
+          !!row.element.querySelector('[aria-busy="true"],[role="progressbar"]'));
       return !row.renderable ||
+        keepNative ||
         (plan.kind === "hidden" && broken.has(`${row.list}\u0000${plan.rootId}`))
         ? { row, plan: PLAIN }
         : { row, plan };
@@ -786,6 +993,7 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
     lastTouchedRows = touched;
+
   };
 
   const scheduleApply = (): void => {
@@ -813,7 +1021,12 @@ export function activate(
           if (!target) continue;
           // The module's own nodes must not start another pass.
           if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) continue;
-          if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) {
+          if (
+            mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE ||
+            (mutation.attributeName &&
+              VIEW_STATE_ATTRIBUTES.includes(mutation.attributeName) &&
+              (target.matches(COMPOSER_SELECTOR) || target.querySelector(COMPOSER_SELECTOR)))
+          ) {
             scheduleApply();
             return;
           }
@@ -846,6 +1059,7 @@ export function activate(
       ACTIVE_ATTRIBUTE,
       TITLE_ATTRIBUTE,
       COMPOSER_THREAD_ATTRIBUTE,
+      ...VIEW_STATE_ATTRIBUTES,
       AGENT_ICON_ATTRIBUTE,
       "data-app-action-sidebar-project-collapsed",
       "data-app-action-sidebar-section-collapsed",
@@ -854,12 +1068,7 @@ export function activate(
     subtree: true,
   });
 
-  const stopUnreadWatches = (): void => {
-    stopWatch(currentWatch);
-    if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
-    currentWatch = null;
-    reportingWatch = null;
-  };
+  const stopUnreadWatches=localUnread.clear;
 
   const showPathColor = (color: PathColor): void => {
     if (disposed || api.signal.aborted || color === pathColor) return;
@@ -876,11 +1085,15 @@ export function activate(
     const storage = (api as { readonly storage?: Partial<DesktopExtensionStorageApi> }).storage;
     if (typeof storage?.get !== "function" || typeof storage.onChange !== "function") return;
     // A save reported while the settings are still being read is newer than what they return.
+    const applySettings = (values: Record<string, unknown>) => {
+      showPathColor(pathColorOf(values));
+      scheduleApply();
+    };
     let saved = false;
     try {
       stopSettings = storage.onChange((values) => {
         saved = true;
-        showPathColor(pathColorOf(values));
+        applySettings(values);
       });
     } catch (error) {
       if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
@@ -893,7 +1106,7 @@ export function activate(
     }
     reading.then(
       (values) => {
-        if (!saved) showPathColor(pathColorOf(values));
+        if (!saved) applySettings(values);
       },
       (error: unknown) => {
         if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
@@ -919,9 +1132,11 @@ export function activate(
     stopThreadLinks = null;
   };
 
+  api.track(releaseRemoteWatches);
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
+    releaseRemoteWatches();
     cancelScheduledApply();
     stopUnreadWatches();
     stopSettingsWatch();
@@ -940,7 +1155,14 @@ export function activate(
     cancelSidebarThreadTreeMotion();
   });
 
+  const onFocusChange=(event:Event)=>{
+    if (remoteWatches.size && event.target instanceof view.Element &&
+        event.target.closest("[data-app-action-sidebar-thread-row]")) scheduleApply();
+  };
+  root.addEventListener("focusin",onFocusChange); root.addEventListener("focusout",onFocusChange);
+  api.track(()=>{root.removeEventListener("focusin",onFocusChange);root.removeEventListener("focusout",onFocusChange);});
   mountSidebarThreadTreePathColors(api, root);
+  api.harnesses.onChange?.((host)=>{ if(host==="local" || remoteWatches.has(host)) scheduleApply(); });
   watchSettings();
   if (!disposed && !api.signal.aborted) {
     stopThreadLinks = subscribeThreadLinks(root, (next) => {
@@ -957,6 +1179,7 @@ export function activate(
 
   api.sidebar.observeRows((current) => {
     observedRows = current;
+    reconcileRemoteRows(current);
     apply();
   });
   api.threads.watchTree((current) => {
