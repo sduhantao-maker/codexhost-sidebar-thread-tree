@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { z } from "zod";
+import { z } from "zod";
 import {
+  desktopExtensionSettingFieldSchema,
   harnessIdSchema,
   threadTreeSnapshotSchema,
   type DesktopExtensionApiV1,
@@ -36,10 +37,13 @@ import {
   type ThreadLinksV1,
 } from "../src/thread-links.js";
 import {
+  HIDE_PROJECT_TREES_IN_RECENTS_SETTING,
+  RECENTS_UNREAD_SETTLE_MS,
   SIDEBAR_THREAD_TREE_EXPANDED_KEY,
   SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY,
   SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS,
   activate,
+  hideProjectTreesInRecentsOf,
   type ExpandedStorage,
   type SidebarThreadTreeOptions,
 } from "../src/sidebar-tree.js";
@@ -5999,5 +6003,1610 @@ describe("keeping Desktop from scrolling to a hidden row", () => {
     expect(childA.item.hasAttribute("inert")).toBe(true);
     harness.dispose();
     expect(childA.item.hasAttribute("inert")).toBe(false);
+  });
+});
+
+describe("keeping visible project trees out of Recents", () => {
+  /** The page's own frame callback, so that a spy on `window.requestAnimationFrame` does not count it. */
+  const requestFrame = window.requestAnimationFrame.bind(window);
+  /**
+   * Waits until the passes the extension scheduled before this call have run: two animation
+   * frames, which holds however busy the machine is. `settle` waits a fixed 20 ms instead, which a
+   * loaded machine can overrun before the frame comes.
+   */
+  const afterFrames = async (): Promise<void> => {
+    for (let frame = 0; frame < 2; frame += 1) {
+      await new Promise<void>((resolve) => requestFrame(() => resolve()));
+    }
+  };
+
+  function settingsStore(initial: Record<string, unknown>) {
+    const listeners = new Set<(values: Record<string, unknown>) => void>();
+    let values = { ...initial };
+    const storage: DesktopExtensionStorageApi = {
+      get: async () => ({ ...values }),
+      set: async (next) => {
+        values = { ...next };
+        return { ...values };
+      },
+      onChange(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    return {
+      storage,
+      save(next: Record<string, unknown>) {
+        values = { ...next };
+        for (const listener of [...listeners]) listener({ ...values });
+      },
+    };
+  }
+
+  function makeSidebarWithProjectAndRecents(recentsHeading = "Tasks") {
+    const scroll = document.createElement("div");
+    scroll.setAttribute("data-app-action-sidebar-scroll", "");
+
+    const projectsSection = document.createElement("section");
+    projectsSection.setAttribute("data-app-action-sidebar-section", "");
+    projectsSection.setAttribute("data-app-action-sidebar-section-heading", "Projects");
+    const project = document.createElement("div");
+    project.setAttribute("data-app-action-sidebar-project-list-id", "project-a");
+    projectsSection.append(project);
+
+    const recentsSection = document.createElement("section");
+    recentsSection.setAttribute("data-app-action-sidebar-section", "");
+    recentsSection.setAttribute("data-app-action-sidebar-section-heading", recentsHeading);
+    const recents = document.createElement("div");
+    recentsSection.append(recents);
+
+    scroll.append(projectsSection, recentsSection);
+    document.body.append(scroll);
+    return { scroll, projectsSection, project, recentsSection, recents };
+  }
+
+  it("declares hideProjectTreesInRecents in manifest.json (off by default) and parses settings strictly", () => {
+    const manifest = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../manifest.json"), "utf8"),
+    ) as { settingsSchema?: unknown };
+    const fields = z.array(desktopExtensionSettingFieldSchema).max(32).parse(manifest.settingsSchema);
+    expect(new Set(fields.map(({ key }) => key)).size).toBe(fields.length);
+    const field = fields.find(({ key }) => key === HIDE_PROJECT_TREES_IN_RECENTS_SETTING);
+    expect(field).toBeDefined();
+    expect(field?.type).toBe("boolean");
+    expect(field?.default).toBe(false);
+
+    expect(hideProjectTreesInRecentsOf(undefined)).toBe(false);
+    expect(hideProjectTreesInRecentsOf(null)).toBe(false);
+    expect(hideProjectTreesInRecentsOf({})).toBe(false);
+    expect(hideProjectTreesInRecentsOf({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false })).toBe(
+      false,
+    );
+    expect(hideProjectTreesInRecentsOf({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: "true" })).toBe(
+      false,
+    );
+    expect(hideProjectTreesInRecentsOf({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true })).toBe(
+      true,
+    );
+  });
+
+  it("stays off by default and keeps each list independent until opted in", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents();
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    const picked = settingsStore({});
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    harness.pushUnread({ p: false, c: false });
+    await settle();
+
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+  });
+
+  it("avoids drawing a virtual parent in Recents, keeps unread children visible, and hides read idle ones", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const parent = makeListRow(project, "p", "Dolibarr Parent");
+    const c1 = makeListRow(recents, "c1", "Claude review");
+    const c2 = makeListRow(recents, "c2", "GPT review");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, c1.row, c2.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c1: "p", c2: "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Dolibarr Parent"),
+        c1: makeNode(PI, "idle", "Claude review"),
+        c2: makeNode(CODEX, "idle", "GPT review"),
+      },
+    });
+    // Both children unread while the project tree is collapsed: neither virtual parent nor hiding.
+    harness.pushUnread({ p: false, c1: true, c2: true });
+    await settle();
+    expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
+    expect(c1.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    expect(c2.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c1.item.hasAttribute("inert")).toBe(false);
+    expect(c2.item.hasAttribute("inert")).toBe(false);
+
+    // Reading c1 hides c1 (with inert) while keeping unread c2 visible as its own row.
+    harness.pushUnread({ p: false, c1: false, c2: true });
+    await settle();
+    expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(c1.item.hasAttribute("inert")).toBe(true);
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c2.item.querySelector(".cxh-tree-virtual")).toBeNull();
+
+    // Reading c2 hides both, whether the project tree is collapsed or expanded.
+    harness.pushUnread({ p: false, c1: false, c2: false });
+    await settle();
+    expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(c2.item.hasAttribute("inert")).toBe(true);
+
+    // Expanding the project tree keeps both hidden in Recents and visible under the project.
+    must(
+      parent.item.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`),
+    ).click();
+    expect(parent.item.querySelector(`[${SIDEBAR_TREE_CHILDREN_ATTRIBUTE}]`)?.textContent).toContain(
+      "Claude review",
+    );
+    expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Turning the setting back off restores the virtual tree in Recents and lifts inert on c1.item.
+    picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+    await settle();
+    expect(c1.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c1.item.hasAttribute("inert")).toBe(false);
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  });
+
+  it("never hides Recents rows when unread state is unavailable, null, or omitted", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents("Recents");
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    // Host without watchUnread: unread state is never known.
+    const older = createHarness({}, { watchUnread: false, storage: picked.storage });
+    older.setRows([parent.row, child.row]);
+    older.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    await settle();
+
+    // Virtual parent is suppressed, and the child stays visible because read state is unknown.
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    older.dispose();
+
+    // Host with watchUnread: confirmed false hides, then null or omission restores visibility.
+    const watched = createHarness({}, { watchUnread: true, storage: picked.storage });
+    watched.setRows([parent.row, child.row]);
+    watched.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    watched.pushUnread({ p: false, c: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    watched.pushUnread({ p: false, c: null });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+
+    watched.pushUnread({ p: false, c: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Omitting `c` from the snapshot treats it as unknown and restores visibility.
+    watched.pushUnread({ p: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    // Replacement watch reporting `c: null` alongside another known thread restores visibility.
+    watched.pushUnread({ p: false, c: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    watched.setTree({
+      revision: 2,
+      truncated: false,
+      parents: { c: "p", c2: "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Parent"),
+        c: makeNode(PI, "idle", "Child"),
+        c2: makeNode(PI, "idle", "Child 2"),
+      },
+    });
+    watched.pushUnread({ p: false, c: null, c2: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    // If a replacement watch never delivers any boolean (e.g. while Desktop's scope remounts),
+    // old read marks expire for hiding after the grace window instead of keeping rows hidden.
+    watched.pushUnread({ p: false, c: false, c2: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    watched.setTree({
+      revision: 3,
+      truncated: false,
+      parents: { c: "p", c2: "p", c3: "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Parent"),
+        c: makeNode(PI, "idle", "Child"),
+        c2: makeNode(PI, "idle", "Child 2"),
+        c3: makeNode(PI, "idle", "Child 3"),
+      },
+    });
+    // Right after replacement starts, no flicker yet during bootstrap.
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    // Another watch replacement midway must NOT reset the single 250ms deadline.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    watched.setTree({
+      revision: 4,
+      truncated: false,
+      parents: { c: "p", c2: "p", c3: "p", c4: "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Parent"),
+        c: makeNode(PI, "idle", "Child"),
+        c2: makeNode(PI, "idle", "Child 2"),
+        c3: makeNode(PI, "idle", "Child 3"),
+        c4: makeNode(PI, "idle", "Child 4"),
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    // Once the replacement watch reports confirmed read again, hiding resumes.
+    watched.pushUnread({ p: false, c: false, c2: false, c3: false, c4: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  });
+
+  it("keeps running, waiting, selected, pinned, busy and focused Recents rows visible", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, child.row]);
+    const setStatus = (status: ThreadTreeNode["status"]) =>
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, status, "Child") },
+      });
+    setStatus("idle");
+    harness.pushUnread({ p: false, c: false });
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Running, waiting and unknown statuses keep the row visible.
+    for (const status of ["running", "waiting", "unknown"] as const) {
+      setStatus(status);
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+      expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    }
+    setStatus("idle");
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Selected, pinned and aria-busy attributes react via the sidebar observer.
+    for (const attr of [
+      "data-app-action-sidebar-thread-selected",
+      "data-app-action-sidebar-thread-pinned",
+      "aria-busy",
+    ]) {
+      child.row.element.setAttribute(attr, "true");
+      await afterFrames();
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden"), attr).toBe(false);
+      child.row.element.removeAttribute(attr);
+      await afterFrames();
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden"), attr).toBe(true);
+    }
+
+    // Progressbar descendant (both newly appended and existing element changing role) keeps row visible.
+    const bar = document.createElement("span");
+    child.row.element.append(bar);
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    bar.setAttribute("role", "progressbar");
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    bar.removeAttribute("role");
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    bar.remove();
+
+    // The open Thread's row keeps the display it has, so a hidden one stays hidden, whether the
+    // Composer names the Thread or Desktop marks its row active (more under "the Recents row of
+    // an open Thread").
+    const composer = document.createElement("div");
+    composer.setAttribute("data-above-composer-conversation-id", "c");
+    document.body.append(composer);
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    child.row.element.setAttribute("data-app-action-sidebar-thread-active", "true");
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    child.row.element.removeAttribute("data-app-action-sidebar-thread-active");
+    composer.remove();
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Focus keeps a visible row from vanishing when it becomes read, and focusout hides it.
+    harness.pushUnread({ p: false, c: true });
+    await afterFrames();
+    child.row.element.tabIndex = 0;
+    child.row.element.focus();
+    harness.pushUnread({ p: false, c: false });
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    child.row.element.blur();
+    child.row.element.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  });
+
+  it("keeps a hideProjectTreesInRecents change saved before storage.get resolves and cleans up on abort", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    let resolveGet: (values: Record<string, unknown>) => void = () => undefined;
+    let listener: ((values: Record<string, unknown>) => void) | undefined;
+    const storage: DesktopExtensionStorageApi = {
+      get: () => new Promise((resolve) => (resolveGet = resolve)),
+      set: async (next) => next,
+      onChange(cb) {
+        listener = cb;
+        return () => {
+          listener = undefined;
+        };
+      },
+    };
+    const harness = createHarness({}, { watchUnread: true, storage });
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    harness.pushUnread({ p: false, c: false });
+    await settle();
+    // Before settings resolve, default is off.
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+
+    // User turns the setting on before get() resolves with stale false.
+    listener?.({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    resolveGet({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(child.item.hasAttribute("inert")).toBe(true);
+
+    // Host abort lifts inert cleanly and unsubscribes settings.
+    harness.abortFromHost();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.hasAttribute("inert")).toBe(false);
+    expect(listener).toBeUndefined();
+  });
+
+  it("ignores outer modal aria-hidden/inert above the sidebar and reacts to realistic project collapse", async () => {
+    const appRoot = document.createElement("div");
+    const { scroll, projectsSection, project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    // Desktop puts data-app-action-sidebar-project-collapsed on a sibling header row and puts
+    // inert + aria-hidden on the collapsible wrapper around the project list.
+    const projectHeader = document.createElement("div");
+    projectHeader.setAttribute("data-app-action-sidebar-project-row", "");
+    projectHeader.setAttribute("data-app-action-sidebar-project-collapsed", "false");
+    const collapseWrapper = document.createElement("div");
+    project.replaceWith(projectHeader, collapseWrapper);
+    collapseWrapper.append(project);
+    appRoot.append(scroll);
+    document.body.append(appRoot);
+
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    harness.pushUnread({ p: false, c: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Outer modal dialog sets aria-hidden and inert on the app root above the sidebar: must NOT
+    // disable deduplication or flip Recents back to a virtual parent.
+    appRoot.setAttribute("aria-hidden", "true");
+    appRoot.setAttribute("inert", "");
+    harness.setRows([parent.row, child.row]);
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    appRoot.removeAttribute("aria-hidden");
+    appRoot.removeAttribute("inert");
+
+    // Collapsing the project wrapper (inert + aria-hidden, or hidden) restores the Recents virtual tree.
+    projectHeader.setAttribute("data-app-action-sidebar-project-collapsed", "true");
+    collapseWrapper.setAttribute("inert", "");
+    collapseWrapper.setAttribute("aria-hidden", "true");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+
+    projectHeader.setAttribute("data-app-action-sidebar-project-collapsed", "false");
+    collapseWrapper.removeAttribute("inert");
+    collapseWrapper.removeAttribute("aria-hidden");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Setting `hidden` on the Projects section restores Recents immediately via the observer.
+    projectsSection.setAttribute("hidden", "");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    projectsSection.removeAttribute("hidden");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Host-owned `inert` on the project listitem itself updates Recents immediately on both
+    // addition and removal without needing another row update.
+    parent.item.setAttribute("inert", "");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    parent.item.removeAttribute("inert");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Rebinding the observer when a second sidebar mounts clears pending self-mutation counts,
+    // so an immediate host-owned `inert` write on the anchor is never swallowed even right after
+    // syncInert() lifted extension-owned `inert` from that same listitem.
+    const projectChild = makeListRow(project, "c-proj", "Project Child");
+    harness.setTree({
+      revision: 2,
+      truncated: false,
+      parents: { "c-proj": "p", c: "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Parent"),
+        "c-proj": makeNode(PI, "idle", "Project Child"),
+        c: makeNode(PI, "idle", "Child"),
+      },
+    });
+    harness.pushUnread({ p: false, "c-proj": false, c: false });
+    harness.setRows([parent.row, projectChild.row, child.row]);
+    await settle();
+    expect(projectChild.item.hasAttribute("inert")).toBe(true);
+
+    const extraSidebar = document.createElement("div");
+    extraSidebar.setAttribute("data-app-action-sidebar-scroll", "");
+    document.body.append(extraSidebar);
+    // Dropping parent turns projectChild into a virtual anchor: syncInert lifts inert from
+    // projectChild.item right before bindObservers() disconnects and discards queued mutations.
+    harness.setRows([projectChild.row, child.row]);
+    projectChild.item.setAttribute("inert", "");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    projectChild.item.removeAttribute("inert");
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+  });
+
+  it("defers replacing a focused virtual Recents tree until focus leaves, and cleans detached rows on cleanup()", async () => {
+    const { projectsSection, project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "true");
+    const parent = makeListRow(project, "p", "Parent");
+    const child = makeListRow(recents, "c", "Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p" },
+      nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+    });
+    harness.pushUnread({ p: false, c: false });
+    await settle();
+
+    // Focus a control inside the virtual tree in Recents, then expand the project section.
+    const virtualToggle = must(
+      child.item.querySelector<HTMLButtonElement>(".cxh-tree-virtual button"),
+    );
+    virtualToggle.focus();
+    expect(document.activeElement).toBe(virtualToggle);
+
+    projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "false");
+    await settle();
+    // Virtual tree stays mounted while focused so keyboard focus is not dropped.
+    expect(document.activeElement).toBe(virtualToggle);
+    expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+
+    // Once focus leaves, Recents hides the read idle child.
+    virtualToggle.blur();
+    virtualToggle.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    await settle();
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Detaching a hidden row clears its hide mark even across an intervening pass and cleanup().
+    child.item.remove();
+    harness.setRows([parent.row]);
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.hasAttribute("inert")).toBe(false);
+    harness.stopActivate();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(child.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("observes a second sidebar, requires a sidebar container, and does not schedule extra passes while off", async () => {
+    // Two unmarked containers (no data-app-action-sidebar-scroll) must not suppress each other.
+    const unmarkedProj = document.createElement("div");
+    unmarkedProj.setAttribute("data-app-action-sidebar-project-list-id", "u-proj");
+    const unmarkedRecSection = document.createElement("section");
+    unmarkedRecSection.setAttribute("data-app-action-sidebar-section", "");
+    unmarkedRecSection.setAttribute("data-app-action-sidebar-section-heading", "Tasks");
+    const unmarkedRec = document.createElement("div");
+    unmarkedRecSection.append(unmarkedRec);
+    document.body.append(unmarkedProj, unmarkedRecSection);
+
+    const first = makeSidebarWithProjectAndRecents("Tasks");
+    const second = makeSidebarWithProjectAndRecents("Tasks");
+
+    const uP = makeListRow(unmarkedProj, "up", "Unmarked Parent");
+    const uC = makeListRow(unmarkedRec, "uc", "Unmarked Child");
+    const p1 = makeListRow(first.project, "p1", "P1");
+    const c1 = makeListRow(first.recents, "c1", "C1");
+    const p2 = makeListRow(second.project, "p2", "P2");
+    const c2 = makeListRow(second.recents, "c2", "C2");
+
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([uP.row, uC.row, p1.row, c1.row, p2.row, c2.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { uc: "up", c1: "p1", c2: "p2" },
+      nodes: {
+        up: makeNode(CODEX, "idle", "Unmarked Parent"),
+        uc: makeNode(PI, "idle", "Unmarked Child"),
+        p1: makeNode(CODEX, "idle", "P1"),
+        c1: makeNode(PI, "idle", "C1"),
+        p2: makeNode(CODEX, "idle", "P2"),
+        c2: makeNode(PI, "idle", "C2"),
+      },
+    });
+    harness.pushUnread({ up: false, uc: false, p1: false, c1: false, p2: false, c2: false });
+    await settle();
+
+    // While the setting is off, Recents-dedup-only attributes do not schedule extra passes.
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    try {
+      c1.row.element.setAttribute("data-app-action-sidebar-thread-selected", "true");
+      c1.row.element.setAttribute("aria-busy", "true");
+      first.projectsSection.setAttribute("aria-hidden", "true");
+      await settle();
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+    }
+    c1.row.element.removeAttribute("data-app-action-sidebar-thread-selected");
+    c1.row.element.removeAttribute("aria-busy");
+    first.projectsSection.removeAttribute("aria-hidden");
+
+    // Turn setting on: unmarked container stays untouched, second sidebar hides c2 and reacts
+    // to collapsing its own Projects section.
+    picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    await settle();
+    expect(uC.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    second.projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "true");
+    await settle();
+    expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c2.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  });
+
+  it("falls back to a Recents virtual tree when the project tree disappears or collapses, and stays stable for a virtual project anchor", async () => {
+    const { projectsSection, project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const parent = makeListRow(project, "p", "Parent");
+    const projectChild = makeListRow(project, "c-proj", "Project Child");
+    const recentChild = makeListRow(recents, "c-rec", "Recent Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([parent.row, projectChild.row, recentChild.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "c-proj": "p", "c-rec": "p" },
+      nodes: {
+        p: makeNode(CODEX, "idle", "Parent"),
+        "c-proj": makeNode(PI, "idle", "Project Child"),
+        "c-rec": makeNode(PI, "idle", "Recent Child"),
+      },
+    });
+    harness.pushUnread({ p: false, "c-proj": false, "c-rec": false });
+    await settle();
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Parent falls behind Show more in the project, so projectChild becomes a virtual anchor
+    // (whose native row is marked inert by syncInert). Across passes, Recents must stay hidden.
+    harness.setRows([projectChild.row, recentChild.row]);
+    await settle();
+    expect(projectChild.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
+    expect(projectChild.row.element.hasAttribute("inert")).toBe(true);
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    // Run another pass while projectChild.row.element carries inert: must not flip-flop.
+    harness.setRows([projectChild.row, recentChild.row]);
+    await settle();
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Collapsing the Projects section makes the project tree invisible -> Recents shows virtual tree.
+    projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "true");
+    await settle();
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(recentChild.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+
+    // Expanding Projects again hides the read idle Recents child again.
+    projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "false");
+    await settle();
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(recentChild.item.querySelector(".cxh-tree-virtual")).toBeNull();
+
+    // Removing the project row altogether restores the Recents virtual tree.
+    harness.setRows([recentChild.row]);
+    await settle();
+    expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(recentChild.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  });
+
+  it("leaves other projects, Pinned, filtered sections, native Recents parents, and other sidebars untouched", async () => {
+    const { scroll, project, recentsSection, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const projectB = document.createElement("div");
+    projectB.setAttribute("data-app-action-sidebar-project-list-id", "project-b");
+    scroll.append(projectB);
+
+    const pinnedSection = document.createElement("section");
+    pinnedSection.setAttribute("data-app-action-sidebar-section", "");
+    pinnedSection.setAttribute("data-app-action-sidebar-section-heading", "Pinned");
+    const pinnedList = document.createElement("div");
+    pinnedSection.append(pinnedList);
+    scroll.append(pinnedSection);
+
+    const otherSidebar = document.createElement("div");
+    otherSidebar.setAttribute("data-app-action-sidebar-scroll", "");
+    const otherRecentsSection = document.createElement("section");
+    otherRecentsSection.setAttribute("data-app-action-sidebar-section", "");
+    otherRecentsSection.setAttribute("data-app-action-sidebar-section-heading", "Tasks");
+    const otherRecents = document.createElement("div");
+    otherRecentsSection.append(otherRecents);
+    otherSidebar.append(otherRecentsSection);
+    document.body.append(otherSidebar);
+
+    const p1 = makeListRow(project, "p1", "Parent 1");
+    const cProjB = makeListRow(projectB, "c1", "Child in Project B");
+    const cPinned = makeListRow(pinnedList, "c1", "Child in Pinned");
+    const cOtherSidebar = makeListRow(otherRecents, "c1", "Child in Sidebar 2");
+
+    // Parent 2 is ALSO natively mounted in Recents (below its child, like Show projects in Recents).
+    const p2Proj = makeListRow(project, "p2", "Parent 2");
+    const c2Rec = makeListRow(recents, "c2", "Child 2");
+    const p2Rec = makeListRow(recents, "p2", "Parent 2");
+
+    // Parent 3 is only in the project, with child c3 in Recents.
+    const p3Proj = makeListRow(project, "p3", "Parent 3");
+    const c3Rec = makeListRow(recents, "c3", "Child 3");
+
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([
+      p1.row,
+      cProjB.row,
+      cPinned.row,
+      cOtherSidebar.row,
+      p2Proj.row,
+      c2Rec.row,
+      p2Rec.row,
+      p3Proj.row,
+      c3Rec.row,
+    ]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c1: "p1", c2: "p2", c3: "p3" },
+      nodes: {
+        p1: makeNode(CODEX, "idle", "Parent 1"),
+        c1: makeNode(PI, "idle", "Child 1"),
+        p2: makeNode(CODEX, "idle", "Parent 2"),
+        c2: makeNode(PI, "idle", "Child 2"),
+        p3: makeNode(CODEX, "idle", "Parent 3"),
+        c3: makeNode(PI, "idle", "Child 3"),
+      },
+    });
+    harness.pushUnread({ p1: false, c1: false, p2: false, c2: false, p3: false, c3: false });
+    await settle();
+
+    // Project B, Pinned, and Sidebar 2 all keep their own virtual tree.
+    expect(cProjB.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(cPinned.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(cOtherSidebar.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+
+    // p2 is natively present in Recents (below c2), so its Recents tree stays intact (p2 not orphaned).
+    expect(c2Rec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+    expect(p2Rec.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // p3 is project-only, so read idle c3 is hidden in Recents.
+    expect(c3Rec.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // Switching Recents heading to "Unreads" restores c3 immediately via MutationObserver.
+    recentsSection.setAttribute("data-app-action-sidebar-section-heading", "Unreads");
+    await settle();
+    expect(c3Rec.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(c3Rec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  });
+
+  it("handles handed-off project parents cleanly without repeating their group for Recents children", async () => {
+    const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+    const newParent = makeListRow(project, "p-new", "New Parent");
+    const child = makeListRow(recents, "c", "Review Child");
+    const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+    const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+    harness.setRows([newParent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { c: "p-new" },
+      handoffs: { "p-new": { sourceThreadId: "p-old", createdAtMs: 100 } },
+      nodes: {
+        "p-old": makeNode(CODEX, "idle", "Old Parent"),
+        "p-new": makeNode(PI, "idle", "New Parent"),
+        c: makeNode(CODEX, "idle", "Review Child"),
+      },
+    });
+    harness.pushUnread({ "p-old": false, "p-new": false, c: true });
+    await settle();
+    expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+    harness.pushUnread({ "p-old": false, "p-new": false, c: false });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+
+    // If the older handoff peer itself is natively in Recents, keep the handoff group intact.
+    const oldParentRec = makeListRow(recents, "p-old", "Old Parent");
+    harness.setRows([newParent.row, oldParentRec.row, child.row]);
+    await settle();
+    expect(oldParentRec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
+  });
+
+  it("retries stalled initial watchUnread with bounded backoff and recovers unread summaries and Recents hiding", async () => {
+    vi.useFakeTimers();
+    try {
+      document.documentElement.lang = "en";
+      const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+      const parent = makeListRow(project, "p", "Parent");
+      const child = makeListRow(recents, "c", "Read Child");
+      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+      const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      expect(harness.unreadSubscriptions).toHaveLength(1);
+      // Initial watch only reported unknown (null): collapsed summary has no unread count yet and
+      // Recents keeps child visible as a plain row.
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe("1 child sessions");
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+      expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+
+      // First bounded retry fires at 500ms and stops the stalled initial subscription.
+      vi.advanceTimersByTime(500);
+      expect(harness.unreadSubscriptions).toHaveLength(2);
+      expect(harness.unreadSubscriptions[0]?.stopped).toBe(true);
+      expect(harness.unreadSubscriptions[1]?.stopped).toBe(false);
+
+      // Reporting unread=true recovers the collapsed summary while keeping the unread child visible.
+      harness.pushUnread({ p: false, c: true });
+      vi.advanceTimersByTime(50);
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe(
+        "1 unread · 1 total",
+      );
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+      // Once marked read, Recents hides the child and no further retries fire.
+      harness.pushUnread({ p: false, c: false });
+      vi.advanceTimersByTime(20_000);
+      expect(harness.unreadSubscriptions).toHaveLength(2);
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe("1 child sessions");
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+      harness.dispose();
+
+      // Changing Thread ids mid-backoff restarts the retry schedule cleanly, and dispose() cancels
+      // a pending retry timer without opening more subscriptions.
+      const cancelled = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      cancelled.setRows([parent.row, child.row]);
+      cancelled.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      vi.advanceTimersByTime(500);
+      expect(cancelled.unreadSubscriptions).toHaveLength(2);
+      cancelled.setTree({
+        revision: 2,
+        truncated: false,
+        parents: { c: "p", c2: "p" },
+        nodes: {
+          p: makeNode(CODEX, "idle", "Parent"),
+          c: makeNode(PI, "idle", "Read Child"),
+          c2: makeNode(PI, "idle", "Second Child"),
+        },
+      });
+      expect(cancelled.unreadSubscriptions).toHaveLength(3);
+      vi.advanceTimersByTime(500);
+      expect(cancelled.unreadSubscriptions).toHaveLength(4);
+      // Dispose while the 1000ms retry timer is still pending.
+      cancelled.dispose();
+      vi.advanceTimersByTime(60_000);
+      expect(cancelled.unreadSubscriptions).toHaveLength(4);
+      expect(cancelled.unreadSubscriptions.every((sub) => sub.stopped)).toBe(true);
+
+      // A host that never reports booleans stops retrying after the bounded backoff schedule.
+      const stuck = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      stuck.setRows([parent.row, child.row]);
+      stuck.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      vi.advanceTimersByTime(60_000);
+      expect(stuck.unreadSubscriptions).toHaveLength(6);
+      expect(stuck.unreadSubscriptions.slice(0, 5).every((sub) => sub.stopped)).toBe(true);
+      expect(stuck.unreadSubscriptions[5]?.stopped).toBe(false);
+      stuck.dispose();
+      expect(stuck.unreadSubscriptions[5]?.stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("rows that change while their project tree stays visible", () => {
+    const HIDDEN_MARK = "data-cx-sidebar-thread-tree-hidden";
+    const hiddenIn = (item: HTMLElement): boolean => item.hasAttribute(HIDDEN_MARK);
+
+    /** A visible project list showing the parent `p`, and Recents listing the given children of it. */
+    function mountRecentsChildren(ids: readonly string[] = ["c"], setting = true) {
+      const sidebar = makeSidebarWithProjectAndRecents("Tasks");
+      const parent = makeListRow(sidebar.project, "p", "Parent");
+      const rows = new Map<string, ReturnType<typeof makeListRow>>();
+      for (const id of ids) rows.set(id, makeListRow(sidebar.recents, id, `Child ${id}`));
+      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: setting });
+      const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+      harness.setRows([parent.row, ...[...rows.values()].map(({ row }) => row)]);
+      let revision = 0;
+      /**
+       * What the host reports about the tree: the children it knows (all of them unless `inTree`
+       * lists fewer, the rest being Threads that do not exist yet), each idle unless named.
+       */
+      const setStatuses = (
+        statuses: Record<string, ThreadTreeNode["status"]> = {},
+        inTree: readonly string[] = ids,
+      ) =>
+        harness.setTree({
+          revision: (revision += 1),
+          truncated: false,
+          parents: Object.fromEntries(inTree.map((id) => [id, "p"])),
+          nodes: {
+            p: makeNode(CODEX, "idle", "Parent"),
+            ...Object.fromEntries(
+              inTree.map((id) => [id, makeNode(PI, statuses[id] ?? "idle", `Child ${id}`)]),
+            ),
+          },
+        });
+      /** Desktop's unread marks: every Thread is read, except those named. */
+      const pushUnread = (marks: Record<string, boolean> = {}) =>
+        harness.pushUnread({
+          p: false,
+          ...Object.fromEntries(ids.map((id) => [id, false])),
+          ...marks,
+        });
+      const itemOf = (id: string): HTMLElement => must(rows.get(id), `the row of ${id}`).item;
+      const rowOf = (id: string): HTMLElement => must(rows.get(id), `the row of ${id}`).row.element;
+      return { ...sidebar, parent, picked, harness, setStatuses, pushUnread, itemOf, rowOf };
+    }
+
+    /** Desktop marks the Composer of the open Thread with its id. */
+    const openThread = (id: string): HTMLElement => {
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", id);
+      document.body.append(composer);
+      return composer;
+    };
+
+    describe("a Recents child that just finished", () => {
+      it("keeps its row until Desktop reports its new unread mark, so the row neither vanishes nor comes back", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        // Read and idle: both rows are hidden in Recents.
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        setStatuses({ c: "running" });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // The tree reports c idle before Desktop reports the unread mark of that turn. The read
+        // mark from before the turn must not hide the row for the moment until the new one comes.
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(itemOf("c").querySelector(".cxh-tree-virtual")).toBeNull();
+        // d did not just finish: it still follows its read mark.
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // The new mark arrives: unread, so the row stays where it was.
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+      });
+
+      it("ends the wait when its own mark changes: read hides the row at once, unread keeps it", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread({ c: true, d: true });
+        await afterFrames();
+        // Both were unread, so both rows are shown.
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(false);
+        setStatuses({ c: "running", d: "running" });
+        await afterFrames();
+        setStatuses();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(false);
+
+        // d's mark changes to read, and c's stays unread: only d's wait ends, and d is hidden at once.
+        pushUnread({ c: true, d: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+      });
+
+      it("keeps waiting for a Thread whose own mark did not change when a report carries its old mark along with another Thread's change", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c1", "c2"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+        expect(hiddenIn(itemOf("c2"))).toBe(true);
+        setStatuses({ c1: "running", c2: "running" });
+        await afterFrames();
+        // Both finish, each with the read mark it had before the turn.
+        setStatuses();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+        // Only c1's mark changes. The report names c2 as well, with the mark it already had:
+        // that is not c2's new mark, so c2 keeps waiting and its row stays.
+        pushUnread({ c1: true, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // c2's own mark changes too: the wait ends, and unread keeps the row.
+        pushUnread({ c1: true, c2: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+      });
+
+      it("lets a Thread whose own mark never changes wait out RECENTS_UNREAD_SETTLE_MS, whatever the reports carry", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses();
+          pushUnread();
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          setStatuses({ c1: "running", c2: "running" });
+          vi.advanceTimersByTime(50);
+          setStatuses();
+          const finishedAt = Date.now();
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // c1's mark changes and c2's stays read. Later reports, one for another Thread's change
+          // included, keep carrying c2's old mark.
+          pushUnread({ c1: true, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(false);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          harness.pushUnread({ p: true, c1: true, c2: false });
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - finishedAt) - 100);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The limit ends c2's wait, and its mark as it stands (read) hides the row. c1 stays: unread.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          expect(hiddenIn(itemOf("c1"))).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ends the wait at the first mark when Desktop did not know the Thread's mark before", async () => {
+        const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses({ c: "running" });
+        // Desktop reports the parent only: c's mark is unknown, so its row is shown.
+        harness.pushUnread({ p: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // Any mark is a change from none: the wait ends, and the mark (read) hides the row.
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("does not wait for a Thread that was unknown and becomes idle: that is not a turn that just ended", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        // The host has not read c yet (unknown) while Desktop already reports it read.
+        setStatuses({ c: "unknown" });
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // The host reads c and reports it idle, as on a cold start: read and idle, so the rules
+        // hide the row at once instead of keeping it for a mark that is not coming.
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("falls back to the last unread mark when none is reported within RECENTS_UNREAD_SETTLE_MS, and lays out again by itself", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+          await Promise.resolve();
+          setStatuses();
+          pushUnread();
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c"))).toBe(true);
+
+          setStatuses({ c: "running" });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+
+          // The host sends nothing more: Desktop's mark did not change.
+          setStatuses();
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - 100);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+          // The wait ends by itself, and the old mark (read) decides, with no other change to prompt a pass.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c"))).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it.each([
+        { mark: true, hidden: false },
+        { mark: false, hidden: true },
+      ])(
+        "is neither released early nor kept for good when a stalled unread watch is replaced and retried (reported unread=$mark)",
+        async ({ mark, hidden }) => {
+          vi.useFakeTimers();
+          try {
+            const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+            await Promise.resolve();
+            setStatuses();
+            pushUnread();
+            vi.advanceTimersByTime(50);
+            expect(hiddenIn(itemOf("c"))).toBe(true);
+            setStatuses({ c: "running" });
+            vi.advanceTimersByTime(50);
+            setStatuses();
+            const finishedAt = Date.now();
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            const watches = harness.unreadSubscriptions.length;
+
+            // A new Thread joins the tree, so a replacement unread watch starts and stays silent.
+            harness.setTree({
+              revision: 10,
+              truncated: false,
+              parents: { c: "p", e: "p" },
+              nodes: {
+                p: makeNode(CODEX, "idle", "Parent"),
+                c: makeNode(PI, "idle", "Child c"),
+                e: makeNode(PI, "idle", "Child e"),
+              },
+            });
+            expect(harness.unreadSubscriptions).toHaveLength(watches + 1);
+            // The grace window ends and the silent watch is retried; c's row is not hidden meanwhile.
+            vi.advanceTimersByTime(250 + 50);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(500);
+            expect(harness.unreadSubscriptions).toHaveLength(watches + 2);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+
+            // The retried watch reports. A changed mark (unread) ends the wait and keeps the row.
+            // A mark that repeats the old one (read) does not: the limit ends the wait instead.
+            harness.pushUnread({ p: false, c: mark, e: false });
+            vi.advanceTimersByTime(50);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - finishedAt) - 100);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(100 + 50);
+            expect(hiddenIn(itemOf("c"))).toBe(hidden);
+            // Nothing is left to prompt another pass later.
+            vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS * 2);
+            expect(hiddenIn(itemOf("c"))).toBe(hidden);
+          } finally {
+            vi.useRealTimers();
+          }
+        },
+      );
+
+      it("waits only for a Thread that goes from running or waiting to idle, and stops when it runs again or the setting is turned off", async () => {
+        const set = vi.spyOn(window, "setTimeout");
+        const clear = vi.spyOn(window, "clearTimeout");
+        try {
+          const { picked, setStatuses, pushUnread } = mountRecentsChildren(["c", "d", "u"]);
+          setStatuses();
+          pushUnread();
+          await afterFrames();
+          const waits = (): unknown[] =>
+            set.mock.calls.flatMap(([, delay], index) =>
+              delay === RECENTS_UNREAD_SETTLE_MS ? [set.mock.results[index]?.value] : [],
+            );
+          const cleared = (timer: unknown): boolean =>
+            clear.mock.calls.some(([handle]) => handle === timer);
+          // Nothing has finished, and a Thread that is not idle is not waited for.
+          expect(waits()).toHaveLength(0);
+          setStatuses({ c: "running", d: "waiting", u: "unknown" });
+          await afterFrames();
+          expect(waits()).toHaveLength(0);
+
+          // c was running and d was waiting for the user, so each just finished. u was unknown: it
+          // is not a turn that ended, so it starts no wait.
+          setStatuses();
+          const timers = waits();
+          expect(timers).toHaveLength(2);
+          expect(timers.some(cleared)).toBe(false);
+          // c runs again: its wait is over and d's goes on.
+          setStatuses({ c: "running" });
+          expect(timers.filter(cleared)).toHaveLength(1);
+          // Turning the setting off drops what is left.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          await afterFrames();
+          expect(timers.every(cleared)).toBe(true);
+        } finally {
+          clear.mockRestore();
+          set.mockRestore();
+        }
+      });
+
+      it("clears the wait when the extension stops", async () => {
+        const set = vi.spyOn(window, "setTimeout");
+        const clear = vi.spyOn(window, "clearTimeout");
+        try {
+          const { harness, itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+          setStatuses();
+          pushUnread();
+          await afterFrames();
+          setStatuses({ c: "running" });
+          await afterFrames();
+          setStatuses();
+          const index = set.mock.calls.findIndex(([, delay]) => delay === RECENTS_UNREAD_SETTLE_MS);
+          expect(index).toBeGreaterThanOrEqual(0);
+          const timer = set.mock.results[index]?.value;
+          expect(clear.mock.calls.some(([handle]) => handle === timer)).toBe(false);
+          harness.stopActivate();
+          expect(clear.mock.calls.some(([handle]) => handle === timer)).toBe(true);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+        } finally {
+          clear.mockRestore();
+          set.mockRestore();
+        }
+      });
+    });
+
+    describe("a Recents child that just appeared in the tree", () => {
+      it("keeps its row until it starts running, though Desktop reports it read", async () => {
+        const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+        // The tree knows c1 only, and Desktop reports it read: its row is hidden.
+        setStatuses({}, ["c1"]);
+        harness.pushUnread({ p: false, c1: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+        // A new Thread, c2, joins the tree idle, and Desktop reports it read: it has had no turn
+        // yet. Its row must not be hidden for the moment before its first turn starts.
+        setStatuses({}, ["c1", "c2"]);
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // c1 did not just appear: it still follows its read mark.
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+        // The first turn starts: running keeps the row.
+        setStatuses({ c2: "running" }, ["c1", "c2"]);
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+      });
+
+      it("lets a Thread that just appeared and stays idle and read wait out RECENTS_UNREAD_SETTLE_MS", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses({}, ["c1"]);
+          harness.pushUnread({ p: false, c1: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+          setStatuses({}, ["c1", "c2"]);
+          const appearedAt = Date.now();
+          harness.pushUnread({ p: false, c1: false, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // c2 stays idle and read, and reports that carry its mark along do not change it either.
+          harness.pushUnread({ p: true, c1: false, c2: false });
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - appearedAt) - 100);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The limit ends the wait, and the mark as it stands (read) hides the row.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("keeps the row of a new Thread through the grace window of the unread watch it starts, until it runs", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses({}, ["c1"]);
+          harness.pushUnread({ p: false, c1: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+          const watches = harness.unreadSubscriptions.length;
+
+          // c2 joins the tree idle, so a replacement unread watch starts and says nothing for a while.
+          setStatuses({}, ["c1", "c2"]);
+          expect(harness.unreadSubscriptions).toHaveLength(watches + 1);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The grace window ends: no old mark can be trusted, so nothing is hidden meanwhile.
+          vi.advanceTimersByTime(300);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // The new watch reports c2 read. That is no change for a new Thread, so its row stays.
+          harness.pushUnread({ p: false, c1: false, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+          // About 0.4 s after it appeared, c2's first turn starts.
+          vi.advanceTimersByTime(50);
+          setStatuses({ c2: "running" }, ["c1", "c2"]);
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // Nothing prompts a hide later.
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS * 2);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ends the wait when the new Thread's own mark changes: unread keeps the row", async () => {
+        const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+        setStatuses({}, ["c1"]);
+        harness.pushUnread({ p: false, c1: false });
+        await afterFrames();
+        setStatuses({}, ["c1", "c2"]);
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+        // A turn ended before the first one was seen: Desktop marks c2 unread, and the row stays as an unread row.
+        harness.pushUnread({ p: false, c1: false, c2: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // Read again: the wait is over, so the rules hide the row at once.
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(true);
+      });
+
+      it("does not wait for a Thread that is in the first tree the extension sees", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("does not wait for the Threads already in the tree when the setting is turned on", async () => {
+        const { itemOf, picked, setStatuses, pushUnread } = mountRecentsChildren(["c"], false);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        // Setting off: Recents keeps its own tree for c.
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+    });
+
+    describe("the Recents row of an open Thread", () => {
+      it("stays hidden when its Thread is opened from the project tree, and follows its mark again once the Thread is left", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // Opening c must not bring its Recents row out, or the rows below it would move.
+        const composer = openThread("c");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // Another Thread opens: c is left, and d's hidden row stays hidden in turn.
+        composer.setAttribute("data-above-composer-conversation-id", "d");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+        composer.remove();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // c is not held any more: unread shows it, and read hides it again.
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("stays hidden for Desktop's active mark as well, even when the Composer names another Thread", async () => {
+        const { itemOf, rowOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+
+        openThread("p");
+        await afterFrames();
+        rowOf("c").setAttribute("data-app-action-sidebar-thread-active", "true");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        rowOf("c").removeAttribute("data-app-action-sidebar-thread-active");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("keeps a visible row visible while its Thread is open and gets read, and hides it once the Thread is left", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // The unread row is opened from Recents, and reading it marks it read.
+        const composer = openThread("c");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        // Another pass while it is open changes nothing.
+        setStatuses();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        composer.remove();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      const REASONS: ReadonlyArray<
+        readonly [string, (mounted: ReturnType<typeof mountRecentsChildren>) => void]
+      > = [
+        ["unread", ({ pushUnread }) => pushUnread({ c: true })],
+        ["running", ({ setStatuses }) => setStatuses({ c: "running" })],
+        [
+          "selected",
+          ({ rowOf }) => rowOf("c").setAttribute("data-app-action-sidebar-thread-selected", "true"),
+        ],
+        [
+          "pinned",
+          ({ rowOf }) => rowOf("c").setAttribute("data-app-action-sidebar-thread-pinned", "true"),
+        ],
+        ["busy", ({ rowOf }) => rowOf("c").setAttribute("aria-busy", "true")],
+      ];
+      it.each(REASONS)(
+        "still shows the hidden row of an open Thread once it is %s",
+        async (_reason, show) => {
+          const mounted = mountRecentsChildren(["c"]);
+          mounted.setStatuses();
+          mounted.pushUnread();
+          await afterFrames();
+          openThread("c");
+          await afterFrames();
+          expect(hiddenIn(mounted.itemOf("c"))).toBe(true);
+
+          show(mounted);
+          await afterFrames();
+          expect(hiddenIn(mounted.itemOf("c"))).toBe(false);
+        },
+      );
+    });
+
+    describe("the attributes the sidebar observer watches", () => {
+      /** What the observer watched before the setting existed. */
+      const BASE_ATTRIBUTES = [
+        "data-app-action-sidebar-thread-active",
+        "data-app-action-sidebar-thread-title",
+        "data-codexhost-sidebar-agent-icon",
+        "data-app-action-sidebar-project-collapsed",
+        "data-app-action-sidebar-section-collapsed",
+      ];
+      /** Read only to keep project trees out of Recents. */
+      const RECENTS_ONLY_ATTRIBUTES = [
+        "data-app-action-sidebar-thread-selected",
+        "data-app-action-sidebar-thread-pinned",
+        "aria-busy",
+        "data-app-action-sidebar-section-heading",
+        "hidden",
+        "aria-hidden",
+        "role",
+        "inert",
+      ];
+      const sorted = (names: readonly string[] | undefined): string[] => [...(names ?? [])].sort();
+      /** The attribute filter of each call that started watching the rows of `target` and below. */
+      const filtersOf = (
+        observe: { mock: { calls: ReadonlyArray<readonly unknown[]> } },
+        target: Element,
+      ): string[][] =>
+        observe.mock.calls
+          .map((call) => call as [Node, MutationObserverInit | undefined])
+          .filter(([node, options]) => node === target && options?.subtree && options.childList)
+          .map(([, options]) => options?.attributeFilter ?? []);
+
+      it("watches the Recents-only attributes only while the setting is on, and rebinds once for each change of it", async () => {
+        const observe = vi.spyOn(MutationObserver.prototype, "observe");
+        const frame = vi.spyOn(window, "requestAnimationFrame");
+        try {
+          const { scroll, project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+          const parent = makeListRow(project, "p", "Parent");
+          const child = makeListRow(recents, "c", "Child");
+          const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+          harness.setRows([parent.row, child.row]);
+          harness.setTree({
+            revision: 1,
+            truncated: false,
+            parents: { c: "p" },
+            nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+          });
+          harness.pushUnread({ p: false, c: false });
+          await afterFrames();
+
+          // Off: exactly what the observer watched before the setting existed.
+          const off = filtersOf(observe, scroll);
+          expect(off.at(-1)).toEqual(BASE_ATTRIBUTES);
+          // An attribute that only Recents needs does not even reach the observer.
+          frame.mockClear();
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(frame).not.toHaveBeenCalled();
+          child.row.element.removeAttribute("aria-busy");
+          await afterFrames();
+
+          // On: rebound once, with the Recents-only attributes added, and effective at once.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+          await afterFrames();
+          const on = filtersOf(observe, scroll);
+          expect(on).toHaveLength(off.length + 1);
+          expect(sorted(on.at(-1))).toEqual(sorted([...BASE_ATTRIBUTES, ...RECENTS_ONLY_ATTRIBUTES]));
+          expect(hiddenIn(child.item)).toBe(true);
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(hiddenIn(child.item)).toBe(false);
+          child.row.element.removeAttribute("aria-busy");
+          await afterFrames();
+          expect(hiddenIn(child.item)).toBe(true);
+
+          // Off again: rebound once more, back to what it was.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          await afterFrames();
+          const offAgain = filtersOf(observe, scroll);
+          expect(offAgain).toHaveLength(off.length + 2);
+          expect(offAgain.at(-1)).toEqual(BASE_ATTRIBUTES);
+          frame.mockClear();
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(frame).not.toHaveBeenCalled();
+        } finally {
+          frame.mockRestore();
+          observe.mockRestore();
+        }
+      });
+
+      it("binds a sidebar that mounts after the extension starts with the setting as it is then", async () => {
+        const observe = vi.spyOn(MutationObserver.prototype, "observe");
+        try {
+          const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+          createHarness({}, { watchUnread: true, storage: picked.storage });
+          await afterFrames();
+          // No sidebar yet: the document is watched for one, as before the setting existed.
+          const documentWatches = observe.mock.calls
+            .map((call) => call as [Node, MutationObserverInit | undefined])
+            .filter(
+              ([node, options]) =>
+                node === document.documentElement && options?.subtree && options.childList,
+            );
+          expect(documentWatches.at(-1)?.[1]?.attributeFilter).toEqual([
+            ...BASE_ATTRIBUTES,
+            "data-above-composer-conversation-id",
+          ]);
+
+          const { scroll } = makeSidebarWithProjectAndRecents("Tasks");
+          await afterFrames();
+          expect(sorted(filtersOf(observe, scroll).at(-1))).toEqual(
+            sorted([...BASE_ATTRIBUTES, ...RECENTS_ONLY_ATTRIBUTES]),
+          );
+        } finally {
+          observe.mockRestore();
+        }
+      });
+    });
   });
 });

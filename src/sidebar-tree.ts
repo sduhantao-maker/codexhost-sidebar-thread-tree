@@ -24,6 +24,7 @@ import {
 import { delegationOrder, delegationTimesOfTree } from "./delegation.js";
 import {
   SIDEBAR_TREE_OWNED_SELECTOR,
+  SIDEBAR_TREE_VIRTUAL_ATTRIBUTE,
   canRenderSidebarThreadTree,
   clearSidebarThreadTree,
   clearSidebarThreadTreeRow,
@@ -37,6 +38,7 @@ import {
   type SidebarHarnessIcon,
   type SidebarThreadTreeDisplay,
   type SidebarThreadTreeHandlers,
+  type SidebarThreadTreeInert,
   type SidebarThreadTreeLabels,
   type SidebarThreadTreeSummaryTargets,
   type SidebarThreadTreeView,
@@ -74,9 +76,38 @@ import {
  */
 
 const SIDEBAR_SELECTOR = "[data-app-action-sidebar-scroll]";
+const PROJECT_LIST_SELECTOR = "[data-app-action-sidebar-project-list-id]";
+const SECTION_SELECTOR = "[data-app-action-sidebar-section]";
+const SECTION_HEADING_ATTRIBUTE = "data-app-action-sidebar-section-heading";
+/** Desktop's non-localized section headings for Recents (Codex and ChatGPT sidebars). */
+const RECENTS_SECTION_HEADINGS = new Set(["Tasks", "Recents"]);
+const HIDDEN_PROJECT_ANCESTOR_SELECTOR =
+  '[hidden], [inert], [aria-hidden="true"], [data-app-action-sidebar-section-collapsed="true"]';
 const AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
 const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
+const SELECTED_ATTRIBUTE = "data-app-action-sidebar-thread-selected";
+const PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
 const TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
+/** A row Desktop marks as the open Thread's. Its Recents row keeps its display; see `isActiveRecentsRow`. */
+const OPEN_ROW_SELECTOR = `[${ACTIVE_ATTRIBUTE}="true"]`;
+const KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${SELECTED_ATTRIBUTE}="true"], [${PINNED_ATTRIBUTE}="true"]`;
+const BUSY_DESCENDANT_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
+/**
+ * Attributes observed only for Recents deduplication. The sidebar observer watches them only while
+ * the setting is on, and is bound again when the setting changes.
+ */
+const RECENTS_DEDUP_ATTRIBUTES = new Set([
+  SELECTED_ATTRIBUTE,
+  PINNED_ATTRIBUTE,
+  "aria-busy",
+  SECTION_HEADING_ATTRIBUTE,
+  "hidden",
+  "aria-hidden",
+  "role",
+  "inert",
+]);
+/** The setting, declared in manifest.json's `settingsSchema`, for Recents deduplication on Desktop. */
+export const HIDE_PROJECT_TREES_IN_RECENTS_SETTING = "hideProjectTreesInRecents";
 /** Desktop marks the Composer of the open Thread with its id. */
 const COMPOSER_THREAD_ATTRIBUTE = "data-above-composer-conversation-id";
 /** Nodes whose arrival or removal changes what the tree shows. */
@@ -91,6 +122,26 @@ const MENU_WAIT_MS = 5000;
 const MENU_POLL_MS = 50;
 /** Consecutive checks the Thread must stay alone in the main view before its menu is opened. */
 const MENU_SETTLE_CHECKS = 2;
+/** How long a previous unread watch's read marks may still hide Recents rows while a replacement watch boots. */
+const UNREAD_REPLACEMENT_GRACE_MS = 250;
+/**
+ * Bounded backoff delays when a newly started `watchUnread` has not reported any boolean yet
+ * (for example when Desktop's loaded-module catalog is still changing during cold startup).
+ */
+const UNREAD_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000] as const;
+/**
+ * How long a Recents child that just finished a turn (went from running or waiting to idle), or
+ * just appeared in the tree idle, keeps its row, at most, while Desktop's unread mark of it has not
+ * changed. The tree can report the Thread idle before the mark of the turn reaches `watchUnread`,
+ * so the read mark from before the turn would hide the row for a moment, and the unread mark that
+ * follows would bring it back. A new Thread can likewise show up idle, with a read mark, a moment
+ * before its first turn starts, and be hidden until the running status shows it. The row therefore
+ * waits for a report that changes the Thread's own mark, or for the Thread to leave idle. A report
+ * that repeats the mark the Thread had when the wait began, as one does for every Thread that did
+ * not change, does not end it. When Desktop's mark does not change the host may send nothing, or
+ * only such reports, so the wait ends here and the mark as it stands decides.
+ */
+export const RECENTS_UNREAD_SETTLE_MS = 2000;
 const MAX_REMEMBERED_EXPANDED = 500;
 const PLAIN: SidebarThreadTreeRowPlan = { kind: "plain" };
 export const SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -237,6 +288,225 @@ interface UnreadWatch {
   stop: () => void;
 }
 
+/** A Recents child that just finished a turn or appeared, waiting for its unread mark to change. */
+interface UnreadWait {
+  /** The timer that ends the wait, `RECENTS_UNREAD_SETTLE_MS` after it began. */
+  timer: number;
+  /**
+   * The Thread's own mark when the wait began: unread, read, or none while it was unknown. A Thread
+   * that just appeared has had no turn, so its mark counts as read until Desktop says otherwise.
+   */
+  mark: boolean | undefined;
+}
+
+/** Whether Desktop avoids repeating a visible project tree in Recents, from extension settings. */
+export function hideProjectTreesInRecentsOf(values: unknown): boolean {
+  return (
+    typeof values === "object" &&
+    values !== null &&
+    (values as Record<string, unknown>)[HIDE_PROJECT_TREES_IN_RECENTS_SETTING] === true
+  );
+}
+
+/** A mounted row that `planSidebarThreadTree` planned in the current pass. */
+type PlannedRow = MountedRow & SidebarThreadTreeRowInput & { renderable: boolean };
+
+function isProjectRow(row: HTMLElement): boolean {
+  return row.closest(PROJECT_LIST_SELECTOR) !== null;
+}
+
+function isRecentsRow(row: HTMLElement): boolean {
+  if (isProjectRow(row)) return false;
+  const heading = row.closest(SECTION_SELECTOR)?.getAttribute(SECTION_HEADING_ATTRIBUTE);
+  return heading !== null && heading !== undefined && RECENTS_SECTION_HEADINGS.has(heading);
+}
+
+/**
+ * Whether a project row sits in a hidden or collapsed container within `sidebar`.
+ *
+ * Checks `item` itself for Desktop-owned `hidden`/`aria-hidden`/`inert` (ignoring `inert` placed
+ * by `inert` reconciler) and stops the ancestor walk at `sidebar` so outer modal `aria-hidden` or
+ * `inert` attributes on the app root do not disable deduplication.
+ */
+function isHiddenInProject(
+  row: HTMLElement,
+  sidebar: Element,
+  inert: SidebarThreadTreeInert,
+): boolean {
+  const item = row.closest<HTMLElement>('[role="listitem"]');
+  if (
+    item &&
+    (item.hasAttribute("hidden") ||
+      item.getAttribute("aria-hidden") === "true" ||
+      (item.hasAttribute("inert") && !inert.owns(item)))
+  )
+    return true;
+  for (
+    let ancestor = (item ?? row).parentElement;
+    ancestor !== null && ancestor !== sidebar;
+    ancestor = ancestor.parentElement
+  ) {
+    if (ancestor.matches(HIDDEN_PROJECT_ANCESTOR_SELECTOR)) return true;
+  }
+  return false;
+}
+
+function isProtectedRecentsRow(row: HTMLElement): boolean {
+  const scope = row.closest<HTMLElement>('[role="listitem"]') ?? row;
+  return (
+    row.matches(KEEP_IN_RECENTS_ROW_SELECTOR) ||
+    scope.matches(KEEP_IN_RECENTS_ROW_SELECTOR) ||
+    scope.querySelector(BUSY_DESCENDANT_SELECTOR) !== null
+  );
+}
+
+/** Whether Desktop marks the row's Thread as the active one, which is the open Thread. */
+function isActiveRecentsRow(row: HTMLElement): boolean {
+  const scope = row.closest<HTMLElement>('[role="listitem"]') ?? row;
+  return row.matches(OPEN_ROW_SELECTOR) || scope.matches(OPEN_ROW_SELECTOR);
+}
+
+/** What the Recents pass carries over from one pass to the next. */
+interface RecentsMemory {
+  /** The Threads that just finished a turn or appeared and whose unread mark has not changed. */
+  awaitingUnread: ReadonlyMap<string, unknown>;
+  /** The rows the last pass hid, by `recentsRowKey`. */
+  hidden: ReadonlySet<string>;
+}
+
+/** What the Recents pass left for the next one. */
+interface RecentsPass {
+  /** Whether any Recents group or row was kept visible because it holds focus. */
+  keptForFocus: boolean;
+  /** The rows this pass hid, by `recentsRowKey`. */
+  hidden: ReadonlySet<string>;
+}
+
+const NO_RECENTS_PASS: RecentsPass = { keptForFocus: false, hidden: new Set() };
+
+/** A Recents row across passes: its list and its Thread, which hold if Desktop remounts the row. */
+function recentsRowKey(row: PlannedRow): string {
+  return `${row.list}\u0000${row.threadId}`;
+}
+
+/**
+ * When `hideProjectTreesInRecents` is on and a visible project list in the same sidebar already
+ * renders a tree (or handoff group), keeps Recents from drawing a duplicate virtual parent for
+ * its delegated descendants when Recents does not natively list any top-level Thread of that
+ * group. Confirmed read, idle descendants are hidden; unread (or unknown-unread), running,
+ * waiting, selected, pinned, busy or focused rows stay as their own plain native rows, and so
+ * does a child that just finished a turn or appeared, until its unread mark changes. A row whose
+ * Thread is open (the Composer's Thread, or the one Desktop marks active) keeps the display it
+ * had in the last pass, hidden or shown, unless one of those reasons shows it: a hidden row must
+ * not come out when its Thread is opened from the project tree, nor a shown one vanish when it is
+ * read meanwhile, or the rows below would move. Once the Thread is left, the rules apply again.
+ * If keyboard focus is currently inside a virtual Recents tree, replacing that group is deferred
+ * until focus leaves so focus is never dropped.
+ */
+function keepVisibleProjectTreesOutOfRecents(
+  rows: readonly PlannedRow[],
+  plans: Map<string, SidebarThreadTreeRowPlan>,
+  threads: ReadonlyMap<string, SidebarThreadTreeThread>,
+  unread: ReadonlyMap<string, boolean>,
+  unreadExpiredForHiding: boolean,
+  current: string | null,
+  focus: Element | null,
+  inert: SidebarThreadTreeInert,
+  memory: RecentsMemory,
+): RecentsPass {
+  // Visible project groups per confirmed sidebar, mapping group root id -> top-level unit ids.
+  const projectGroupsBySidebar = new Map<Element, Map<string, Set<string>>>();
+  for (const row of rows) {
+    const plan = plans.get(row.key);
+    if (!row.renderable || (plan?.kind !== "root" && plan?.kind !== "virtual")) continue;
+    if (!isProjectRow(row.element)) continue;
+    const sidebar = row.element.closest(SIDEBAR_SELECTOR);
+    if (!sidebar || isHiddenInProject(row.element, sidebar, inert)) continue;
+    let groups = projectGroupsBySidebar.get(sidebar);
+    if (!groups) projectGroupsBySidebar.set(sidebar, (groups = new Map()));
+    const groupId = plan.tree.threadId;
+    let units = groups.get(groupId);
+    if (!units) groups.set(groupId, (units = new Set()));
+    units.add(groupId);
+    for (const unit of plan.handoff ?? []) units.add(unit.threadId);
+  }
+  if (projectGroupsBySidebar.size === 0) return NO_RECENTS_PASS;
+
+  const recentsGroups = new Map<
+    string,
+    { groupId: string; units: ReadonlySet<string>; rows: PlannedRow[] }
+  >();
+  for (const row of rows) {
+    if (!isRecentsRow(row.element)) continue;
+    const sidebar = row.element.closest(SIDEBAR_SELECTOR);
+    if (!sidebar) continue;
+    const plan = plans.get(row.key);
+    if (!plan || plan.kind === "plain") continue;
+    const groupId = plan.kind === "hidden" ? plan.rootId : plan.tree.threadId;
+    const units = projectGroupsBySidebar.get(sidebar)?.get(groupId);
+    if (!units) continue;
+    const bucketKey = `${row.list}\u0000${groupId}`;
+    let bucket = recentsGroups.get(bucketKey);
+    if (!bucket) recentsGroups.set(bucketKey, (bucket = { groupId, units, rows: [] }));
+    bucket.rows.push(row);
+  }
+  if (recentsGroups.size === 0) return NO_RECENTS_PASS;
+
+  let keptForFocus = false;
+  const hidden = new Set<string>();
+  for (const { groupId, units, rows: groupRows } of recentsGroups.values()) {
+    // When Recents natively lists the parent (or a top-level handoff peer), Recents already has
+    // its own tree for that group (including its unread summary), so leave it as it is.
+    if (groupRows.some((row) => units.has(row.threadId))) continue;
+    // Defer replacing a virtual tree while keyboard focus is inside one of its controls so the
+    // focused node is not removed out from under the user.
+    if (
+      focus !== null &&
+      groupRows.some((row) => {
+        const virtual = row.element
+          .closest<HTMLElement>('[role="listitem"]')
+          ?.querySelector(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`);
+        return virtual !== null && virtual !== undefined && virtual.contains(focus);
+      })
+    ) {
+      keptForFocus = true;
+      continue;
+    }
+    for (const row of groupRows) {
+      const keepWithoutFocus =
+        !row.renderable ||
+        unreadExpiredForHiding ||
+        memory.awaitingUnread.has(row.threadId) ||
+        threads.get(row.threadId)?.status !== "idle" ||
+        unread.get(row.threadId) !== false ||
+        isProtectedRecentsRow(row.element);
+      if (keepWithoutFocus) {
+        plans.set(row.key, PLAIN);
+        continue;
+      }
+      const rowKey = recentsRowKey(row);
+      // The open Thread's row keeps its display: it was hidden, and stays hidden. It was shown
+      // (by an unread mark, say) and stays shown, though the mark may be gone by now.
+      if (
+        (row.threadId === current || isActiveRecentsRow(row.element)) &&
+        !memory.hidden.has(rowKey)
+      ) {
+        plans.set(row.key, PLAIN);
+        continue;
+      }
+      const scope = row.element.closest<HTMLElement>('[role="listitem"]') ?? row.element;
+      if (focus !== null && scope.contains(focus)) {
+        plans.set(row.key, PLAIN);
+        keptForFocus = true;
+        continue;
+      }
+      plans.set(row.key, { kind: "hidden", rootId: groupId });
+      hidden.add(rowKey);
+    }
+  }
+  return { keptForFocus, hidden };
+}
+
 function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
   if (left.size !== right.size) return false;
   for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
@@ -314,11 +584,33 @@ export function activate(
   let unread: ReadonlyMap<string, boolean> = new Map();
   /** The Threads the newest watch covers, sorted and joined. */
   let unreadKey = "";
+  let unreadIds: readonly string[] = [];
   /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
   let currentWatch: UnreadWatch | null = null;
   let reportingWatch: UnreadWatch | null = null;
+  /** True when a replacement unread watch did not report within the grace window, so old read values stop hiding Recents rows. */
+  let unreadExpiredForHiding = false;
+  let unreadGraceTimer: number | undefined;
+  let unreadRetryTimer: number | undefined;
+  let unreadRetryAttempt = 0;
   /** The color the way to the open Thread is drawn in, from the extension's settings. */
   let pathColor: PathColor = "neutral";
+  /** Whether Recents avoids repeating trees already shown in a visible project list. */
+  let hideProjectTreesInRecents = false;
+  /** Whether a Recents row was kept visible on the last pass solely because it held focus. */
+  let keptForFocus = false;
+  /** The Recents rows the last pass hid, so a row keeps its display while its Thread is open. */
+  let hiddenInRecents: ReadonlySet<string> = new Set();
+  /** The Threads' statuses on the last pass, to see which just finished a turn or appeared. */
+  let lastStatuses: ReadonlyMap<string, SidebarThreadTreeStatus> | null = null;
+  /**
+   * The Threads that just finished a turn or appeared while Recents avoids repeating trees, and
+   * whose unread mark has not changed since: the mark each had when its wait began, and the timer
+   * that ends the wait (`RECENTS_UNREAD_SETTLE_MS`). Their Recents rows stay as they are until
+   * then. Each wait is its own: replacing or retrying an unread watch neither ends it nor holds
+   * it back.
+   */
+  const awaitingUnread = new Map<string, UnreadWait>();
   let stopSettings: (() => void) | null = null;
   let stopThreadLinks: (() => void) | null = null;
 
@@ -571,26 +863,132 @@ export function activate(
     scheduleApply();
   };
 
+  /** Ends the wait for a Thread's unread mark, whether it is over or no longer needed. */
+  const stopAwaitingUnread = (threadId: string): boolean => {
+    const wait = awaitingUnread.get(threadId);
+    if (wait === undefined) return false;
+    view.clearTimeout(wait.timer);
+    awaitingUnread.delete(threadId);
+    return true;
+  };
+
+  /** Starts the wait on the Thread's mark now: a report ends it only by changing that mark. */
+  const awaitUnread = (threadId: string, mark: boolean | undefined): void => {
+    awaitingUnread.set(threadId, {
+      mark,
+      timer: view.setTimeout(() => {
+        // Nothing changed the mark in time: it decides as it stands, from the next pass on.
+        awaitingUnread.delete(threadId);
+        scheduleApply();
+      }, RECENTS_UNREAD_SETTLE_MS),
+    });
+  };
+
   /**
-   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
-   * a watch starts, so the previous watch keeps the marks until the new one knows something.
+   * Starts the wait for Desktop's unread mark of each Thread that just changed since the last pass,
+   * and ends it for one that is not idle any more or has left the tree. A Thread just changed when
+   * it finished a turn, going from running or waiting to idle, or when it appeared in the tree
+   * idle, which a new Thread does a moment before its first turn starts. A Thread that was unknown
+   * did not finish a turn: on a cold start the host reports Threads it has not read yet as unknown,
+   * then as idle, and no mark follows. The first pass has nothing to compare with, so it waits for
+   * nothing: the Threads already in the tree are not new, and the same holds when the setting has
+   * just been turned on.
    */
-  const watchUnread = (threadIds: readonly string[]): void => {
+  const noteJustChangedThreads = (threads: ReadonlyMap<string, SidebarThreadTreeThread>): void => {
+    const before = lastStatuses;
+    const statuses = new Map<string, SidebarThreadTreeStatus>();
+    for (const [threadId, { status }] of threads) {
+      statuses.set(threadId, status);
+      if (status !== "idle") {
+        stopAwaitingUnread(threadId);
+      } else if (before !== null && !awaitingUnread.has(threadId)) {
+        const was = before.get(threadId);
+        if (was === "running" || was === "pending") {
+          awaitUnread(threadId, unread.get(threadId));
+        } else if (was === undefined) {
+          // A new Thread has had no turn, so its mark is read unless Desktop says otherwise.
+          awaitUnread(threadId, unread.get(threadId) ?? false);
+        }
+      }
+    }
+    for (const threadId of [...awaitingUnread.keys()]) {
+      if (!statuses.has(threadId)) stopAwaitingUnread(threadId);
+    }
+    lastStatuses = statuses;
+  };
+
+  /**
+   * A report ends the wait of a Thread whose own mark it changes, from the mark the Thread had
+   * when the wait began, which may be none. A report that repeats that mark does not: it carries
+   * the marks of Threads that did not change along with one that did. That Thread keeps
+   * waiting, and `RECENTS_UNREAD_SETTLE_MS` ends the wait if its mark never changes.
+   */
+  const settleAwaitedUnread = (known: ReadonlyMap<string, boolean>): void => {
+    if (awaitingUnread.size === 0) return;
+    let settled = false;
+    for (const [threadId, mark] of known) {
+      const wait = awaitingUnread.get(threadId);
+      if (wait !== undefined && wait.mark !== mark)
+        settled = stopAwaitingUnread(threadId) || settled;
+    }
+    if (settled && hideProjectTreesInRecents) scheduleApply();
+  };
+
+  /** Drops what Recents deduplication carries between passes, as when the setting is turned off. */
+  const forgetRecentsMemory = (): void => {
+    for (const { timer } of awaitingUnread.values()) view.clearTimeout(timer);
+    awaitingUnread.clear();
+    lastStatuses = null;
+    hiddenInRecents = new Set();
+  };
+
+  const clearUnreadGraceTimer = (): void => {
+    if (unreadGraceTimer !== undefined) {
+      view.clearTimeout(unreadGraceTimer);
+      unreadGraceTimer = undefined;
+    }
+  };
+
+  const clearUnreadRetryTimer = (): void => {
+    if (unreadRetryTimer !== undefined) {
+      view.clearTimeout(unreadRetryTimer);
+      unreadRetryTimer = undefined;
+    }
+  };
+
+  const scheduleUnreadRetry = (entry: UnreadWatch, key: string): void => {
+    if (
+      disposed ||
+      api.signal.aborted ||
+      unreadRetryTimer !== undefined ||
+      unreadRetryAttempt >= UNREAD_RETRY_DELAYS_MS.length
+    )
+      return;
+    const delay = UNREAD_RETRY_DELAYS_MS[unreadRetryAttempt];
+    if (delay === undefined) return;
+    unreadRetryAttempt += 1;
+    unreadRetryTimer = view.setTimeout(() => {
+      unreadRetryTimer = undefined;
+      if (
+        disposed ||
+        api.signal.aborted ||
+        currentWatch !== entry ||
+        reportingWatch === entry ||
+        unreadKey !== key ||
+        unreadIds.length === 0
+      )
+        return;
+      startUnreadWatch(unreadIds, key);
+    }, delay);
+  };
+
+  const startUnreadWatch = (ids: readonly string[], key: string): void => {
     const threads = api.threads;
     if (!threads.watchUnread || disposed || api.signal.aborted) return;
-    const ids = [...new Set(threadIds)].sort();
-    const key = ids.join("\n");
-    if (key === unreadKey) return;
-    unreadKey = key;
+    clearUnreadRetryTimer();
     // A watch that never reported is replaced outright.
     if (currentWatch !== reportingWatch) stopWatch(currentWatch);
     currentWatch = null;
-    if (ids.length === 0) {
-      stopWatch(reportingWatch);
-      reportingWatch = null;
-      setUnread(new Map());
-      return;
-    }
     const entry: UnreadWatch = { stop: () => undefined };
     currentWatch = entry;
     const receive = (snapshot: DesktopThreadUnreadSnapshot): void => {
@@ -606,15 +1004,80 @@ export function activate(
         reportingWatch = entry;
         if (previous !== null && previous !== entry) stopWatch(previous);
       }
+      if (entry === currentWatch) {
+        clearUnreadGraceTimer();
+        clearUnreadRetryTimer();
+        unreadRetryAttempt = 0;
+        if (unreadExpiredForHiding) {
+          unreadExpiredForHiding = false;
+          if (hideProjectTreesInRecents) scheduleApply();
+        }
+      }
+      // Only a report with marks gets here: the all-unknown one a new or retried watch starts
+      // with returned above, so replacing a watch never ends a wait early. A report that only
+      // repeats a waiting Thread's old mark does not end its wait either.
+      settleAwaitedUnread(known);
       setUnread(known);
     };
     try {
       entry.stop = threads.watchUnread(ids, receive);
+      if (currentWatch === entry && reportingWatch !== entry) {
+        // Keep one deadline across consecutive replacements until a current watch reports booleans.
+        if (unreadGraceTimer === undefined && !unreadExpiredForHiding) {
+          unreadGraceTimer = view.setTimeout(() => {
+            unreadGraceTimer = undefined;
+            if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
+            if (!unreadExpiredForHiding) {
+              unreadExpiredForHiding = true;
+              if (hideProjectTreesInRecents && snapshot) scheduleApply();
+            }
+          }, UNREAD_REPLACEMENT_GRACE_MS);
+        }
+        scheduleUnreadRetry(entry, key);
+      }
     } catch (error) {
-      // The host refused the watch, or is unloading the extension: no marks from it.
+      // The host refused the watch, or is unloading the extension: stop hiding until a later tree
+      // change starts a reporting watch.
+      clearUnreadGraceTimer();
+      clearUnreadRetryTimer();
       if (currentWatch === entry) currentWatch = null;
+      if (reportingWatch !== null && !unreadExpiredForHiding) {
+        unreadExpiredForHiding = true;
+        if (hideProjectTreesInRecents && snapshot) scheduleApply();
+      }
       if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
     }
+  };
+
+  /**
+   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
+   * a watch starts, so the previous watch keeps the marks until the new one knows something. If
+   * a watch fails to report a boolean (for example while Desktop's renderer module catalog is
+   * still loading at startup), it retries with bounded backoff; if a replacement watch stalls
+   * past `UNREAD_REPLACEMENT_GRACE_MS`, old read values stop authorizing hiding in Recents until
+   * a current watch reports again.
+   */
+  const watchUnread = (threadIds: readonly string[]): void => {
+    const threads = api.threads;
+    if (!threads.watchUnread || disposed || api.signal.aborted) return;
+    const ids = [...new Set(threadIds)].sort();
+    const key = ids.join("\n");
+    if (key === unreadKey) return;
+    unreadKey = key;
+    unreadIds = ids;
+    unreadRetryAttempt = 0;
+    clearUnreadRetryTimer();
+    if (ids.length === 0) {
+      clearUnreadGraceTimer();
+      if (currentWatch !== reportingWatch) stopWatch(currentWatch);
+      currentWatch = null;
+      stopWatch(reportingWatch);
+      reportingWatch = null;
+      unreadExpiredForHiding = false;
+      setUnread(new Map());
+      return;
+    }
+    startUnreadWatch(ids, key);
   };
 
   const apply = (): void => {
@@ -660,7 +1123,7 @@ export function activate(
     }
 
     // Rows of collapsed lists are left to Desktop until they are shown again.
-    const planned: (MountedRow & SidebarThreadTreeRowInput & { renderable: boolean })[] = [];
+    const planned: PlannedRow[] = [];
     for (const row of mounted) {
       if (!isRowListVisible(row.element)) continue;
       const item = row.element.closest<HTMLElement>('[role="listitem"]');
@@ -701,6 +1164,7 @@ export function activate(
       });
     }
     laidOut = threads;
+    if (hideProjectTreesInRecents) noteJustChangedThreads(threads);
     // The open Thread's tree is drawn in the path color, at full strength along this way.
     const way = new Set(
       current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
@@ -730,6 +1194,21 @@ export function activate(
       handoffs: handoffs.links,
       handoffExpanded: isFoldExpanded,
     });
+    const recents = hideProjectTreesInRecents
+      ? keepVisibleProjectTreesOutOfRecents(
+          planned,
+          plans,
+          threads,
+          unread,
+          unreadExpiredForHiding,
+          current,
+          root.activeElement,
+          inert,
+          { awaitingUnread, hidden: hiddenInRecents },
+        )
+      : NO_RECENTS_PASS;
+    keptForFocus = recents.keptForFocus;
+    hiddenInRecents = recents.hidden;
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
     // nothing may be hidden for it there.
     const broken = new Set<string>();
@@ -850,7 +1329,7 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, element, false);
     }
     for (const previous of lastTouchedRows) {
-      if (touched.has(previous) || !previous.isConnected) continue;
+      if (touched.has(previous)) continue;
       clearSidebarThreadTreeRow(api, previous);
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
@@ -872,14 +1351,20 @@ export function activate(
     }
   };
 
-  const SIDEBAR_ATTRIBUTE_FILTER = [
+  /** What the sidebar observer watched before Recents deduplication existed. */
+  const BASE_SIDEBAR_ATTRIBUTE_FILTER = [
     ACTIVE_ATTRIBUTE,
     TITLE_ATTRIBUTE,
     AGENT_ICON_ATTRIBUTE,
     "data-app-action-sidebar-project-collapsed",
     "data-app-action-sidebar-section-collapsed",
   ];
-  const FALLBACK_ATTRIBUTE_FILTER = [...SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
+  /** The same, plus what Recents deduplication reads, while the setting is on. */
+  const RECENTS_DEDUP_ATTRIBUTE_FILTER = [
+    ...BASE_SIDEBAR_ATTRIBUTE_FILTER,
+    ...RECENTS_DEDUP_ATTRIBUTES,
+  ];
+  const FALLBACK_ATTRIBUTE_FILTER = [...BASE_SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
 
   const isSidebarMutationRelevant = (mutation: MutationRecord, attached: boolean): boolean => {
     const target =
@@ -887,6 +1372,18 @@ export function activate(
     if (!target) return false;
     // The module's own nodes must not start another pass.
     if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) return false;
+    if (
+      mutation.type === "attributes" &&
+      mutation.attributeName !== null &&
+      RECENTS_DEDUP_ATTRIBUTES.has(mutation.attributeName)
+    ) {
+      // The observer is bound without these attributes while the setting is off; this only
+      // guards against a record of one that still reaches it.
+      if (!hideProjectTreesInRecents) return false;
+      // Ignore `inert` mutations written by `createSidebarThreadTreeInert`; let host-owned `inert`
+      // on project wrappers or listitems trigger a pass.
+      if (mutation.attributeName === "inert" && inert.consumeSelfMutation(target)) return false;
+    }
     if (!attached) {
       if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) return true;
       const touchesSidebar =
@@ -911,8 +1408,7 @@ export function activate(
   };
 
   const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
-  let observedSidebar: Element | null = null;
-  let observedSidebarParent: Element | null = null;
+  let observedSidebars: { element: Element; parent: Element | null }[] = [];
   let trackedComposers: Element[] = [];
   let composerAncestors = new Set<Element>();
 
@@ -921,10 +1417,22 @@ export function activate(
       into.add(parent);
   };
 
+  const sidebarsMatch = (): boolean => {
+    const currentSidebars = [...root.querySelectorAll(SIDEBAR_SELECTOR)];
+    return (
+      currentSidebars.length === observedSidebars.length &&
+      currentSidebars.every(
+        (element, index) =>
+          element === observedSidebars[index]?.element &&
+          element.parentElement === observedSidebars[index]?.parent,
+      )
+    );
+  };
+
   const sidebarObserver = ObserverCtor
     ? new ObserverCtor((mutations) => {
         if (disposed || api.signal.aborted) return;
-        if (observedSidebar === null) {
+        if (observedSidebars.length === 0) {
           if (root.querySelector(SIDEBAR_SELECTOR)) {
             bindObservers();
             scheduleApply();
@@ -945,23 +1453,33 @@ export function activate(
   const composerAttrObserver = ObserverCtor
     ? new ObserverCtor(() => {
         if (disposed || api.signal.aborted) return;
-        if (observedSidebar) bindLifecycle();
+        if (observedSidebars.length > 0) bindLifecycle();
         scheduleApply();
       })
     : null;
 
-  // Non-subtree (`subtree: false`) lifecycle observer on ancestors of the sidebar scroll container
-  // and any mounted composer portals: catches sidebar or composer unmount/remount without ever
+  // Non-subtree (`subtree: false`) lifecycle observer on ancestors of every mounted sidebar scroll
+  // container and composer portal: catches sidebar or composer unmount/remount without ever
   // firing on conversation transcript streaming.
   const lifecycleObserver = ObserverCtor
     ? new ObserverCtor((mutations) => {
         if (disposed || api.signal.aborted) return;
-        if (
-          !observedSidebar ||
-          !observedSidebar.isConnected ||
-          !observedSidebar.matches(SIDEBAR_SELECTOR) ||
-          observedSidebar.parentElement !== observedSidebarParent
-        ) {
+        const sidebarDisconnected =
+          observedSidebars.length === 0 ||
+          observedSidebars.some(
+            ({ element, parent }) =>
+              !element.isConnected ||
+              !element.matches(SIDEBAR_SELECTOR) ||
+              element.parentElement !== parent,
+          );
+        const sidebarAdded = mutations.some((mutation) => {
+          if (mutation.type !== "childList") return false;
+          for (const node of mutation.addedNodes) {
+            if (node instanceof view.Element && node.matches(SIDEBAR_SELECTOR)) return true;
+          }
+          return false;
+        });
+        if (sidebarDisconnected || (sidebarAdded && !sidebarsMatch())) {
           bindObservers();
           scheduleApply();
           return;
@@ -993,20 +1511,22 @@ export function activate(
     lifecycleObserver?.disconnect();
     trackedComposers = [];
     composerAncestors = new Set<Element>();
-    if (!lifecycleObserver || !observedSidebar) return;
+    if (!lifecycleObserver || observedSidebars.length === 0) return;
 
     const watched = new Set<Element>();
-    collectAncestors(observedSidebar, watched);
+    for (const { element } of observedSidebars) {
+      collectAncestors(element, watched);
+      lifecycleObserver.observe(element, {
+        attributes: true,
+        attributeFilter: ["data-app-action-sidebar-scroll"],
+        subtree: false,
+      });
+    }
     trackedComposers = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
     for (const portal of trackedComposers) {
       collectAncestors(portal, composerAncestors);
       for (const ancestor of composerAncestors) watched.add(ancestor);
     }
-    lifecycleObserver.observe(observedSidebar, {
-      attributes: true,
-      attributeFilter: ["data-app-action-sidebar-scroll"],
-      subtree: false,
-    });
     for (const ancestor of watched) {
       lifecycleObserver.observe(ancestor, { childList: true, subtree: false });
     }
@@ -1014,22 +1534,27 @@ export function activate(
 
   const bindObservers = (): void => {
     sidebarObserver?.disconnect();
+    inert.clearSelfMutations();
     composerAttrObserver?.disconnect();
     lifecycleObserver?.disconnect();
     trackedComposers = [];
     composerAncestors = new Set<Element>();
     if (!sidebarObserver) return;
 
-    const sidebar = root.querySelector(SIDEBAR_SELECTOR);
-    if (sidebar) {
-      observedSidebar = sidebar;
-      observedSidebarParent = sidebar.parentElement;
-      sidebarObserver.observe(sidebar, {
-        attributes: true,
-        attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
-        childList: true,
-        subtree: true,
-      });
+    const sidebars = [...root.querySelectorAll(SIDEBAR_SELECTOR)];
+    if (sidebars.length > 0) {
+      observedSidebars = sidebars.map((element) => ({ element, parent: element.parentElement }));
+      for (const sidebar of sidebars) {
+        sidebarObserver.observe(sidebar, {
+          attributes: true,
+          // The attributes only Recents deduplication reads are watched while the setting is on.
+          attributeFilter: hideProjectTreesInRecents
+            ? RECENTS_DEDUP_ATTRIBUTE_FILTER
+            : BASE_SIDEBAR_ATTRIBUTE_FILTER,
+          childList: true,
+          subtree: true,
+        });
+      }
       composerAttrObserver?.observe(root.documentElement, {
         attributes: true,
         attributeFilter: [COMPOSER_THREAD_ATTRIBUTE],
@@ -1037,8 +1562,7 @@ export function activate(
       });
       bindLifecycle();
     } else {
-      observedSidebar = null;
-      observedSidebarParent = null;
+      observedSidebars = [];
       sidebarObserver.observe(root.documentElement, {
         attributes: true,
         attributeFilter: FALLBACK_ATTRIBUTE_FILTER,
@@ -1052,18 +1576,11 @@ export function activate(
 
   const syncObserverScope = (): void => {
     if (disposed || api.signal.aborted || !sidebarObserver) return;
-    if (observedSidebar === null) {
-      if (root.querySelector(SIDEBAR_SELECTOR)) bindObservers();
-      return;
-    }
-    if (
-      !observedSidebar.isConnected ||
-      !observedSidebar.matches(SIDEBAR_SELECTOR) ||
-      observedSidebar.parentElement !== observedSidebarParent
-    ) {
+    if (!sidebarsMatch()) {
       bindObservers();
       return;
     }
+    if (observedSidebars.length === 0) return;
     const portals = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
     if (
       portals.length !== trackedComposers.length ||
@@ -1075,10 +1592,10 @@ export function activate(
 
   const disconnectObservers = (): void => {
     sidebarObserver?.disconnect();
+    inert.clearSelfMutations();
     composerAttrObserver?.disconnect();
     lifecycleObserver?.disconnect();
-    observedSidebar = null;
-    observedSidebarParent = null;
+    observedSidebars = [];
     trackedComposers = [];
     composerAncestors = new Set<Element>();
   };
@@ -1086,22 +1603,40 @@ export function activate(
   bindObservers();
 
   const stopUnreadWatches = (): void => {
+    clearUnreadGraceTimer();
+    clearUnreadRetryTimer();
     stopWatch(currentWatch);
     if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
     currentWatch = null;
     reportingWatch = null;
+    unreadIds = [];
+    unreadRetryAttempt = 0;
+    unreadExpiredForHiding = false;
+    forgetRecentsMemory();
   };
 
-  const showPathColor = (color: PathColor): void => {
-    if (disposed || api.signal.aborted || color === pathColor) return;
-    pathColor = color;
-    setSidebarThreadTreePathColor(api, root, color);
+  const applySettings = (values: unknown): void => {
+    if (disposed || api.signal.aborted) return;
+    const nextColor = pathColorOf(values);
+    if (nextColor !== pathColor) {
+      pathColor = nextColor;
+      setSidebarThreadTreePathColor(api, root, nextColor);
+    }
+    const nextHideRecents = hideProjectTreesInRecentsOf(values);
+    if (nextHideRecents !== hideProjectTreesInRecents) {
+      hideProjectTreesInRecents = nextHideRecents;
+      if (!nextHideRecents) forgetRecentsMemory();
+      // What the sidebar observer watches depends on the setting, so it is bound again. A pass
+      // follows, for a change the old observer had not delivered yet.
+      bindObservers();
+      if (snapshot) scheduleApply();
+    }
   };
 
   /**
-   * Draws the way to the open Thread in the color the extension's settings pick. Desktop hands
-   * its scripts those settings next to this API and reports what its settings form saves. On a
-   * host without them, or when they cannot be read, the way keeps the guides' own color.
+   * Reads Desktop extension settings (`pathColor`, `hideProjectTreesInRecents`) and follows what
+   * Desktop's settings form saves. On a host without `storage`, or when reading fails, defaults
+   * stay in effect.
    */
   const watchSettings = (): void => {
     const storage = (api as { readonly storage?: Partial<DesktopExtensionStorageApi> }).storage;
@@ -1111,7 +1646,7 @@ export function activate(
     try {
       stopSettings = storage.onChange((values) => {
         saved = true;
-        showPathColor(pathColorOf(values));
+        applySettings(values);
       });
     } catch (error) {
       if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
@@ -1124,13 +1659,19 @@ export function activate(
     }
     reading.then(
       (values) => {
-        if (!saved) showPathColor(pathColorOf(values));
+        if (!saved) applySettings(values);
       },
       (error: unknown) => {
         if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
       },
     );
   };
+
+  const onFocusOut = (): void => {
+    if (disposed || api.signal.aborted || !hideProjectTreesInRecents || !keptForFocus) return;
+    scheduleApply();
+  };
+  root.addEventListener("focusout", onFocusOut, { signal: api.signal });
 
   const stopSettingsWatch = (): void => {
     try {
@@ -1154,17 +1695,23 @@ export function activate(
     if (disposed) return;
     disposed = true;
     cancelScheduledApply();
+    root.removeEventListener("focusout", onFocusOut);
     stopUnreadWatches();
     stopSettingsWatch();
     stopThreadLinksWatch();
     disconnectObservers();
     inert.release();
+    for (const row of lastTouchedRows) {
+      clearSidebarThreadTreeRow(api, row);
+      setSidebarThreadTreeRowHidden(api, row, false);
+    }
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
   };
 
   api.track(() => {
     cancelScheduledApply();
+    root.removeEventListener("focusout", onFocusOut);
     stopUnreadWatches();
     stopSettingsWatch();
     stopThreadLinksWatch();
