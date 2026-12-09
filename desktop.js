@@ -416,6 +416,85 @@
     return chinese ? `${title}\uFF0C${said}\uFF0C${fold.expanded ? "\u6536\u8D77" : "\u5C55\u5F00"}` : `${title}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
   }
 
+  // src/desktop-role.ts
+  var AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
+  var ROLE_AVATAR_ATTRIBUTE = "data-codexhost-sidebar-role-avatar";
+  var ROLE_BADGE_ATTRIBUTE = "data-codexhost-sidebar-role-badge";
+  var DECORATIONS = `[${AGENT_ICON_ATTRIBUTE}], [${ROLE_BADGE_ATTRIBUTE}]`;
+  var roleMutations = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributeFilter: [
+      AGENT_ICON_ATTRIBUTE,
+      ROLE_AVATAR_ATTRIBUTE,
+      ROLE_BADGE_ATTRIBUTE,
+      "src",
+      "style",
+      "title",
+      "aria-label"
+    ]
+  };
+  function readRole(row, signature) {
+    const slot = row.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`);
+    const avatar = slot?.querySelector(`:scope > [${ROLE_AVATAR_ATTRIBUTE}]`);
+    if (!slot || !avatar) return void 0;
+    const sibling = slot.nextElementSibling;
+    const badge = sibling?.hasAttribute(ROLE_BADGE_ATTRIBUTE) ? sibling : null;
+    return { slot, avatar, badge, signature };
+  }
+  function containsDecoration(node) {
+    if (node.nodeType !== 1) return false;
+    const element = node;
+    return element.matches(DECORATIONS) || element.querySelector(DECORATIONS) !== null;
+  }
+  function observeDesktopRoles(Observer, schedule) {
+    let sources = /* @__PURE__ */ new Map();
+    let revision = 0;
+    function invalidate(records) {
+      let changed = false;
+      for (const record of records) {
+        const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        if (!target) continue;
+        if (!target.closest(DECORATIONS) && record.attributeName !== AGENT_ICON_ATTRIBUTE && record.attributeName !== ROLE_BADGE_ATTRIBUTE && ![...record.addedNodes, ...record.removedNodes].some(containsDecoration)) continue;
+        for (let row = target; row; row = row.parentElement) {
+          if (sources.delete(row)) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      return changed;
+    }
+    const observer = Observer ? new Observer((records) => {
+      if (invalidate(records)) schedule();
+    }) : null;
+    return {
+      beginRead() {
+        if (observer) invalidate(observer.takeRecords());
+        observer?.disconnect();
+        const previous = sources;
+        sources = /* @__PURE__ */ new Map();
+        return (rows) => {
+          for (const row of rows ?? []) {
+            if (!sources.has(row)) {
+              observer?.observe(row, roleMutations);
+              const role2 = observer && previous.has(row) ? previous.get(row) : readRole(row, ++revision);
+              sources.set(row, role2);
+            }
+            const role = sources.get(row);
+            if (role) return role;
+          }
+          return void 0;
+        };
+      },
+      disconnect() {
+        observer?.disconnect();
+        sources.clear();
+      }
+    };
+  }
+
   // src/delegation.ts
   var NO_DELEGATION_TIME = -1;
   function isRecord2(value) {
@@ -1032,7 +1111,7 @@
   var NATIVE_ROW_BUTTON_SELECTOR = "[data-interactive-row-button]";
   var NATIVE_ACTION_SELECTOR = "button[aria-label]:not([data-interactive-row-button])";
   var NATIVE_TITLE_SELECTOR = "[data-thread-title]";
-  var AGENT_ICON_SELECTOR = "[data-codexhost-sidebar-agent-icon]";
+  var AGENT_ICON_SELECTOR = `[${AGENT_ICON_ATTRIBUTE}]`;
   var ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
   var SELECTED_ATTRIBUTE = "data-app-action-sidebar-thread-selected";
   var CYCLE_ITEM_ATTRIBUTE = "data-sidebar-cycle-item";
@@ -1524,7 +1603,25 @@
     if (node.current) row.setAttribute("aria-current", "page");
     const identity = ownerDocument.createElement(node.descendants > 0 ? "button" : "span");
     identity.className = SIDEBAR_TREE_IDENTITY_CLASS;
-    identity.append(createAgentIconElement(node.harness, SIDEBAR_TREE_ICON_PX, ownerDocument));
+    const role = node.role;
+    if (role) {
+      const slot = ownerDocument.createElement("span");
+      slot.setAttribute(AGENT_ICON_ATTRIBUTE, role.slot.getAttribute(AGENT_ICON_ATTRIBUTE) ?? node.agent);
+      slot.style.cssText = role.slot.style.cssText;
+      slot.role = "img";
+      slot.ariaLabel = role.slot.ariaLabel;
+      slot.title = role.slot.title;
+      const avatar = role.avatar.cloneNode(true);
+      avatar.querySelector(":scope > img")?.addEventListener(
+        "error",
+        () => avatar.replaceChildren(createAgentIconElement(node.harness, 13, ownerDocument)),
+        { once: true }
+      );
+      slot.append(avatar);
+      identity.append(slot);
+    } else {
+      identity.append(createAgentIconElement(node.harness, SIDEBAR_TREE_ICON_PX, ownerDocument));
+    }
     if (node.descendants > 0) {
       const label = node.expanded ? labels.collapse(node.descendants) : labels.expand(node.descendants);
       identity.setAttribute("type", "button");
@@ -1534,14 +1631,24 @@
       identity.title = label;
       identity.append(chevron(ownerDocument));
       row.setAttribute("aria-expanded", String(node.expanded));
-    } else {
+    } else if (!role) {
       identity.setAttribute("aria-hidden", "true");
     }
     const title = ownerDocument.createElement("span");
     title.className = SIDEBAR_TREE_TITLE_CLASS;
     title.textContent = node.title;
     title.title = node.title;
-    row.append(identity, title);
+    row.append(identity);
+    if (role?.badge) {
+      const caption = ownerDocument.createElement("span");
+      caption.className = "cxh-tree-caption";
+      const badge = role.badge.cloneNode(true);
+      badge.style.removeProperty("max-width");
+      caption.append(badge, title);
+      row.append(caption);
+    } else {
+      row.append(title);
+    }
     const indicator = node.unread ? "unread" : node.status;
     const status = statusNode(ownerDocument, indicator, labels.status(indicator));
     if (status) row.append(status);
@@ -1644,7 +1751,8 @@
         view.root.way,
         view.status,
         view.unread,
-        view.root.harness.signature
+        view.root.harness.signature,
+        view.root.role?.signature
       ] : [view.root.title, view.root.current, view.root.way],
       view.nodes.map((node) => [
         node.threadId,
@@ -1652,6 +1760,7 @@
         node.title,
         node.agent,
         node.harness.signature,
+        node.role?.signature,
         node.status,
         node.unread,
         node.current,
@@ -2238,7 +2347,6 @@
   var SECTION_HEADING_ATTRIBUTE = "data-app-action-sidebar-section-heading";
   var RECENTS_SECTION_HEADINGS = /* @__PURE__ */ new Set(["Tasks", "Recents"]);
   var HIDDEN_PROJECT_ANCESTOR_SELECTOR = '[hidden], [inert], [aria-hidden="true"], [data-app-action-sidebar-section-collapsed="true"]';
-  var AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
   var ACTIVE_ATTRIBUTE2 = "data-app-action-sidebar-thread-active";
   var SELECTED_ATTRIBUTE2 = "data-app-action-sidebar-thread-selected";
   var PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
@@ -2467,6 +2575,8 @@
       }
     })();
     let disposed = false;
+    const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
+    const roles = observeDesktopRoles(ObserverCtor, () => scheduleApply());
     const inert = createSidebarThreadTreeInert(api.id);
     let observedRows = [];
     const syncInert = () => {
@@ -2885,6 +2995,7 @@
       };
       const rows = byThread(mounted);
       nativeRows = rows;
+      const nativeRole = roles.beginRead();
       const sampledIcons = collectSampledIcons(observedRows);
       const current = openThreadId(rows);
       if (current === null || !Object.hasOwn(parents, current)) expandedForThreadId = null;
@@ -2990,7 +3101,7 @@
       };
       const nativeTitle = (threadId) => rows.get(threadId)?.[0]?.getAttribute(TITLE_ATTRIBUTE)?.trim() || void 0;
       const nativeAgent = (threadId) => rows.get(threadId)?.[0]?.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`)?.getAttribute(AGENT_ICON_ATTRIBUTE)?.trim() || void 0;
-      const display = (threadId) => {
+      const display = (threadId, drawn = false) => {
         const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
         const fallback = !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
         const harnessId = node?.harnessId ?? fallback?.agent ?? nativeAgent(threadId) ?? "codex";
@@ -3000,6 +3111,7 @@
           title: nativeTitle(threadId) ?? describedTitle ?? harness.name,
           agent: harnessId,
           harness,
+          role: drawn ? nativeRole(rows.get(threadId)) : void 0,
           current: threadId === current,
           way: way.has(threadId)
         };
@@ -3011,17 +3123,15 @@
           ...firstUnread === void 0 ? {} : { unread: { threadId: firstUnread, title: display(firstUnread).title } }
         };
       };
-      const viewOf = (tree, handoff = [], handoffFold) => ({
+      const viewOf = (tree, rootDisplay) => ({
         ...tree,
         nodes: tree.nodes.map((node) => ({
           ...node,
-          ...display(node.threadId),
+          ...display(node.threadId, rootDisplay !== "folded"),
           opens: opensOf(node.activity)
         })),
-        root: display(tree.threadId),
-        opens: opensOf(tree.activity),
-        ...handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {},
-        ...handoff.length > 0 && handoffFold ? { handoffFold } : {}
+        root: display(tree.threadId, rootDisplay === "drawn"),
+        opens: opensOf(tree.activity)
       });
       const locale = detectLocale(root);
       const labels = sidebarThreadTreeLabels(locale);
@@ -3039,14 +3149,13 @@
         if (plan.kind === "root" || plan.kind === "virtual") {
           setSidebarThreadTreeRowHidden(api, row.element, false);
           const render = plan.kind === "root" ? renderSidebarThreadTreeRoot : renderSidebarThreadTreeVirtual;
-          render(
-            api,
-            row.element,
-            viewOf(plan.tree, plan.handoff, plan.handoffFold),
-            labels,
-            handlers,
-            locale
-          );
+          const tree = viewOf(plan.tree, plan.kind === "root" ? "native" : "drawn");
+          if (plan.handoff?.length) {
+            const folded = plan.handoffFold?.expanded === false;
+            tree.handoff = plan.handoff.map((unit) => viewOf(unit, folded ? "folded" : "drawn"));
+            if (plan.handoffFold) tree.handoffFold = plan.handoffFold;
+          }
+          render(api, row.element, tree, labels, handlers, locale);
           continue;
         }
         clearSidebarThreadTreeRow(api, row.element);
@@ -3111,7 +3220,6 @@
         return false;
       return true;
     };
-    const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
     let observedSidebars = [];
     let trackedComposers = [];
     let composerAncestors = /* @__PURE__ */ new Set();
@@ -3251,6 +3359,7 @@
       }
     };
     const disconnectObservers = () => {
+      roles.disconnect();
       sidebarObserver?.disconnect();
       inert.clearSelfMutations();
       composerAttrObserver?.disconnect();

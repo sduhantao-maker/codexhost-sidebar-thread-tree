@@ -1,4 +1,5 @@
 import type { DesktopExtensionApiV1 } from "@codexhost/shared-contracts";
+import { AGENT_ICON_ATTRIBUTE, type SidebarThreadRole } from "./desktop-role.js";
 import { HANDED_OFF_SEPARATOR, type HandedOffPart } from "./handoff.js";
 import { SIDEBAR_TREE_MOTION_ATTRIBUTE, cancelSidebarThreadTreeMotion } from "./motion.js";
 import {
@@ -17,7 +18,7 @@ import {
 } from "./tree.js";
 
 /**
- * DOM for the delegated-children tree of Codex Desktop's sidebar. Native nodes are never moved,
+ * DOM for the delegated-children tree of Codex Desktop's sidebar. Native rows are never moved,
  * wrapped or cloned, and native elements are only decorated or hidden through `api.dom.mark` +
  * `desktop.css` so disabling the extension restores the native sidebar cleanly. The one exception
  * is `inert` on the native elements `desktop.css` hides (`createSidebarThreadTreeInert`): no mark
@@ -134,7 +135,7 @@ const NATIVE_ROW_BUTTON_SELECTOR = "[data-interactive-row-button]";
 /** Desktop's own buttons on a row (pin, archive), not the row's main button. */
 const NATIVE_ACTION_SELECTOR = "button[aria-label]:not([data-interactive-row-button])";
 const NATIVE_TITLE_SELECTOR = "[data-thread-title]";
-const AGENT_ICON_SELECTOR = "[data-codexhost-sidebar-agent-icon]";
+const AGENT_ICON_SELECTOR = `[${AGENT_ICON_ATTRIBUTE}]`;
 const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
 const SELECTED_ATTRIBUTE = "data-app-action-sidebar-thread-selected";
 /**
@@ -155,6 +156,7 @@ export interface SidebarThreadTreeDisplay {
   title: string;
   agent: string;
   harness: SidebarHarnessIcon;
+  role?: SidebarThreadRole | undefined;
   /** The Thread the main view currently shows. */
   current: boolean;
   /** The Thread is on the way from the open Thread up to its tree's root, both ends included. */
@@ -927,7 +929,26 @@ function treeRow(
 
   const identity = ownerDocument.createElement(node.descendants > 0 ? "button" : "span");
   identity.className = SIDEBAR_TREE_IDENTITY_CLASS;
-  identity.append(createAgentIconElement(node.harness, SIDEBAR_TREE_ICON_PX, ownerDocument));
+  const role = node.role;
+  if (role) {
+    const slot = ownerDocument.createElement("span");
+    slot.setAttribute(AGENT_ICON_ATTRIBUTE, role.slot.getAttribute(AGENT_ICON_ATTRIBUTE) ?? node.agent);
+    slot.style.cssText = role.slot.style.cssText;
+    slot.role = "img";
+    slot.ariaLabel = role.slot.ariaLabel;
+    slot.title = role.slot.title;
+    const avatar = role.avatar.cloneNode(true) as HTMLElement;
+    // Desktop's image listener stays with the original; the copy needs its own fallback.
+    avatar.querySelector(":scope > img")?.addEventListener(
+      "error",
+      () => avatar.replaceChildren(createAgentIconElement(node.harness, 13, ownerDocument)),
+      { once: true },
+    );
+    slot.append(avatar);
+    identity.append(slot);
+  } else {
+    identity.append(createAgentIconElement(node.harness, SIDEBAR_TREE_ICON_PX, ownerDocument));
+  }
   if (node.descendants > 0) {
     const label = node.expanded
       ? labels.collapse(node.descendants)
@@ -939,7 +960,7 @@ function treeRow(
     identity.title = label;
     identity.append(chevron(ownerDocument));
     row.setAttribute("aria-expanded", String(node.expanded));
-  } else {
+  } else if (!role) {
     identity.setAttribute("aria-hidden", "true");
   }
 
@@ -947,7 +968,18 @@ function treeRow(
   title.className = SIDEBAR_TREE_TITLE_CLASS;
   title.textContent = node.title;
   title.title = node.title;
-  row.append(identity, title);
+  row.append(identity);
+  if (role?.badge) {
+    const caption = ownerDocument.createElement("span");
+    caption.className = "cxh-tree-caption";
+    const badge = role.badge.cloneNode(true) as HTMLElement;
+    // Desktop measures the native title; the copy has its own available width.
+    badge.style.removeProperty("max-width");
+    caption.append(badge, title);
+    row.append(caption);
+  } else {
+    row.append(title);
+  }
   // A running or waiting Thread is never marked unread, so the mark only replaces idle or unknown.
   const indicator: SidebarThreadTreeIndicator = node.unread ? "unread" : node.status;
   const status = statusNode(ownerDocument, indicator, labels.status(indicator));
@@ -1105,6 +1137,7 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
           view.status,
           view.unread,
           view.root.harness.signature,
+          view.root.role?.signature,
         ]
       : [view.root.title, view.root.current, view.root.way],
     view.nodes.map((node) => [
@@ -1113,6 +1146,7 @@ function presentationValue(view: SidebarThreadTreeView, withRoot: boolean): unkn
       node.title,
       node.agent,
       node.harness.signature,
+      node.role?.signature,
       node.status,
       node.unread,
       node.current,

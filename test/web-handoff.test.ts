@@ -252,7 +252,24 @@ describe("context handoffs on Web", () => {
   it("reads Web's row keys and writes Web's relative time", () => {
     expect(threadIdOfRowKey("recent:abc")).toBe("abc");
     expect(threadIdOfRowKey("session:abc")).toBe("abc");
+    expect(threadIdOfRowKey("linked:codex-project:proj-1:abc")).toBe("abc");
+    expect(threadIdOfRowKey("linked:remote:host-1:codex-project:proj-1:abc")).toBe("abc");
+    expect(threadIdOfRowKey("linked:local-ws:abc")).toBe("abc");
+    expect(threadIdOfRowKey("linked:abc")).toBeNull();
+    expect(threadIdOfRowKey("linked::abc")).toBeNull();
+    expect(threadIdOfRowKey("linked:codex-project:proj-1:")).toBeNull();
     expect(threadIdOfRowKey("workspace:codex-project:x")).toBeNull();
+    expect(threadIdOfRowKey("section:pinned")).toBeNull();
+    expect(threadIdOfRowKey("host:remote-1")).toBeNull();
+    expect(threadIdOfRowKey("overflow:")).toBeNull();
+    expect(threadIdOfRowKey("overflow:workspaces")).toBeNull();
+    expect(threadIdOfRowKey("recent:overflow-children:parent-1")).toBeNull();
+    expect(threadIdOfRowKey("session:overflow-children:parent-1")).toBeNull();
+    expect(threadIdOfRowKey("linked:codex-project:proj-1:overflow-children:parent-1")).toBeNull();
+    expect(threadIdOfRowKey("group:room-1")).toBeNull();
+    expect(threadIdOfRowKey("recent-group:room-1")).toBeNull();
+    expect(threadIdOfRowKey("pinned-group:room-1")).toBeNull();
+    expect(threadIdOfRowKey("search:query")).toBeNull();
     expect(webTimeLabel(NOW - 30_000, NOW, true)).toBe("刚刚");
     expect(webTimeLabel(NOW - 2 * 86_400_000, NOW, true)).toBe("2天");
     expect(webTimeLabel(NOW - 3 * 3_600_000, NOW, false)).toBe("3h");
@@ -1218,6 +1235,12 @@ interface Listed {
   rowClass?: string;
   /** `aria-selected="true"` on the row. */
   selected?: boolean;
+  /** `aria-current="page"` on the row. */
+  current?: boolean;
+  /** Nesting depth (`0` for root, `1` for direct child). */
+  depth?: number;
+  /** Direct children rendered under this branch in Web's `[role="group"]`. */
+  children?: readonly Listed[];
 }
 
 /**
@@ -1225,12 +1248,14 @@ interface Listed {
  * row inside Web's hover card; the title in a group with what Web sets before it, so nothing
  * follows the title; then the end of the row, the time and Web's row buttons
  * (`[data-row-actions]`), which take the time's place under the pointer. Pinned lists a Thread
- * under a `session:` key and Recent under `recent:`; the rows of a pinned Thread say so. Group
- * member and Role rows carry `[data-group-prefix]`, `[data-role-badge]` and `[data-role-avatar]`
- * in place of `[data-harness-id]`.
+ * under a `session:` key, Recent under `recent:`, and cross-project copies under
+ * `linked:<group.key>:`; the rows of a pinned Thread say so. Group member and Role rows carry
+ * `[data-group-prefix]`, `[data-role-badge]` and `[data-role-avatar]` in place of
+ * `[data-harness-id]`.
  */
-function currentBranch(key: "session" | "recent", thread: Listed): HTMLElement {
+function currentBranch(key: string, thread: Listed): HTMLElement {
   const pinned = thread.pinned === true;
+  const depth = thread.depth ?? 0;
   const agent = thread.agent ?? "codex";
   const hasRoleAvatar = thread.roleAvatar ?? Boolean(thread.role);
   const identity = hasRoleAvatar
@@ -1241,9 +1266,22 @@ function currentBranch(key: "session" | "recent", thread: Listed): HTMLElement {
     : "";
   const roleBadge = thread.role ? `<span data-role-badge="">${thread.role}</span>` : "";
   const rowClass = thread.rowClass ? `sessionRow ${thread.rowClass}` : "sessionRow";
+  const selected = thread.selected === true || thread.current === true;
+  const currentAttr = thread.current === true ? ' aria-current="page"' : "";
+  const expandedAttr = thread.children?.length ? ' aria-expanded="true"' : "";
   const holder = document.createElement("div");
-  holder.innerHTML = `<div class="branch" data-thread-branch="${thread.id}"><span class="hoverCard"><div data-row-key="${key}:${thread.id}" data-thread-depth="0" data-thread-sortable="${String(key === "recent")}" data-thread-pinned="${String(pinned)}" role="treeitem" aria-selected="${String(thread.selected === true)}" aria-level="1" tabindex="-1" draggable="true" class="${rowClass}"><div class="sessionMain"><span class="slot"><div data-slot="sidebar.session.row.identity" style="display: contents;">${identity}</div><span class="statusOverlay"><div data-slot="sidebar.session.row.leading" style="display: contents;"></div></span></span><span class="titleGroup"><div data-slot="sidebar.session.row.titlePrefix" style="display: contents;">${groupPrefix}${roleBadge}</div><span data-session-title="true" class="title"><span class="titleText">Plan ${thread.id}</span></span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5天</span><span data-row-actions="" class="rowActions"><span><button type="button" aria-label="会话“Plan ${thread.id}”的操作" aria-haspopup="menu" aria-expanded="false"><svg></svg></button></span><span class="quickActions"><div data-slot="sidebar.workspaces.session.row.action" style="display: contents;"><button type="button" aria-label="归档会话"><svg></svg></button><button type="button" aria-label="${pinned ? "取消置顶" : "置顶会话"}"><svg></svg></button></div></span></span></span></div></div></span><span role="status"></span></div>`;
-  return must(holder.firstElementChild as HTMLElement | null, `${thread.id}'s branch`);
+  holder.innerHTML = `<div class="branch" data-thread-branch="${thread.id}"><span class="hoverCard"><div data-row-key="${key}:${thread.id}" data-thread-depth="${String(depth)}" data-thread-sortable="${String(key === "recent")}" data-thread-pinned="${String(pinned)}" role="treeitem" aria-selected="${String(selected)}"${currentAttr}${expandedAttr} aria-level="${String(depth + 1)}" tabindex="-1" draggable="true" class="${rowClass}"><div class="sessionMain"><span class="slot"><div data-slot="sidebar.session.row.identity" style="display: contents;">${identity}</div><span class="statusOverlay"><div data-slot="sidebar.session.row.leading" style="display: contents;"></div></span></span><span class="titleGroup"><div data-slot="sidebar.session.row.titlePrefix" style="display: contents;">${groupPrefix}${roleBadge}</div><span data-session-title="true" class="title"><span class="titleText">Plan ${thread.id}</span></span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5天</span><span data-row-actions="" class="rowActions"><span><button type="button" aria-label="会话“Plan ${thread.id}”的操作" aria-haspopup="menu" aria-expanded="false"><svg></svg></button></span><span class="quickActions"><div data-slot="sidebar.workspaces.session.row.action" style="display: contents;"><button type="button" aria-label="归档会话"><svg></svg></button><button type="button" aria-label="${pinned ? "取消置顶" : "置顶会话"}"><svg></svg></button></div></span></span></span></div></div></span><span role="status"></span></div>`;
+  const branch = must(holder.firstElementChild as HTMLElement | null, `${thread.id}'s branch`);
+  if (thread.children?.length) {
+    const group = document.createElement("div");
+    group.setAttribute("role", "group");
+    group.setAttribute("data-thread-guide", "");
+    for (const child of thread.children) {
+      group.append(currentBranch(key, { ...child, depth: depth + 1 }));
+    }
+    branch.append(group);
+  }
+  return branch;
 }
 
 /**
@@ -1774,5 +1812,158 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(drawn.querySelector("[data-harness-id]")?.getAttribute("data-harness-id")).toBe("codex");
     expect(drawn.querySelector(".titleText")?.textContent).toBe("Plan b");
     expect(drawn.querySelector(".time")?.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
+  });
+
+  it("folds sibling handoffs in cross-project linked copies alongside normal projects and Recent without mixing copies", async () => {
+    document.documentElement.lang = "zh-CN";
+    const linkedGroupKey = "codex-project:01a20000-0000-7000-8000-000000000002";
+    const region = document.createElement("div");
+    region.setAttribute("data-cx-region", "sidebar");
+    const treeEl = document.createElement("div");
+    treeEl.setAttribute("role", "tree");
+    region.append(treeEl);
+
+    const addWorkspace = (groupKey: string, keyPrefix: string, roots: readonly Listed[]) => {
+      const section = document.createElement("div");
+      section.setAttribute("data-sidebar-group", groupKey);
+      const list = document.createElement("div");
+      list.setAttribute("role", "group");
+      for (const item of roots) list.append(currentBranch(keyPrefix, item));
+      section.append(list);
+      treeEl.append(section);
+      return list;
+    };
+
+    const parentTree: Listed = {
+      id: "parent",
+      children: [
+        { id: "c2", agent: "claude-code" },
+        { id: "c1", agent: "codex" },
+      ],
+    };
+    const recentList = addWorkspace("", "recent", [parentTree]);
+    const normalList = addWorkspace("codex-project:01a20000-0000-7000-8000-000000000001", "session", [
+      parentTree,
+    ]);
+    const linkedList = addWorkspace(linkedGroupKey, `linked:${linkedGroupKey}`, [parentTree]);
+    document.body.append(region);
+
+    webApi(
+      tree(
+        {
+          parent: { title: "Plan parent" },
+          c2: { harnessId: "claude-code", title: "Plan c2" },
+          c1: { harnessId: "codex", title: "Plan c1" },
+        },
+        { c2: { sourceThreadId: "c1", createdAtMs: 10 } },
+        { c1: "parent", c2: "parent" },
+      ),
+    );
+    await settle();
+
+    const copies = [
+      { name: "recent", list: recentList, expectedKey: "recent:c1" },
+      { name: "normal project", list: normalList, expectedKey: "session:c1" },
+      { name: "cross-project linked", list: linkedList, expectedKey: `linked:${linkedGroupKey}:c1` },
+    ];
+    for (const { name, list, expectedKey } of copies) {
+      const parentBranch = branchIn(list, "parent");
+      const childrenGroup = must(
+        parentBranch.querySelector<HTMLElement>(':scope > [role="group"]'),
+        `${name} children group`,
+      );
+      const c2Branch = branchIn(childrenGroup, "c2");
+      const c1Branch = branchIn(childrenGroup, "c1");
+      expect(hidden(c1Branch), `${name} hides c1`).toBe(true);
+      const folds = parentBranch.querySelectorAll<HTMLButtonElement>('[data-handoff-fold="c1"]');
+      expect(folds, `${name} fold count`).toHaveLength(1);
+      expect(folds[0]?.textContent, `${name} fold label`).toBe("1 个已转接会话");
+      const group = must(c2Branch.querySelector<HTMLElement>(".cxh-handoff"), `${name} group`);
+      expect(group.getAttribute("data-cxh-level")).toBe("child");
+      expect(shownIn(group)).toEqual(["cxh-handoff-fold"]);
+      // Keep the native row key untouched on the hidden native row.
+      expect(c1Branch.querySelector("[data-row-key]")?.getAttribute("data-row-key")).toBe(
+        expectedKey,
+      );
+    }
+
+    // Expanding in the cross-project linked copy preserves each copy's full row key and forwards
+    // presses to that copy's own native row rather than the normal project's row.
+    const linkedParent = branchIn(linkedList, "parent");
+    const normalParent = branchIn(normalList, "parent");
+    const linkedFold = foldIn(linkedParent, "c1");
+    linkedFold.click();
+
+    const linkedGroup = must(linkedParent.querySelector<HTMLElement>(".cxh-handoff"), "linked group");
+    const normalGroup = must(normalParent.querySelector<HTMLElement>(".cxh-handoff"), "normal group");
+    expect(shownIn(linkedGroup)).toEqual(["cxh-handoff-fold", `linked:${linkedGroupKey}:c1`]);
+    expect(shownIn(normalGroup)).toEqual(["cxh-handoff-fold", "session:c1"]);
+
+    const presses: string[] = [];
+    normalParent
+      .querySelector<HTMLElement>('[data-row-key="session:c1"]')
+      ?.addEventListener("click", () => presses.push("normal"));
+    linkedParent
+      .querySelector<HTMLElement>(`[data-row-key="linked:${linkedGroupKey}:c1"]`)
+      ?.addEventListener("click", () => presses.push("linked"));
+    linkedGroup
+      .querySelector<HTMLElement>(`[data-cxh-row-key="linked:${linkedGroupKey}:c1"] .titleText`)
+      ?.click();
+    expect(presses).toEqual(["linked"]);
+  });
+
+  it("folds top-level handoffs and reveals an open older Thread in cross-project linked copies", async () => {
+    document.documentElement.lang = "zh-CN";
+    const linkedGroupKey = "codex-project:01a20000-0000-7000-8000-000000000003";
+    const region = document.createElement("div");
+    region.setAttribute("data-cx-region", "sidebar");
+    const treeEl = document.createElement("div");
+    treeEl.setAttribute("role", "tree");
+    region.append(treeEl);
+
+    const section = document.createElement("div");
+    section.setAttribute("data-sidebar-group", linkedGroupKey);
+    const linkedList = document.createElement("div");
+    linkedList.setAttribute("role", "group");
+    linkedList.append(
+      currentBranch(`linked:${linkedGroupKey}`, { id: "b", agent: "claude-code" }),
+      currentBranch(`linked:${linkedGroupKey}`, { id: "a", agent: "codex", current: true }),
+    );
+    section.append(linkedList);
+    treeEl.append(section);
+    document.body.append(region);
+
+    // No `api.session` — falls back to `openOnPage()`, which must parse `linked:` rows too.
+    webApi(continued());
+    await settle();
+
+    expect(hidden(branchIn(linkedList, "a"))).toBe(true);
+    const group = must(branchIn(linkedList, "b").querySelector<HTMLElement>(".cxh-handoff"), "group");
+    expect(foldIn(group, "a").getAttribute("aria-expanded")).toBe("true");
+    expect(shownIn(group)).toEqual(["cxh-handoff-fold", `linked:${linkedGroupKey}:a`]);
+  });
+
+  it("sets data-thread-branch on drawn rows to the drawn Thread's own id rather than the template's", async () => {
+    const page = currentSidebar({
+      recent: [
+        { id: "x", agent: "codex" },
+        { id: "a", agent: "claude-code" },
+      ],
+    });
+    webApi(continued());
+    await settle();
+
+    const unit = must(
+      branchIn(page.recent, "a").querySelector<HTMLElement>(".cxh-handoff-unit"),
+      "drawn unit",
+    );
+    const drawnBranchEl = must(
+      unit.querySelector<HTMLElement>("[data-thread-branch]"),
+      "drawn branch",
+    );
+    expect(drawnBranchEl.getAttribute("data-thread-branch")).toBe("b");
+    expect(
+      drawnBranchEl.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
+    ).toBe("handoff:b");
   });
 });

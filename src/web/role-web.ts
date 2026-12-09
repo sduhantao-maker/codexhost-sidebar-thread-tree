@@ -1,5 +1,5 @@
 import type { ThreadTreeSnapshot, WebExtensionApi, WebExtensionMount } from "@codexhost/shared-contracts";
-import { threadIdOfRowKey } from "./handoff-web.js";
+import { threadIdOfRow } from "./handoff-web.js";
 import { createSidebarObserver, SIDEBAR_REGION_SELECTOR } from "./sidebar-observer.js";
 
 /**
@@ -120,14 +120,6 @@ export function activateWebRoleRows(
       if (label && !byName.has(label)) byName.set(label, { id, element: icon });
     }
     return { byId, byName };
-  };
-
-  const threadIdOfRow = (row: HTMLElement): string | null => {
-    const branchId = row.closest("[data-thread-branch]")?.getAttribute("data-thread-branch")?.trim();
-    if (branchId) return branchId;
-    return threadIdOfRowKey(
-      row.getAttribute("data-row-key") ?? row.getAttribute("data-cxh-row-key"),
-    );
   };
 
   const fillIcon = (

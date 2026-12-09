@@ -215,15 +215,63 @@ export interface WebHandoffOptions {
   groupHandoffs?: GroupHandoffBridge;
 }
 
-/** The Thread of a Web row key such as `recent:<id>` or `session:<id>`. */
+/**
+ * The Thread of a Web row key such as `recent:<id>`, `session:<id>`, or `linked:<group.key>:<id>`
+ * (where `<group.key>` may itself contain colons).
+ */
 export function threadIdOfRowKey(key: string | null): string | null {
   if (!key) return null;
   const colon = key.indexOf(":");
   if (colon <= 0) return null;
   const kind = key.slice(0, colon);
-  if (kind === "workspace" || kind === "section" || kind === "host") return null;
+  if (
+    kind === "workspace" ||
+    kind === "section" ||
+    kind === "host" ||
+    kind === "overflow" ||
+    kind === "search" ||
+    kind === "group" ||
+    kind === "recent-group" ||
+    kind === "pinned-group"
+  ) {
+    return null;
+  }
+  if (kind === "linked") {
+    const lastColon = key.lastIndexOf(":");
+    if (lastColon <= colon + 1) return null;
+    const scope = key.slice(colon + 1, lastColon);
+    if (!scope.trim() || scope === "overflow-children" || scope.endsWith(":overflow-children")) {
+      return null;
+    }
+    const id = key.slice(lastColon + 1);
+    return id.trim() ? id : null;
+  }
   const id = key.slice(colon + 1);
+  if (id.startsWith("overflow-children:")) return null;
   return id.trim() ? id : null;
+}
+
+/**
+ * The Thread of a Web row or branch: prefers the branch's `data-thread-branch` (which always
+ * carries the real Thread id, even when the row key is a multi-segment `linked:<group.key>:<id>`),
+ * falling back to `threadIdOfRowKey` when `data-thread-branch` is absent or only a legacy `"true"`
+ * marker. The row key itself is kept intact to distinguish display positions.
+ */
+export function threadIdOfRow(row: Element | null, branch?: Element | null): string | null {
+  const key = row?.getAttribute("data-row-key") ?? row?.getAttribute(MIRROR_KEY_ATTRIBUTE) ?? null;
+  const parsed = threadIdOfRowKey(key);
+  if (key !== null && parsed === null) return null;
+  const owner =
+    branch ??
+    (row
+      ? (() => {
+          const closest = row.closest(`[role="group"], ${BRANCH_SELECTOR}`);
+          return closest?.hasAttribute("data-thread-branch") ? closest : null;
+        })()
+      : null);
+  const branchId = owner?.getAttribute("data-thread-branch")?.trim() ?? "";
+  if (branchId && branchId !== "true") return branchId;
+  return parsed;
 }
 
 /** Web's own relative time: "刚刚", "5分钟", "3小时"… or "now", "5min", "3h"… */
@@ -444,10 +492,18 @@ export function activateWebHandoffs(
     });
   };
 
-  /** The Thread of a branch of Web's: its row's key, or the branch's own attribute. */
+  /** A branch's own row, skipping rows inside nested child groups or extension mounts. */
+  const ownRowOfBranch = (branch: Element): HTMLElement | null => {
+    for (const row of branch.querySelectorAll<HTMLElement>(ROW_SELECTOR)) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR}`) === branch) return row;
+    }
+    return null;
+  };
+
+  /** The Thread of a branch of Web's: its `data-thread-branch` id, or its own row's key. */
   const threadOfBranch = (branch: Element): string | null =>
-    threadIdOfRowKey(branch.querySelector(ROW_SELECTOR)?.getAttribute("data-row-key") ?? null) ??
-    (branch.getAttribute("data-thread-branch") || null);
+    threadIdOfRow(ownRowOfBranch(branch), branch);
 
   /** Sidebar rows Web shows: each top-level branch with its Thread, by list, in order. */
   const nativeBranches = (): Map<Element, { branch: HTMLElement; threadId: string }[]> => {
@@ -457,8 +513,8 @@ export function activateWebHandoffs(
       if (branch.closest(MOUNT_SELECTOR)) continue;
       const list = branch.parentElement;
       if (!list || list.closest(BRANCH_SELECTOR)) continue;
-      const row = branch.querySelector<HTMLElement>(ROW_SELECTOR);
-      const threadId = threadIdOfRowKey(row?.getAttribute("data-row-key") ?? null);
+      const row = ownRowOfBranch(branch);
+      const threadId = row ? threadIdOfRow(row, branch) : null;
       if (!row || !threadId) continue;
       let entries = lists.get(list);
       if (!entries) lists.set(list, (entries = []));
@@ -573,6 +629,7 @@ export function activateWebHandoffs(
     const mirror = mirrorOf(branch);
     const row = mirror.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
     if (!row) return null;
+    mirror.setAttribute("data-thread-branch", threadId);
     row.setAttribute(MIRROR_KEY_ATTRIBUTE, `handoff:${threadId}`);
     row.setAttribute("aria-selected", "false");
     row.removeAttribute("aria-current");
@@ -1117,8 +1174,11 @@ export function activateWebHandoffs(
 
   /** The Thread Web marks open in its sidebar, for a host that does not tell it. */
   const openOnPage = (): string | null => {
-    for (const row of root.querySelectorAll('[data-row-key][aria-current="page"]'))
-      if (!row.closest(MOUNT_SELECTOR)) return threadIdOfRowKey(row.getAttribute("data-row-key"));
+    for (const row of root.querySelectorAll('[data-row-key][aria-current="page"]')) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const threadId = threadIdOfRow(row);
+      if (threadId) return threadId;
+    }
     return null;
   };
 

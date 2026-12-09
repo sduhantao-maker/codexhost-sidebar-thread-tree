@@ -6104,7 +6104,7 @@ describe("keeping visible project trees out of Recents", () => {
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
 
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
@@ -6130,7 +6130,7 @@ describe("keeping visible project trees out of Recents", () => {
     });
     // Both children unread while the project tree is collapsed: neither virtual parent nor hiding.
     harness.pushUnread({ p: false, c1: true, c2: true });
-    await settle();
+    await afterFrames();
     expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
     expect(c1.item.querySelector(".cxh-tree-virtual")).toBeNull();
     expect(c2.item.querySelector(".cxh-tree-virtual")).toBeNull();
@@ -6141,7 +6141,7 @@ describe("keeping visible project trees out of Recents", () => {
 
     // Reading c1 hides c1 (with inert) while keeping unread c2 visible as its own row.
     harness.pushUnread({ p: false, c1: false, c2: true });
-    await settle();
+    await afterFrames();
     expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(c1.item.hasAttribute("inert")).toBe(true);
     expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
@@ -6149,7 +6149,7 @@ describe("keeping visible project trees out of Recents", () => {
 
     // Reading c2 hides both, whether the project tree is collapsed or expanded.
     harness.pushUnread({ p: false, c1: false, c2: false });
-    await settle();
+    await afterFrames();
     expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(c2.item.hasAttribute("inert")).toBe(true);
@@ -6166,7 +6166,7 @@ describe("keeping visible project trees out of Recents", () => {
 
     // Turning the setting back off restores the virtual tree in Recents and lifts inert on c1.item.
     picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
-    await settle();
+    await afterFrames();
     expect(c1.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     expect(c1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(c1.item.hasAttribute("inert")).toBe(false);
@@ -6187,7 +6187,7 @@ describe("keeping visible project trees out of Recents", () => {
       parents: { c: "p" },
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
-    await settle();
+    await afterFrames();
 
     // Virtual parent is suppressed, and the child stays visible because read state is unknown.
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
@@ -6204,26 +6204,26 @@ describe("keeping visible project trees out of Recents", () => {
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
     watched.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     watched.pushUnread({ p: false, c: null });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
 
     watched.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Omitting `c` from the snapshot treats it as unknown and restores visibility.
     watched.pushUnread({ p: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     // Replacement watch reporting `c: null` alongside another known thread restores visibility.
     watched.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     watched.setTree({
       revision: 2,
@@ -6236,13 +6236,13 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     watched.pushUnread({ p: false, c: null, c2: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     // If a replacement watch never delivers any boolean (e.g. while Desktop's scope remounts),
     // old read marks expire for hiding after the grace window instead of keeping rows hidden.
     watched.pushUnread({ p: false, c: false, c2: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     watched.setTree({
       revision: 3,
@@ -6272,12 +6272,12 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 180));
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
     // Once the replacement watch reports confirmed read again, hiding resumes.
     watched.pushUnread({ p: false, c: false, c2: false, c3: false, c4: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
@@ -6392,14 +6392,14 @@ describe("keeping visible project trees out of Recents", () => {
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     // Before settings resolve, default is off.
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
 
     // User turns the setting on before get() resolves with stale false.
     listener?.({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
     resolveGet({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(child.item.hasAttribute("inert")).toBe(true);
 
@@ -6436,7 +6436,7 @@ describe("keeping visible project trees out of Recents", () => {
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Outer modal dialog sets aria-hidden and inert on the app root above the sidebar: must NOT
@@ -6444,7 +6444,7 @@ describe("keeping visible project trees out of Recents", () => {
     appRoot.setAttribute("aria-hidden", "true");
     appRoot.setAttribute("inert", "");
     harness.setRows([parent.row, child.row]);
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
     appRoot.removeAttribute("aria-hidden");
@@ -6454,33 +6454,33 @@ describe("keeping visible project trees out of Recents", () => {
     projectHeader.setAttribute("data-app-action-sidebar-project-collapsed", "true");
     collapseWrapper.setAttribute("inert", "");
     collapseWrapper.setAttribute("aria-hidden", "true");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
 
     projectHeader.setAttribute("data-app-action-sidebar-project-collapsed", "false");
     collapseWrapper.removeAttribute("inert");
     collapseWrapper.removeAttribute("aria-hidden");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Setting `hidden` on the Projects section restores Recents immediately via the observer.
     projectsSection.setAttribute("hidden", "");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     projectsSection.removeAttribute("hidden");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Host-owned `inert` on the project listitem itself updates Recents immediately on both
     // addition and removal without needing another row update.
     parent.item.setAttribute("inert", "");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     parent.item.removeAttribute("inert");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Rebinding the observer when a second sidebar mounts clears pending self-mutation counts,
@@ -6499,7 +6499,7 @@ describe("keeping visible project trees out of Recents", () => {
     });
     harness.pushUnread({ p: false, "c-proj": false, c: false });
     harness.setRows([parent.row, projectChild.row, child.row]);
-    await settle();
+    await afterFrames();
     expect(projectChild.item.hasAttribute("inert")).toBe(true);
 
     const extraSidebar = document.createElement("div");
@@ -6509,11 +6509,11 @@ describe("keeping visible project trees out of Recents", () => {
     // projectChild.item right before bindObservers() disconnects and discards queued mutations.
     harness.setRows([projectChild.row, child.row]);
     projectChild.item.setAttribute("inert", "");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     projectChild.item.removeAttribute("inert");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
@@ -6532,7 +6532,7 @@ describe("keeping visible project trees out of Recents", () => {
       nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
     });
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
 
     // Focus a control inside the virtual tree in Recents, then expand the project section.
     const virtualToggle = must(
@@ -6542,7 +6542,7 @@ describe("keeping visible project trees out of Recents", () => {
     expect(document.activeElement).toBe(virtualToggle);
 
     projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "false");
-    await settle();
+    await afterFrames();
     // Virtual tree stays mounted while focused so keyboard focus is not dropped.
     expect(document.activeElement).toBe(virtualToggle);
     expect(child.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
@@ -6550,7 +6550,7 @@ describe("keeping visible project trees out of Recents", () => {
     // Once focus leaves, Recents hides the read idle child.
     virtualToggle.blur();
     virtualToggle.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
-    await settle();
+    await afterFrames();
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
@@ -6602,7 +6602,7 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     harness.pushUnread({ up: false, uc: false, p1: false, c1: false, p2: false, c2: false });
-    await settle();
+    await afterFrames();
 
     // While the setting is off, Recents-dedup-only attributes do not schedule extra passes.
     const rafSpy = vi.spyOn(window, "requestAnimationFrame");
@@ -6610,7 +6610,7 @@ describe("keeping visible project trees out of Recents", () => {
       c1.row.element.setAttribute("data-app-action-sidebar-thread-selected", "true");
       c1.row.element.setAttribute("aria-busy", "true");
       first.projectsSection.setAttribute("aria-hidden", "true");
-      await settle();
+      await afterFrames();
       expect(rafSpy).not.toHaveBeenCalled();
     } finally {
       rafSpy.mockRestore();
@@ -6622,12 +6622,12 @@ describe("keeping visible project trees out of Recents", () => {
     // Turn setting on: unmarked container stays untouched, second sidebar hides c2 and reacts
     // to collapsing its own Projects section.
     picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
-    await settle();
+    await afterFrames();
     expect(uC.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
     expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     second.projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "true");
-    await settle();
+    await afterFrames();
     expect(c2.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(c2.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
   });
@@ -6651,36 +6651,36 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     harness.pushUnread({ p: false, "c-proj": false, "c-rec": false });
-    await settle();
+    await afterFrames();
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Parent falls behind Show more in the project, so projectChild becomes a virtual anchor
     // (whose native row is marked inert by syncInert). Across passes, Recents must stay hidden.
     harness.setRows([projectChild.row, recentChild.row]);
-    await settle();
+    await afterFrames();
     expect(projectChild.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
     expect(projectChild.row.element.hasAttribute("inert")).toBe(true);
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     // Run another pass while projectChild.row.element carries inert: must not flip-flop.
     harness.setRows([projectChild.row, recentChild.row]);
-    await settle();
+    await afterFrames();
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Collapsing the Projects section makes the project tree invisible -> Recents shows virtual tree.
     projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "true");
-    await settle();
+    await afterFrames();
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(recentChild.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
 
     // Expanding Projects again hides the read idle Recents child again.
     projectsSection.setAttribute("data-app-action-sidebar-section-collapsed", "false");
-    await settle();
+    await afterFrames();
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     expect(recentChild.item.querySelector(".cxh-tree-virtual")).toBeNull();
 
     // Removing the project row altogether restores the Recents virtual tree.
     harness.setRows([recentChild.row]);
-    await settle();
+    await afterFrames();
     expect(recentChild.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(recentChild.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
   });
@@ -6749,7 +6749,7 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     harness.pushUnread({ p1: false, c1: false, p2: false, c2: false, p3: false, c3: false });
-    await settle();
+    await afterFrames();
 
     // Project B, Pinned, and Sidebar 2 all keep their own virtual tree.
     expect(cProjB.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
@@ -6763,9 +6763,9 @@ describe("keeping visible project trees out of Recents", () => {
     // p3 is project-only, so read idle c3 is hidden in Recents.
     expect(c3Rec.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
-    // Switching Recents heading to "Unreads" restores c3 immediately via MutationObserver.
+    // Switching Recents heading to "Unreads" restores c3 on the next animation frame via MutationObserver.
     recentsSection.setAttribute("data-app-action-sidebar-section-heading", "Unreads");
-    await settle();
+    await afterFrames();
     expect(c3Rec.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(c3Rec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
   });
@@ -6789,18 +6789,18 @@ describe("keeping visible project trees out of Recents", () => {
       },
     });
     harness.pushUnread({ "p-old": false, "p-new": false, c: true });
-    await settle();
+    await afterFrames();
     expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     harness.pushUnread({ "p-old": false, "p-new": false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // If the older handoff peer itself is natively in Recents, keep the handoff group intact.
     const oldParentRec = makeListRow(recents, "p-old", "Old Parent");
     harness.setRows([newParent.row, oldParentRec.row, child.row]);
-    await settle();
+    await afterFrames();
     expect(oldParentRec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
   });
 
@@ -7608,5 +7608,266 @@ describe("keeping visible project trees out of Recents", () => {
         }
       });
     });
+  });
+});
+
+describe("Desktop role decorations on drawn rows", () => {
+  const avatar = "[data-codexhost-sidebar-role-avatar]";
+  const badge = "[data-codexhost-sidebar-role-badge]";
+  const slot = "[data-codexhost-sidebar-agent-icon]";
+  const generic = "data:image/png;base64,AA==";
+
+  // Desktop 0.41 rewrites the icon slot and its adjacent badge on a role change.
+  function decorate(native: ReturnType<typeof makeListRow>, slug: string, label: string) {
+    const marker = document.createElement("span");
+    marker.setAttribute("data-codexhost-sidebar-agent-icon", "pi");
+    marker.setAttribute("role", "img");
+    marker.title = `${label} · Pi`;
+    marker.setAttribute("aria-label", marker.title);
+    const circle = document.createElement("span");
+    circle.setAttribute("data-codexhost-sidebar-role-avatar", slug);
+    circle.style.width = "18px";
+    circle.style.height = "18px";
+    circle.style.setProperty("--codexhost-role-accent", "#8fa393");
+    const portrait = document.createElement("img");
+    portrait.src = "data:image/svg+xml,%3Csvg/%3E#" + slug;
+    portrait.alt = "";
+    circle.append(portrait);
+    marker.append(circle);
+    const tag = document.createElement("span");
+    tag.setAttribute("data-codexhost-sidebar-role-badge", slug);
+    tag.title = label;
+    tag.textContent = label;
+    tag.style.setProperty("--codexhost-role-accent", "#8fa393");
+    native.trigger.querySelector(badge)?.remove();
+    must(native.trigger.querySelector(slot)).replaceWith(marker, tag);
+    return { marker, portrait, circle, tag };
+  }
+
+  const drawn = (id: string, scope: ParentNode = document) =>
+    must(scope.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${id}"]`), id);
+
+  const expandRoot = (scope: ParentNode) =>
+    must(scope.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="root"]`)).click();
+
+  function delegation() {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const root = makeListRow(list, "root", "Root");
+    const nested = makeListRow(list, "nested", "Same title");
+    const leaf = makeListRow(list, "leaf", "Same title");
+    const plain = makeListRow(list, "plain", "Same title");
+    const rootRole = decorate(root, "quartz", "Quartz");
+    const nestedRole = decorate(nested, "mica", "Mica");
+    const leafRole = decorate(leaf, "beryl", "Beryl");
+    harness.setRows([root.row, nested.row, leaf.row, plain.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { nested: "root", leaf: "root", plain: "root", twig: "nested" },
+      nodes: Object.fromEntries(
+        ["root", "nested", "leaf", "plain", "twig"].map((id) => [
+          id,
+          makeNode(PI, "idle", "Same title"),
+        ]),
+      ),
+    });
+    expandRoot(root.item);
+    return { harness, root, nested, leaf, rootRole, nestedRole, leafRole };
+  }
+
+  function expectRole(id: string, slug: string, label: string, scope: ParentNode = document) {
+    const row = drawn(id, scope);
+    const circle = row.querySelector(avatar);
+    const tag = row.querySelector(badge);
+    expect(circle?.getAttribute("data-codexhost-sidebar-role-avatar")).toBe(slug);
+    expect(tag?.getAttribute("data-codexhost-sidebar-role-badge")).toBe(slug);
+    expect(tag?.textContent).toBe(label);
+    return { circle: must(circle), tag: must(tag) };
+  }
+
+  function expectPlain(id: string, scope: ParentNode = document) {
+    const row = drawn(id, scope);
+    expect(row.querySelector(avatar)).toBeNull();
+    expect(row.querySelector(badge)).toBeNull();
+    expect(row.querySelector(".cxh-tree-identity img")?.getAttribute("src")).toBe(generic);
+  }
+
+  function useMouseStyles() {
+    const style = document.createElement("style");
+    const css = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../src/desktop.css"),
+      "utf8",
+    );
+    style.textContent = css.replaceAll("@media (hover: hover) and (pointer: fine)", "@media all");
+    document.head.append(style);
+    cleanups.push(() => style.remove());
+  }
+
+  it("draws each hidden child's own portrait, badge and accessible label on the same harness", () => {
+    const { nested, leafRole } = delegation();
+    expect(nested.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expectRole("nested", "mica", "Mica");
+    const { circle, tag } = expectRole("leaf", "beryl", "Beryl");
+    expect(circle.querySelector("img")?.getAttribute("src")).toBe(
+      leafRole.portrait.getAttribute("src"),
+    );
+    expect(circle.closest('[role="img"]')?.getAttribute("aria-label")).toBe("Beryl · Pi");
+    expect(circle.closest('[aria-hidden="true"]')).toBeNull();
+    expect(circle.querySelector("img")?.alt).toBe("");
+    expect(circle.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const title = must(drawn("leaf").querySelector(".cxh-tree-title"));
+    expect(tag.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expectPlain("plain");
+  });
+
+  it("uses the Agent icon for an unlisted successor and dims both decorations of its older rows", () => {
+    useMouseStyles();
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const oldest = makeListRow(list, "oldest", "Duplicate");
+    const middle = makeListRow(list, "middle", "Duplicate");
+    const plain = makeListRow(list, "plain", "Duplicate");
+    decorate(oldest, "agate", "Agate");
+    decorate(middle, "opal", "Opal");
+    harness.setRows([oldest.row, middle.row, plain.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: {
+        middle: { sourceThreadId: "oldest", createdAtMs: 1 },
+        successor: { sourceThreadId: "middle", createdAtMs: 2 },
+      },
+      nodes: Object.fromEntries(
+        ["oldest", "middle", "successor", "plain"].map((id) => [
+          id,
+          makeNode(PI, "idle", "Duplicate"),
+        ]),
+      ),
+    });
+    expectPlain("successor");
+    const fold = list.querySelector<HTMLButtonElement>(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="oldest"]`);
+    must(fold).click();
+    for (const [id, slug, label] of [
+      ["oldest", "agate", "Agate"],
+      ["middle", "opal", "Opal"],
+    ] as const) {
+      const { circle, tag } = expectRole(id, slug, label);
+      for (const node of [circle, tag]) {
+        let faded = false;
+        for (let el: Element | null = node; el && el !== list; el = el.parentElement) {
+          if (getComputedStyle(el).opacity === "0.45") faded = true;
+        }
+        expect(faded, id + " " + node.tagName).toBe(true);
+      }
+    }
+  });
+
+  it("follows Desktop's role redraw, in-place edits, portrait fallback and removal without a row notification", async () => {
+    const { leaf, leafRole } = delegation();
+    const updated = decorate(leaf, "onyx", "Onyx");
+    await vi.waitFor(() => expectRole("leaf", "onyx", "Onyx"));
+    must(updated.tag.firstChild).nodeValue = "New name";
+    updated.portrait.src = "data:image/svg+xml,%3Csvg/%3E#other";
+    await vi.waitFor(() => {
+      const { circle } = expectRole("leaf", "onyx", "New name");
+      expect(circle.querySelector("img")?.getAttribute("src")).toBe(
+        updated.portrait.getAttribute("src"),
+      );
+    });
+    const fallback = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    updated.circle.replaceChildren(fallback);
+    await vi.waitFor(() => expect(drawn("leaf").querySelector(avatar + " svg")).not.toBeNull());
+    updated.tag.remove();
+    await vi.waitFor(() => {
+      expect(drawn("leaf").querySelector(avatar)).not.toBeNull();
+      expect(drawn("leaf").querySelector(badge)).toBeNull();
+    });
+    updated.marker.replaceWith(leaf.icon);
+    await vi.waitFor(() => expectPlain("leaf"));
+    expect(leafRole.marker.isConnected).toBe(false);
+  });
+
+  it("follows a role added and removed on a reported native row outside the sidebar scroll", async () => {
+    const harness = createHarness();
+    const sidebar = document.createElement("div");
+    sidebar.setAttribute("data-app-action-sidebar-scroll", "");
+    const list = document.createElement("div");
+    sidebar.append(list);
+    const otherList = document.createElement("div");
+    document.body.append(sidebar, otherList);
+
+    const parent = makeListRow(list, "root", "Root");
+    const child = makeListRow(otherList, "leaf", "Same title");
+    harness.setRows([parent.row, child.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { leaf: "root" },
+      nodes: { root: makeNode(PI, "idle", "Root"), leaf: makeNode(PI, "idle", "Same title") },
+    });
+    expandRoot(parent.item);
+    await settle();
+    expectPlain("leaf", parent.item);
+    const native = decorate(child, "garnet", "Garnet");
+    await vi.waitFor(() => expectRole("leaf", "garnet", "Garnet", parent.item));
+
+    native.tag.remove();
+    native.marker.replaceWith(child.icon);
+    await vi.waitFor(() => expectPlain("leaf", parent.item));
+  });
+
+  it("falls back to the Agent icon if the drawn portrait fails, leaving the native portrait intact", () => {
+    const { leafRole } = delegation();
+    const { circle, tag } = expectRole("leaf", "beryl", "Beryl");
+    must(circle.querySelector("img")).dispatchEvent(new Event("error"));
+    expect(circle.querySelector("img")?.getAttribute("src")).toBe(generic);
+    expect(tag.textContent).toBe("Beryl");
+    expect(leafRole.circle.firstElementChild).toBe(leafRole.portrait);
+  });
+
+  it("shows the arrow in place of a hovered drawn parent's portrait while its badge stays visible", () => {
+    useMouseStyles();
+    delegation();
+    const { circle, tag } = expectRole("nested", "mica", "Mica");
+    const row = drawn("nested");
+    const arrow = must(row.querySelector(".cxh-tree-chevron"));
+    expect(getComputedStyle(arrow).display).toBe("none");
+    expect(getComputedStyle(circle).visibility).not.toBe("hidden");
+    const title = must(row.querySelector(".cxh-tree-title"));
+    title.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    document.body.toggleAttribute("data-pointer-moved");
+    expect(getComputedStyle(arrow).display).not.toBe("none");
+    expect(getComputedStyle(circle).visibility).toBe("hidden");
+    expect(getComputedStyle(tag).visibility).not.toBe("hidden");
+    expect(getComputedStyle(tag).display).not.toBe("none");
+  });
+
+  it("keeps native decorations in order while active and restores the same nodes on unload", () => {
+    const { harness, root, nested, leaf, rootRole, nestedRole, leafRole } = delegation();
+    const original = [[root, rootRole], [nested, nestedRole], [leaf, leafRole]] as const;
+    const toggle = must(root.trigger.querySelector(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="root"]`));
+    expect(toggle.nextElementSibling).toBe(rootRole.marker);
+    const checkOrder = () => {
+      for (const [native, role] of original) {
+        expect(native.row.element.querySelectorAll(avatar)).toHaveLength(1);
+        expect(native.row.element.querySelectorAll(badge)).toHaveLength(1);
+        expect(role.marker.firstElementChild).toBe(role.circle);
+        expect(role.marker.nextElementSibling).toBe(role.tag);
+        expect(role.tag.nextElementSibling).toBe(
+          native.trigger.querySelector("[data-thread-title]"),
+        );
+      }
+    };
+    checkOrder();
+    harness.dispose();
+    checkOrder();
+    expect(document.querySelectorAll(avatar)).toHaveLength(3);
+    expect(document.querySelectorAll(badge)).toHaveLength(3);
+    const owned = `[${SIDEBAR_TREE_NODE_ATTRIBUTE}], [${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`;
+    expect(document.querySelector(owned)).toBeNull();
   });
 });

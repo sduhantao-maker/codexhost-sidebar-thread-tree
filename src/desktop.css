@@ -312,6 +312,27 @@ button.cxh-tree-identity {
   cursor: pointer;
 }
 
+/* Align Desktop's 14px or 16px slot to the same leading edge as the hover arrow. */
+.cxh-tree-identity > [data-codexhost-sidebar-agent-icon] {
+  position: absolute;
+  inset-inline-start: 0;
+}
+
+.cxh-tree-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+/* Keep Desktop's badge paint; reserve its space in this row's text column. */
+.cxh-tree-caption > [data-codexhost-sidebar-role-badge] {
+  position: static;
+  flex: none;
+  max-width: clamp(28px, 48%, 72px);
+}
+
 .cxh-tree-title {
   flex: 1;
   min-width: 0;
@@ -642,7 +663,7 @@ button.cxh-tree-identity {
       )
     )
   )
-  > .cxh-tree-title {
+  .cxh-tree-title {
   color: var(--color-text-tertiary, color-mix(in srgb, currentColor 60%, transparent));
 }
 
@@ -659,8 +680,7 @@ button.cxh-tree-identity {
       )
     )
   )
-  > .cxh-tree-identity
-  > :not(.cxh-tree-chevron) {
+  :is(.cxh-tree-identity > :not(.cxh-tree-chevron), [data-codexhost-sidebar-role-badge]) {
   opacity: 0.45;
 }
 

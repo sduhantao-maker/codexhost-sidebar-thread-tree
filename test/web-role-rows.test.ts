@@ -552,6 +552,44 @@ describe("activateWebRoleRows", () => {
     expect(scanSpy).not.toHaveBeenCalled();
   });
 
+  it("resolves cross-project linked row keys for expandable Role parents even when branch attribute is legacy true", async () => {
+    let treeListener: ((tree: ThreadTreeSnapshot) => void) | undefined;
+    const row = makeRoleRow({
+      id: "role-linked",
+      parent: true,
+      expanded: false,
+      avatarTitle: "Lead",
+    });
+    const branch = row.closest<HTMLElement>("[data-thread-branch]")!;
+    branch.setAttribute("data-thread-branch", "true");
+    row.setAttribute("data-row-key", "linked:codex-project:proj-b:role-linked");
+
+    const { api } = makeFakeApi({
+      storage: {
+        get: () => Promise.resolve({ hideRoleAvatars: true }),
+        onChange: () => () => {},
+      },
+      watchTree: (cb) => {
+        treeListener = cb;
+        return () => {};
+      },
+      describe: (id) => (id === "claude-code" ? { name: "Claude Code" } : undefined),
+    });
+    cleanups.push(activateWebRoleRows(api));
+    treeListener?.({
+      revision: 1,
+      parents: { "child-linked": "role-linked" },
+      nodes: {
+        "role-linked": { harnessId: "claude-code", status: "idle", archived: false },
+        "child-linked": { harnessId: "codex", status: "idle", archived: false },
+      },
+      truncated: false,
+    } as unknown as ThreadTreeSnapshot);
+    await flushFrames();
+
+    expect(row.querySelector('[data-cxh-role-agent="claude-code"]')).not.toBeNull();
+  });
+
   it("disconnects DOM observation while hideRoleAvatars is off (including by default)", async () => {
     let listener: ((values: Record<string, unknown>) => void) | undefined;
     const row = makeRoleRow({ id: "parent-off", parent: true, expanded: false });

@@ -1036,9 +1036,34 @@ function threadIdOfRowKey(key) {
   const colon = key.indexOf(":");
   if (colon <= 0) return null;
   const kind = key.slice(0, colon);
-  if (kind === "workspace" || kind === "section" || kind === "host") return null;
+  if (kind === "workspace" || kind === "section" || kind === "host" || kind === "overflow" || kind === "search" || kind === "group" || kind === "recent-group" || kind === "pinned-group") {
+    return null;
+  }
+  if (kind === "linked") {
+    const lastColon = key.lastIndexOf(":");
+    if (lastColon <= colon + 1) return null;
+    const scope = key.slice(colon + 1, lastColon);
+    if (!scope.trim() || scope === "overflow-children" || scope.endsWith(":overflow-children")) {
+      return null;
+    }
+    const id2 = key.slice(lastColon + 1);
+    return id2.trim() ? id2 : null;
+  }
   const id = key.slice(colon + 1);
+  if (id.startsWith("overflow-children:")) return null;
   return id.trim() ? id : null;
+}
+function threadIdOfRow(row, branch) {
+  const key = row?.getAttribute("data-row-key") ?? row?.getAttribute(MIRROR_KEY_ATTRIBUTE) ?? null;
+  const parsed = threadIdOfRowKey(key);
+  if (key !== null && parsed === null) return null;
+  const owner = branch ?? (row ? (() => {
+    const closest = row.closest(`[role="group"], ${BRANCH_SELECTOR}`);
+    return closest?.hasAttribute("data-thread-branch") ? closest : null;
+  })() : null);
+  const branchId = owner?.getAttribute("data-thread-branch")?.trim() ?? "";
+  if (branchId && branchId !== "true") return branchId;
+  return parsed;
 }
 function webTimeLabel(at, now, chinese) {
   const MIN = 6e4;
@@ -1204,7 +1229,14 @@ function activateWebHandoffs(api, options = {}) {
       if (!api.signal.aborted) console.warn("codexhost could not open the Thread", error);
     });
   };
-  const threadOfBranch = (branch) => threadIdOfRowKey(branch.querySelector(ROW_SELECTOR2)?.getAttribute("data-row-key") ?? null) ?? (branch.getAttribute("data-thread-branch") || null);
+  const ownRowOfBranch = (branch) => {
+    for (const row of branch.querySelectorAll(ROW_SELECTOR2)) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR}`) === branch) return row;
+    }
+    return null;
+  };
+  const threadOfBranch = (branch) => threadIdOfRow(ownRowOfBranch(branch), branch);
   const nativeBranches = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
     const lists = /* @__PURE__ */ new Map();
@@ -1212,8 +1244,8 @@ function activateWebHandoffs(api, options = {}) {
       if (branch.closest(MOUNT_SELECTOR)) continue;
       const list = branch.parentElement;
       if (!list || list.closest(BRANCH_SELECTOR)) continue;
-      const row = branch.querySelector(ROW_SELECTOR2);
-      const threadId = threadIdOfRowKey(row?.getAttribute("data-row-key") ?? null);
+      const row = ownRowOfBranch(branch);
+      const threadId = row ? threadIdOfRow(row, branch) : null;
       if (!row || !threadId) continue;
       let entries = lists.get(list);
       if (!entries) lists.set(list, entries = []);
@@ -1290,6 +1322,7 @@ function activateWebHandoffs(api, options = {}) {
     const mirror = mirrorOf(branch);
     const row = mirror.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
     if (!row) return null;
+    mirror.setAttribute("data-thread-branch", threadId);
     row.setAttribute(MIRROR_KEY_ATTRIBUTE, `handoff:${threadId}`);
     row.setAttribute("aria-selected", "false");
     row.removeAttribute("aria-current");
@@ -1706,8 +1739,11 @@ function activateWebHandoffs(api, options = {}) {
     return way;
   };
   const openOnPage = () => {
-    for (const row of root.querySelectorAll('[data-row-key][aria-current="page"]'))
-      if (!row.closest(MOUNT_SELECTOR)) return threadIdOfRowKey(row.getAttribute("data-row-key"));
+    for (const row of root.querySelectorAll('[data-row-key][aria-current="page"]')) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const threadId = threadIdOfRow(row);
+      if (threadId) return threadId;
+    }
     return null;
   };
   const apply = () => {
@@ -2364,7 +2400,7 @@ function activateWebGroups(api, options = {}) {
       const roomId = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() || null;
       const row = prefix.closest(ROW_SELECTOR3);
       const branch = row?.closest(BRANCH_SELECTOR2);
-      const threadId = threadIdOfRowKey(row?.getAttribute(ROW_KEY_ATTRIBUTE) ?? null);
+      const threadId = threadIdOfRow(row);
       if (!name && !roomId || !row || row.getAttribute("role") !== "treeitem") return null;
       if (!branch || !threadId || !list.contains(branch)) return null;
       if (branch.parentElement !== list || branch.querySelector(ROW_SELECTOR3) !== row) continue;
@@ -3031,13 +3067,6 @@ function activateWebRoleRows(api, options = {}) {
       if (label && !byName.has(label)) byName.set(label, { id, element: icon });
     }
     return { byId, byName };
-  };
-  const threadIdOfRow = (row) => {
-    const branchId = row.closest("[data-thread-branch]")?.getAttribute("data-thread-branch")?.trim();
-    if (branchId) return branchId;
-    return threadIdOfRowKey(
-      row.getAttribute("data-row-key") ?? row.getAttribute("data-cxh-row-key")
-    );
   };
   const fillIcon = (container, harnessId, sample) => {
     container.setAttribute(ROLE_AGENT_ATTRIBUTE, harnessId);

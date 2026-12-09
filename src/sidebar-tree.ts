@@ -21,6 +21,7 @@ import {
   subscribeThreadLinks,
   type ThreadLinksV1,
 } from "./thread-links.js";
+import { AGENT_ICON_ATTRIBUTE, observeDesktopRoles } from "./desktop-role.js";
 import { delegationOrder, delegationTimesOfTree } from "./delegation.js";
 import {
   SIDEBAR_TREE_OWNED_SELECTOR,
@@ -55,7 +56,6 @@ import {
   sidebarThreadTreeHandoffChains,
   sidebarThreadTreeWay,
   type SidebarThreadTreeActivity,
-  type SidebarThreadTreeHandoffFold,
   type SidebarThreadTreeRoot,
   type SidebarThreadTreeRowInput,
   type SidebarThreadTreeRowPlan,
@@ -83,7 +83,6 @@ const SECTION_HEADING_ATTRIBUTE = "data-app-action-sidebar-section-heading";
 const RECENTS_SECTION_HEADINGS = new Set(["Tasks", "Recents"]);
 const HIDDEN_PROJECT_ANCESTOR_SELECTOR =
   '[hidden], [inert], [aria-hidden="true"], [data-app-action-sidebar-section-collapsed="true"]';
-const AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
 const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
 const SELECTED_ATTRIBUTE = "data-app-action-sidebar-thread-selected";
 const PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
@@ -531,6 +530,8 @@ export function activate(
         })();
 
   let disposed = false;
+  const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
+  const roles = observeDesktopRoles(ObserverCtor, () => scheduleApply());
   const inert = createSidebarThreadTreeInert(api.id);
   let observedRows: readonly DesktopSidebarRow[] = [];
   /** Every sidebar, and every list of a reported row outside one: wherever rows are hidden. */
@@ -1101,6 +1102,7 @@ export function activate(
     };
     const rows = byThread(mounted);
     nativeRows = rows;
+    const nativeRole = roles.beginRead();
     const sampledIcons = collectSampledIcons(observedRows);
 
     const current = openThreadId(rows);
@@ -1240,7 +1242,7 @@ export function activate(
         ?.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`)
         ?.getAttribute(AGENT_ICON_ATTRIBUTE)
         ?.trim() || undefined;
-    const display = (threadId: string): SidebarThreadTreeDisplay => {
+    const display = (threadId: string, drawn = false): SidebarThreadTreeDisplay => {
       const node = Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
       const fallback =
         !node && Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
@@ -1253,6 +1255,7 @@ export function activate(
         title: nativeTitle(threadId) ?? describedTitle ?? harness.name,
         agent: harnessId,
         harness,
+        role: drawn ? nativeRole(rows.get(threadId)) : undefined,
         current: threadId === current,
         way: way.has(threadId),
       };
@@ -1271,19 +1274,16 @@ export function activate(
     };
     const viewOf = (
       tree: SidebarThreadTreeRoot,
-      handoff: readonly SidebarThreadTreeRoot[] = [],
-      handoffFold?: SidebarThreadTreeHandoffFold,
+      rootDisplay: "native" | "drawn" | "folded",
     ): SidebarThreadTreeView => ({
       ...tree,
       nodes: tree.nodes.map((node) => ({
         ...node,
-        ...display(node.threadId),
+        ...display(node.threadId, rootDisplay !== "folded"),
         opens: opensOf(node.activity),
       })),
-      root: display(tree.threadId),
+      root: display(tree.threadId, rootDisplay === "drawn"),
       opens: opensOf(tree.activity),
-      ...(handoff.length > 0 ? { handoff: handoff.map((unit) => viewOf(unit)) } : {}),
-      ...(handoff.length > 0 && handoffFold ? { handoffFold } : {}),
     });
     const locale = detectLocale(root);
     const labels = sidebarThreadTreeLabels(locale);
@@ -1310,14 +1310,13 @@ export function activate(
         setSidebarThreadTreeRowHidden(api, row.element, false);
         const render =
           plan.kind === "root" ? renderSidebarThreadTreeRoot : renderSidebarThreadTreeVirtual;
-        render(
-          api,
-          row.element,
-          viewOf(plan.tree, plan.handoff, plan.handoffFold),
-          labels,
-          handlers,
-          locale,
-        );
+        const tree = viewOf(plan.tree, plan.kind === "root" ? "native" : "drawn");
+        if (plan.handoff?.length) {
+          const folded = plan.handoffFold?.expanded === false;
+          tree.handoff = plan.handoff.map((unit) => viewOf(unit, folded ? "folded" : "drawn"));
+          if (plan.handoffFold) tree.handoffFold = plan.handoffFold;
+        }
+        render(api, row.element, tree, labels, handlers, locale);
         continue;
       }
       clearSidebarThreadTreeRow(api, row.element);
@@ -1407,7 +1406,6 @@ export function activate(
     return true;
   };
 
-  const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
   let observedSidebars: { element: Element; parent: Element | null }[] = [];
   let trackedComposers: Element[] = [];
   let composerAncestors = new Set<Element>();
@@ -1591,6 +1589,7 @@ export function activate(
   };
 
   const disconnectObservers = (): void => {
+    roles.disconnect();
     sidebarObserver?.disconnect();
     inert.clearSelfMutations();
     composerAttrObserver?.disconnect();

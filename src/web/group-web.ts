@@ -1,5 +1,5 @@
 import type { WebExtensionApi, WebExtensionMount } from "@codexhost/shared-contracts";
-import { layoutOffset, threadIdOfRowKey } from "./handoff-web.js";
+import { layoutOffset, threadIdOfRow } from "./handoff-web.js";
 import {
   MIRROR_KEY_ATTRIBUTE,
   MOUNT_SELECTOR,
@@ -508,7 +508,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       const roomId = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() || null;
       const row = prefix.closest<HTMLElement>(ROW_SELECTOR);
       const branch = row?.closest<HTMLElement>(BRANCH_SELECTOR);
-      const threadId = threadIdOfRowKey(row?.getAttribute(ROW_KEY_ATTRIBUTE) ?? null);
+      const threadId = threadIdOfRow(row);
       if ((!name && !roomId) || !row || row.getAttribute("role") !== "treeitem") return null;
       if (!branch || !threadId || !list.contains(branch)) return null;
       // Only a Thread at the top of the list folds; a member below another Thread stays in its tree.
