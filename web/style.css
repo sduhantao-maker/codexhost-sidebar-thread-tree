@@ -234,10 +234,12 @@
 
 /*
  * Group chats in Recent (group-web.ts). A group's member Threads fold under the group's row: Web's
- * own row of a member is hidden, and while the group is collapsed a summary line under its row says
- * how many members it has and how many run or wait for the user. The line takes the look of the
- * summary line of Web's tree (ThreadTreeControls.module.css) and starts where the group's name
- * does (--cxh-group-title-x, measured from Web's row).
+ * own row of a member is hidden, and while the group is collapsed a summary line inside the group's
+ * treeitem wraps onto a second line and says how many members it has and how many run or wait for
+ * the user. Mounting the summary inside the treeitem lets Web's own hover, selection, focus, menu
+ * and wallpaper surfaces cover both lines as one highlight. The line takes the look of the summary
+ * line of Web's tree (ThreadTreeControls.module.css) and starts where the group's name does
+ * (--cxh-group-title-x, measured inside the row).
  */
 [data-cx-ext-sidebar-thread-tree-grouped] {
   display: none !important;
@@ -248,13 +250,50 @@
   min-width: 0;
 }
 
+[data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
+  flex-wrap: wrap;
+  row-gap: 0;
+  padding-top: 5px;
+}
+
+/*
+ * Keep line 1 at Web's resting group-row vertical position (5px top pad + 24px line matches Web's
+ * 34px single-line centering and its 24px hover menu trigger with no vertical jump, while keeping
+ * the summary snug under the group name without negative margins), and give the group name
+ * flex-basis: 0% so long names truncate on line 1 instead of wrapping ahead of the summary.
+ */
+[data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+  [data-cx-ext-sidebar-thread-tree-group-avatars] {
+  min-height: 24px;
+}
+
+[data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+  [data-cx-ext-sidebar-thread-tree-group-avatars]
+  + span[title] {
+  flex: 1 1 0%;
+}
+
+[data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+  .cxh-group-toggle::after {
+  inset: -5px -4px 0;
+}
+
+.cxh-group-summary-mount {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
 .cxh-group-summary {
   appearance: none;
   display: block;
   box-sizing: border-box;
   width: calc(100% - var(--cxh-group-title-x, 32px) + 8px);
   min-width: 0;
-  margin: -6px 0 2px;
+  margin: 0 0 2px;
   margin-inline-start: calc(var(--cxh-group-title-x, 32px) - 8px);
   padding: 2px 8px;
   border: 0;
@@ -263,6 +302,7 @@
   color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
   font: inherit;
   font-size: 11px;
+  font-weight: 430;
   line-height: 18px;
   text-align: start;
   overflow-wrap: anywhere;
@@ -282,15 +322,40 @@
   color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #e25507));
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .cxh-group-summary:hover {
-    background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 4%, transparent);
-  }
-}
-
 .cxh-group-summary:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, Highlight));
   outline-offset: -2px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  [data-cx-ext-sidebar-thread-tree-group]
+    [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
+    padding-top: 4px;
+  }
+
+  [data-cx-ext-sidebar-thread-tree-group]
+    [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+    [data-cx-ext-sidebar-thread-tree-group-avatars] {
+    min-height: 34px;
+  }
+
+  .cxh-group-summary {
+    min-height: 24px;
+    padding-block: 3px;
+  }
+}
+
+[data-phone-drawer]
+  [data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> [data-cxh-group-summary]) {
+  padding-top: 4px;
+}
+
+[data-phone-drawer]
+  [data-cx-ext-sidebar-thread-tree-group]
+  [role="treeitem"][data-group-room-id]:has(> [data-cxh-group-summary])
+  [data-cx-ext-sidebar-thread-tree-group-avatars] {
+  min-height: 34px;
 }
 
 /*
@@ -372,12 +437,14 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  [data-cx-ext-sidebar-thread-tree-group]:has([data-group-room-id]:hover, .cxh-group-summary:hover)
+  [data-cx-ext-sidebar-thread-tree-group]
+    [role="treeitem"][data-group-room-id]:hover
     .cxh-group-chevron {
     display: flex;
   }
 
-  [data-cx-ext-sidebar-thread-tree-group]:has([data-group-room-id]:hover, .cxh-group-summary:hover)
+  [data-cx-ext-sidebar-thread-tree-group]
+    [role="treeitem"][data-group-room-id]:hover
     [data-cx-ext-sidebar-thread-tree-group-avatars]
     > :not([data-cx-web-ext-mount]) {
     visibility: hidden;
@@ -913,4 +980,87 @@
   )
   [data-role-badge] {
   margin-inline-start: 0;
+}
+
+/*
+ * Temporary patch for codexhost Web's wallpaper mode: GroupSidebar.module.css omits the
+ * translucent --dsh-row-surface overrides that Rows.module.css applies to session rows under
+ * body[data-codexhost-wallpaper], so hovered, focused, menu-open and selected group rows mix
+ * against opaque --dsw-specific-sidebar-fill (nearly solid black in dark theme). Mirror Web's
+ * session-row stops (6% / 9% / 12% mixed with transparent) while leaving resting rows untouched
+ * and excluding extension-mounted buttons (such as the group fold toggle) from the open-menu
+ * check. Once codexhost ships the same rules, this block can be removed or kept because both sides
+ * resolve to identical values.
+ */
+body[data-codexhost-wallpaper]
+  [role="treeitem"]:is(
+    [data-row-key^="recent-group:"],
+    [data-row-key^="group:"],
+    [data-row-key^="pinned-group:"]
+  ):is(
+    :focus-visible,
+    :has(:focus-visible),
+    :has(button[aria-expanded="true"]:not([data-cx-web-ext-mount] *))
+  ) {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
+}
+
+body[data-codexhost-wallpaper]
+  [role="treeitem"]:is(
+    [data-row-key^="recent-group:"],
+    [data-row-key^="group:"],
+    [data-row-key^="pinned-group:"]
+  )[aria-selected="true"] {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
+}
+
+body[data-codexhost-wallpaper]
+  [role="treeitem"]:is(
+    [data-row-key^="recent-group:"],
+    [data-row-key^="group:"],
+    [data-row-key^="pinned-group:"]
+  )[aria-selected="true"]:is(
+    :focus-visible,
+    :has(:focus-visible),
+    :has(button[aria-expanded="true"]:not([data-cx-web-ext-mount] *))
+  ) {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent);
+}
+
+@media (hover: hover) {
+  body[data-codexhost-wallpaper]
+    [role="treeitem"]:is(
+      [data-row-key^="recent-group:"],
+      [data-row-key^="group:"],
+      [data-row-key^="pinned-group:"]
+    ):hover {
+    --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
+  }
+
+  body[data-codexhost-wallpaper]
+    [role="treeitem"]:is(
+      [data-row-key^="recent-group:"],
+      [data-row-key^="group:"],
+      [data-row-key^="pinned-group:"]
+    )[aria-selected="true"]:hover {
+    --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent);
+  }
+}
+
+/*
+ * Temporary patch for codexhost 0.38 and earlier under wallpaper mode: GroupSidebar.module.css
+ * binds --dsh-group-avatar-ring to var(--dsh-row-surface), which stays opaque
+ * --dsw-specific-sidebar-fill at rest (nearly solid black in dark theme) and follows the
+ * interactive row surface instead of a steady light border ring. Mirror codexhost PR #1868
+ * (shipped in 0.39.0) by setting --dsh-group-avatar-ring to var(--dsw-alias-border-l2) on
+ * wallpaper group rows across all states; on 0.39.0 and later both sides resolve to the same
+ * value. This rule can be removed once the extension's minimum codexhost version reaches 0.39.
+ */
+body[data-codexhost-wallpaper]
+  [role="treeitem"]:is(
+    [data-row-key^="recent-group:"],
+    [data-row-key^="group:"],
+    [data-row-key^="pinned-group:"]
+  ) {
+  --dsh-group-avatar-ring: var(--dsw-alias-border-l2);
 }

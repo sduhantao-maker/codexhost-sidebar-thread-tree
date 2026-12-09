@@ -48,12 +48,34 @@ const NO_FINE_POINTER = "@media not ((hover: hover) and (pointer: fine))";
 function useStyles(finePointer = true): void {
   const style = document.createElement("style");
   style.textContent = `
-.groupRow { position: relative; display: flex; align-items: center; }
-.avatarSlot { display: inline-flex; }
+.groupRow {
+  --dsh-row-surface: var(--dsw-specific-sidebar-fill);
+  position: relative;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 8px;
+}
+.groupRow:hover {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, var(--dsw-specific-sidebar-fill));
+  background: var(--dsh-row-surface);
+}
+.groupRow.selected {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, var(--dsw-specific-sidebar-fill));
+  background: var(--dsh-row-surface);
+}
+.groupRow.selected:hover {
+  --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, var(--dsw-specific-sidebar-fill));
+}
+.avatarSlot { display: inline-flex; align-items: center; }
 .stack { display: inline-flex; }
+.groupTitle { flex: 1 1 auto; min-width: 0; }
 ${WEB_CSS}`
     .replaceAll(NO_FINE_POINTER, finePointer ? "@media not all" : "@media all")
-    .replaceAll(FINE_POINTER, finePointer ? "@media all" : "@media not all");
+    .replaceAll(FINE_POINTER, finePointer ? "@media all" : "@media not all")
+    .replaceAll("@media (hover: hover)", finePointer ? "@media all" : "@media not all");
   document.head.append(style);
 }
 
@@ -421,9 +443,9 @@ describe("group chats in Recent on Web", () => {
     expect(summary.textContent).toBe("3 个成员会话");
     expect(summary.getAttribute("aria-expanded")).toBe("false");
     expect(summary.getAttribute("aria-label")).toBe("前端小组，3 个成员会话，展开");
-    // The summary line follows the group's row, inside the item Web holds it in.
+    // The summary line sits inside the group's own treeitem so Web highlights both lines as one.
     const mount = must(summary.closest(`[${MOUNT}]`), "container");
-    expect(mount.parentElement).toBe(page.itemOf(DEV.id));
+    expect(mount.parentElement).toBe(page.groupRowOf(DEV.id));
     expect(page.itemOf(DEV.id).firstElementChild?.contains(page.groupRowOf(DEV.id))).toBe(true);
     expect(summaryOf(page.itemOf(LAB.id))?.textContent).toBe("2 个成员会话");
     // Web's own markup is unchanged but for the extension's marks and containers.
@@ -433,6 +455,186 @@ describe("group chats in Recent on Web", () => {
       for (const name of node.getAttributeNames())
         if (name.startsWith("data-cx-ext-")) node.removeAttribute(name);
     expect(clean.innerHTML).toBe(before);
+  });
+
+  it("wraps the group treeitem for the in-row summary and shares one highlight across hover, selected and wallpaper", async () => {
+    useStyles();
+    const page = twoGroups();
+    webApi();
+    await settle();
+
+    const row = page.groupRowOf(DEV.id);
+    const title = must(row.querySelector<HTMLElement>(".groupTitle"), "group title");
+    const avatars = must(row.querySelector<HTMLElement>(".avatarSlot"), "avatars");
+    const summary = must(summaryOf(row), "summary inside group treeitem");
+    const summaryMount = must(summary.closest<HTMLElement>(`[${MOUNT}]`), "summary mount");
+    const fold = must(page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-group-fold"), "fold");
+
+    expect(summaryMount.parentElement).toBe(row);
+    expect(fold.childElementCount).toBe(0);
+    expect(getComputedStyle(row).flexWrap).toBe("wrap");
+    expect(getComputedStyle(row).rowGap).toBe("0px");
+    expect(getComputedStyle(row).paddingTop).toBe("5px");
+    expect(getComputedStyle(summaryMount).flexBasis).toBe("100%");
+    expect(getComputedStyle(title).flexBasis).toBe("0%");
+    expect(getComputedStyle(avatars).minHeight).toBe("24px");
+
+    const norm = (value: string) => value.replace(/\s+/gu, " ").replace(/,\s+/gu, ",").trim();
+    // Hovering the summary hovers the group treeitem itself, painting Web's single hover surface.
+    pointAt(summary);
+    expect(row.matches(":hover")).toBe(true);
+    expect(norm(getComputedStyle(row).getPropertyValue("--dsh-row-surface"))).toBe(
+      "color-mix(in srgb,var(--dsw-alias-label-primary) 4%,var(--dsw-specific-sidebar-fill))",
+    );
+    // Selected + hovering the summary uses Web's single selected+hover surface.
+    row.classList.add("selected");
+    row.setAttribute("aria-selected", "true");
+    document.body.toggleAttribute("data-state-changed");
+    expect(norm(getComputedStyle(row).getPropertyValue("--dsh-row-surface"))).toBe(
+      "color-mix(in srgb,var(--dsw-alias-label-primary) 8%,var(--dsw-specific-sidebar-fill))",
+    );
+    // Wallpaper mode applies Web/extension translucent stops to the whole two-line row.
+    document.body.setAttribute("data-codexhost-wallpaper", "");
+    expect(norm(getComputedStyle(row).getPropertyValue("--dsh-row-surface"))).toBe(
+      "color-mix(in srgb,var(--dsw-alias-label-primary) 12%,transparent)",
+    );
+    pointAt(document.body, "mouseout");
+    expect(norm(getComputedStyle(row).getPropertyValue("--dsh-row-surface"))).toBe(
+      "color-mix(in srgb,var(--dsw-alias-label-primary) 9%,transparent)",
+    );
+    document.body.removeAttribute("data-codexhost-wallpaper");
+
+    // Expanding removes the summary mount and returns the group row to single-line layout.
+    summary.click();
+    await settle();
+    expect(summaryOf(row)).toBeNull();
+    expect(row.querySelector(".cxh-group-summary-mount")).toBeNull();
+    expect(getComputedStyle(row).flexWrap).toBe("nowrap");
+    expect(page.itemOf(DEV.id).querySelectorAll(".cxh-group-member")).toHaveLength(3);
+    expect(row.querySelector(".cxh-group-member")).toBeNull();
+
+    // Collapsing again restores the in-row summary; replacing the row remounts it into the new treeitem.
+    must(row.querySelector<HTMLElement>(".cxh-group-toggle"), "arrow").click();
+    await settle();
+    expect(summaryOf(row)).not.toBeNull();
+    const replacement = element(
+      `<div role="treeitem" tabindex="-1" data-row-key="recent-group:${DEV.id}" data-group-room-id="${DEV.id}" aria-selected="false" class="groupRow">` +
+        `<span class="avatarSlot"><span aria-hidden="true" class="stack"><span style="z-index: 2;"><span aria-hidden="true" data-role-avatar=""><img alt="" width="20" height="20"></span></span></span></span>` +
+        `<span class="groupTitle" title="${DEV.name}">${DEV.name}</span>` +
+        `<span class="trailing"><span class="metaCluster"><span class="memberCount">21 分钟前</span></span><span><button type="button" class="menuTrigger" aria-expanded="false"><svg></svg></button></span></span>` +
+        `</div>`,
+    );
+    row.replaceWith(replacement);
+    await settle();
+    expect(summaryOf(replacement)?.closest(`[${MOUNT}]`)?.parentElement).toBe(replacement);
+    expect(getComputedStyle(replacement).flexWrap).toBe("wrap");
+  });
+
+  it("toggles folding on summary press without firing the group row's click, while clicks elsewhere on the row open the group", async () => {
+    const page = twoGroups({ dev: { "dev-1": { status: "ongoing" } } });
+    webApi();
+    await settle();
+
+    const row = page.groupRowOf(DEV.id);
+    const events: string[] = [];
+    for (const type of ["pointerdown", "mousedown", "click", "dblclick"])
+      row.addEventListener(type, () => events.push(type));
+    row.addEventListener("keydown", (event) => events.push(`key:${event.key}`));
+
+    const summary = must(summaryOf(row), "summary inside group treeitem");
+    const activity = must(summary.querySelector<HTMLElement>('[data-cxh-activity="running"]'), "activity span");
+    for (const type of ["pointerdown", "mousedown", "dblclick"])
+      activity.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    activity.click();
+    await settle();
+
+    expect(events).toEqual([]);
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+    expect(page.itemOf(DEV.id).querySelectorAll(".cxh-group-member")).toHaveLength(3);
+
+    // Collapse back via arrow, then expand from keyboard on summary: row keydown never fires.
+    must(row.querySelector<HTMLElement>(".cxh-group-toggle"), "arrow").click();
+    await settle();
+    const collapsedSummary = must(summaryOf(row), "collapsed summary");
+    collapsedSummary.focus();
+    expect(press(collapsedSummary, "Enter").defaultPrevented).toBe(true);
+    await settle();
+    expect(events).toEqual([]);
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+
+    // Collapse again; clicking the group title or the row outside the summary button opens the group.
+    must(row.querySelector<HTMLElement>(".cxh-group-toggle"), "arrow").click();
+    await settle();
+    must(row.querySelector<HTMLElement>(".groupTitle"), "group name").click();
+    must(row.querySelector<HTMLElement>(".cxh-group-summary-mount"), "summary mount margin").click();
+    await settle();
+    expect(events).toEqual(["click", "click"]);
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "false",
+    );
+  });
+
+  it("gives the group summary no separate hover background or upward negative margin", async () => {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}@]+)\{([^{}]*)\}/gu)].map(([, selector = "", body = ""]) => ({
+      selector: selector.replace(/\s+/gu, " ").trim(),
+      body: body.replace(/\s+/gu, " ").trim(),
+    }));
+    const summaryHoverBg = rules.filter(
+      ({ selector, body }) =>
+        selector.includes(".cxh-group-summary") &&
+        selector.includes(":hover") &&
+        /\bbackground(?:-color)?\s*:/u.test(body),
+    );
+    expect(summaryHoverBg).toEqual([]);
+
+    useStyles();
+    const page = twoGroups();
+    webApi();
+    await settle();
+
+    const row = page.groupRowOf(DEV.id);
+    const summary = must(summaryOf(page.itemOf(DEV.id)), "summary line");
+    expect(getComputedStyle(summary).marginTop).toBe("0px");
+    row.classList.add("selected");
+    row.setAttribute("aria-selected", "true");
+    pointAt(summary);
+    expect(getComputedStyle(summary).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  });
+
+  it("restores the group treeitem with no leftover mounts, marks, classes or flex-wrap when group folding turns off", async () => {
+    useStyles();
+    const page = twoGroups();
+    const before = page.region.innerHTML;
+    const { save, stop } = webApi({ settings: { [FOLD_GROUP_MEMBERS_SETTING]: true } });
+    await settle();
+
+    const row = page.groupRowOf(DEV.id);
+    expect(summaryOf(row)).not.toBeNull();
+    expect(getComputedStyle(row).flexWrap).toBe("wrap");
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: false });
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(row.querySelector(`[${MOUNT}]`)).toBeNull();
+    expect(row.className).toBe("groupRow");
+    expect(getComputedStyle(row).flexWrap).toBe("nowrap");
+    expect(page.region.innerHTML).toBe(before);
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: true });
+    await settle();
+    expect(summaryOf(row)).not.toBeNull();
+    expect(getComputedStyle(row).flexWrap).toBe("wrap");
+
+    stop();
+    expect(leftovers()).toEqual([]);
+    expect(row.className).toBe("groupRow");
+    expect(getComputedStyle(row).flexWrap).toBe("nowrap");
+    expect(page.region.innerHTML).toBe(before);
   });
 
   it("counts the members where Web shows the group's size, and running and waiting ones from their rows", async () => {

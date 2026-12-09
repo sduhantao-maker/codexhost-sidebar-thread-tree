@@ -2453,7 +2453,14 @@ function activateWebGroups(api, options = {}) {
     const base = list.style.getPropertyValue(INDENT_PROPERTY).trim();
     return base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
   };
+  const disposeSummary = (fold) => {
+    fold.summaryAbort?.abort();
+    fold.summaryAbort = null;
+    fold.summaryMount?.dispose();
+    fold.summaryMount = null;
+  };
   const renderMembers = (fold, room, mirrored) => {
+    disposeSummary(fold);
     const container = fold.mount.container;
     let list = container.querySelector(":scope > .cxh-group-members");
     if (!list) {
@@ -2500,13 +2507,27 @@ function activateWebGroups(api, options = {}) {
       container.replaceChildren(list);
   };
   const renderSummary = (fold, room, style) => {
-    const container = fold.mount.container;
     fold.wrappers.clear();
     fold.natives.clear();
+    if (fold.mount.container.childElementCount > 0) fold.mount.container.replaceChildren();
     if (style !== "summary") {
-      if (container.childElementCount > 0) container.replaceChildren();
+      disposeSummary(fold);
       return;
     }
+    if (fold.summaryMount && (!fold.summaryMount.container.isConnected || fold.summaryMount.container.parentElement !== room.row)) {
+      disposeSummary(fold);
+    }
+    if (!fold.summaryMount) {
+      const summaryMount = api.dom.mount(room.row, "append");
+      if (!summaryMount) return;
+      summaryMount.container.classList.add("cxh-group-summary-mount");
+      summaryMount.container.setAttribute("data-cxh-group-summary", "");
+      const summaryAbort = new AbortController();
+      wireSummary(fold, summaryMount.container, summaryAbort.signal);
+      fold.summaryMount = summaryMount;
+      fold.summaryAbort = summaryAbort;
+    }
+    const container = fold.summaryMount.container;
     const chinese = chineseLocale();
     const labels = groupFoldLabels(chinese);
     const signature = JSON.stringify([chinese, room.name, room.total, room.running, room.waiting]);
@@ -2535,18 +2556,27 @@ function activateWebGroups(api, options = {}) {
     }
     if (container.firstElementChild !== summary || container.childElementCount !== 1)
       container.replaceChildren(summary);
+    if (room.row.lastElementChild !== container) room.row.append(container);
   };
   const measure = (fold, room) => {
     const container = fold.mount.container;
     const name = room.row.querySelector(":scope > span[title]");
-    if (!name || container.offsetParent === null) return;
-    const box = layoutOffset(container);
+    if (!name) return;
     const px = (value) => `${String(Math.round(value * 2) / 2)}px`;
     const set = (element, property, value) => {
       if (element.style.getPropertyValue(property) !== value)
         element.style.setProperty(property, value);
     };
-    set(container, "--cxh-group-title-x", px(layoutOffset(name).x - box.x));
+    const summaryContainer = fold.summaryMount?.container;
+    if (summaryContainer && summaryContainer.offsetParent !== null) {
+      set(
+        summaryContainer,
+        "--cxh-group-title-x",
+        px(layoutOffset(name).x - layoutOffset(summaryContainer).x)
+      );
+    }
+    if (container.offsetParent === null) return;
+    const box = layoutOffset(container);
     const stack = room.avatars.querySelector(':scope > [aria-hidden="true"]');
     const first = stack?.firstElementChild;
     const avatar = first instanceof view.HTMLElement ? first : stack ?? room.avatars;
@@ -2621,6 +2651,44 @@ function activateWebGroups(api, options = {}) {
       { signal }
     );
   };
+  const wireSummary = (fold, container, signal) => {
+    const summaryAt = (target) => {
+      const summary = closestElement(target, ".cxh-group-summary");
+      return summary && container.contains(summary) ? summary : null;
+    };
+    for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"]) {
+      container.addEventListener(
+        type,
+        (event) => {
+          if (summaryAt(event.target)) event.stopPropagation();
+        },
+        { signal }
+      );
+    }
+    container.addEventListener(
+      "click",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggle(fold.roomId, summary);
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) toggle(fold.roomId, summary);
+      },
+      { signal }
+    );
+  };
   const wire = (fold) => {
     const container = fold.mount.container;
     const signal = api.signal;
@@ -2635,13 +2703,6 @@ function activateWebGroups(api, options = {}) {
     container.addEventListener(
       "click",
       (event) => {
-        const summary = closestElement(event.target, ".cxh-group-summary");
-        if (summary && container.contains(summary)) {
-          event.preventDefault();
-          event.stopPropagation();
-          toggle(fold.roomId, summary);
-          return;
-        }
         const member = memberAt(event.target);
         if (!member) return;
         event.preventDefault();
@@ -2653,18 +2714,6 @@ function activateWebGroups(api, options = {}) {
           member.native,
           event.target
         );
-      },
-      { signal }
-    );
-    container.addEventListener(
-      "keydown",
-      (event) => {
-        const summary = closestElement(event.target, ".cxh-group-summary");
-        if (!summary || !container.contains(summary)) return;
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) toggle(fold.roomId, summary);
       },
       { signal }
     );
@@ -2689,6 +2738,7 @@ function activateWebGroups(api, options = {}) {
   };
   const disposeFold = (fold) => {
     folds.delete(fold.roomId);
+    disposeSummary(fold);
     fold.mount.dispose();
     fold.arrowMount.dispose();
   };
@@ -2712,7 +2762,10 @@ function activateWebGroups(api, options = {}) {
     const fold = {
       roomId: room.roomId,
       item: room.item,
+      row: room.row,
       mount,
+      summaryMount: null,
+      summaryAbort: null,
       avatars: room.avatars,
       arrowMount,
       arrow,
@@ -2737,7 +2790,7 @@ function activateWebGroups(api, options = {}) {
     }
     for (const room of rooms) {
       let fold = folds.get(room.roomId);
-      if (fold && (fold.item !== room.item || fold.avatars !== room.avatars || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected)) {
+      if (fold && (fold.item !== room.item || fold.row !== room.row || fold.avatars !== room.avatars || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected)) {
         disposeFold(fold);
         fold = void 0;
       }

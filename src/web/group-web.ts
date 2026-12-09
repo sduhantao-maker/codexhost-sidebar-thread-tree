@@ -18,9 +18,10 @@ import { SIDEBAR_REGION_SELECTOR, createSidebarObserver } from "./sidebar-observ
  * codexhost 0.33.0 starts a Thread for every member of a group chat. Web lists those Threads in
  * Recent among all the others, each with the group's name before its title, and the group's own
  * row among them, so the members of a group spread over Recent. This folds them under the group's
- * row there: collapsed, a summary line under the row says how many member Threads the group has
- * and how many of those Web shows run or wait for the user, as the summary line of Web's own tree
- * does.
+ * row there: collapsed, a summary line inside the group's row (on a wrapped second line) says how
+ * many member Threads the group has and how many of those Web shows run or wait for the user, as
+ * the summary line of Web's own tree does, so Web's hover, selection and wallpaper surfaces paint
+ * both lines as one.
  *
  * codexhost tells extensions nothing of group chats, so the page says which Thread belongs to which
  * group: the group's row (`data-group-room-id`, the group's name in a `span[title]`) and the prefix
@@ -311,7 +312,12 @@ interface Room {
 interface Fold {
   roomId: string;
   item: HTMLElement;
+  /** Web's group chat row (`[role="treeitem"]`), which hosts the collapsed summary line. */
+  row: HTMLElement;
   mount: WebExtensionMount;
+  /** The summary line inside Web's group row while collapsed in Detailed style; null otherwise. */
+  summaryMount: WebExtensionMount | null;
+  summaryAbort: AbortController | null;
   /** The arrow over the group's avatars, in a container of its own inside them. */
   avatars: HTMLElement;
   arrowMount: WebExtensionMount;
@@ -626,8 +632,16 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
   };
 
+  const disposeSummary = (fold: Fold): void => {
+    fold.summaryAbort?.abort();
+    fold.summaryAbort = null;
+    fold.summaryMount?.dispose();
+    fold.summaryMount = null;
+  };
+
   /** Copies of the members' rows, one level in, in the order Web lists them. */
   const renderMembers = (fold: Fold, room: Room, mirrored: Set<HTMLElement>): void => {
+    disposeSummary(fold);
     const container = fold.mount.container;
     let list = container.querySelector<HTMLElement>(":scope > .cxh-group-members");
     if (!list) {
@@ -677,15 +691,37 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       container.replaceChildren(list);
   };
 
-  /** Collapsed: the summary line, in Web's Detailed tree style; nothing in its Compact style. */
+  /**
+   * Collapsed: the summary line inside Web's group row in Web's Detailed tree style; nothing in
+   * its Compact style. Mounting inside the treeitem lets Web's own hover, selection and wallpaper
+   * surfaces span both lines as one rounded highlight.
+   */
   const renderSummary = (fold: Fold, room: Room, style: CollapseStyle): void => {
-    const container = fold.mount.container;
     fold.wrappers.clear();
     fold.natives.clear();
+    if (fold.mount.container.childElementCount > 0) fold.mount.container.replaceChildren();
     if (style !== "summary") {
-      if (container.childElementCount > 0) container.replaceChildren();
+      disposeSummary(fold);
       return;
     }
+    if (
+      fold.summaryMount &&
+      (!fold.summaryMount.container.isConnected ||
+        fold.summaryMount.container.parentElement !== room.row)
+    ) {
+      disposeSummary(fold);
+    }
+    if (!fold.summaryMount) {
+      const summaryMount = api.dom.mount(room.row, "append");
+      if (!summaryMount) return;
+      summaryMount.container.classList.add("cxh-group-summary-mount");
+      summaryMount.container.setAttribute("data-cxh-group-summary", "");
+      const summaryAbort = new AbortController();
+      wireSummary(fold, summaryMount.container, summaryAbort.signal);
+      fold.summaryMount = summaryMount;
+      fold.summaryAbort = summaryAbort;
+    }
+    const container = fold.summaryMount.container;
     const chinese = chineseLocale();
     const labels = groupFoldLabels(chinese);
     const signature = JSON.stringify([chinese, room.name, room.total, room.running, room.waiting]);
@@ -714,6 +750,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     if (container.firstElementChild !== summary || container.childElementCount !== 1)
       container.replaceChildren(summary);
+    if (room.row.lastElementChild !== container) room.row.append(container);
   };
 
   /**
@@ -724,14 +761,22 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const measure = (fold: Fold, room: Room): void => {
     const container = fold.mount.container;
     const name = room.row.querySelector<HTMLElement>(":scope > span[title]");
-    if (!name || container.offsetParent === null) return;
-    const box = layoutOffset(container);
+    if (!name) return;
     const px = (value: number) => `${String(Math.round(value * 2) / 2)}px`;
     const set = (element: HTMLElement, property: string, value: string) => {
       if (element.style.getPropertyValue(property) !== value)
         element.style.setProperty(property, value);
     };
-    set(container, "--cxh-group-title-x", px(layoutOffset(name).x - box.x));
+    const summaryContainer = fold.summaryMount?.container;
+    if (summaryContainer && summaryContainer.offsetParent !== null) {
+      set(
+        summaryContainer,
+        "--cxh-group-title-x",
+        px(layoutOffset(name).x - layoutOffset(summaryContainer).x),
+      );
+    }
+    if (container.offsetParent === null) return;
+    const box = layoutOffset(container);
     // The arrow takes the place of the group's first avatar, where the guides leave from its
     // middle, as Web's leave a parent's icon.
     const stack = room.avatars.querySelector<HTMLElement>(':scope > [aria-hidden="true"]');
@@ -819,7 +864,50 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     );
   };
 
-  /** Presses in a fold: the summary line expands it; a copy's go to Web's own row. */
+  /**
+   * The summary line lives inside Web's group row: presses and keys on the summary button toggle
+   * the members and never bubble to the row, while presses outside the button open the group.
+   */
+  const wireSummary = (fold: Fold, container: HTMLElement, signal: AbortSignal): void => {
+    const summaryAt = (target: EventTarget | null): HTMLElement | null => {
+      const summary = closestElement(target, ".cxh-group-summary");
+      return summary && container.contains(summary) ? summary : null;
+    };
+    for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"]) {
+      container.addEventListener(
+        type,
+        (event) => {
+          if (summaryAt(event.target)) event.stopPropagation();
+        },
+        { signal },
+      );
+    }
+    container.addEventListener(
+      "click",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggle(fold.roomId, summary);
+      },
+      { signal },
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) toggle(fold.roomId, summary);
+      },
+      { signal },
+    );
+  };
+
+  /** Presses in a fold: copies' presses and menus go to Web's own rows. */
   const wire = (fold: Fold): void => {
     const container = fold.mount.container;
     const signal = api.signal;
@@ -841,13 +929,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     container.addEventListener(
       "click",
       (event) => {
-        const summary = closestElement(event.target, ".cxh-group-summary");
-        if (summary && container.contains(summary)) {
-          event.preventDefault();
-          event.stopPropagation();
-          toggle(fold.roomId, summary);
-          return;
-        }
         const member = memberAt(event.target);
         if (!member) return;
         event.preventDefault();
@@ -859,18 +940,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           member.native,
           event.target as Element,
         );
-      },
-      { signal },
-    );
-    container.addEventListener(
-      "keydown",
-      (event) => {
-        const summary = closestElement(event.target, ".cxh-group-summary");
-        if (!summary || !container.contains(summary)) return;
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) toggle(fold.roomId, summary);
       },
       { signal },
     );
@@ -896,6 +965,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
 
   const disposeFold = (fold: Fold): void => {
     folds.delete(fold.roomId);
+    disposeSummary(fold);
     fold.mount.dispose();
     fold.arrowMount.dispose();
   };
@@ -921,7 +991,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const fold: Fold = {
       roomId: room.roomId,
       item: room.item,
+      row: room.row,
       mount,
+      summaryMount: null,
+      summaryAbort: null,
       avatars: room.avatars,
       arrowMount,
       arrow,
@@ -952,6 +1025,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       if (
         fold &&
         (fold.item !== room.item ||
+          fold.row !== room.row ||
           fold.avatars !== room.avatars ||
           !fold.mount.container.isConnected ||
           !fold.arrowMount.container.isConnected)
