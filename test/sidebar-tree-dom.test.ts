@@ -47,6 +47,7 @@ import {
   type ExpandedStorage,
   type SidebarThreadTreeOptions,
 } from "../src/sidebar-tree.js";
+import { afterFrames } from "./after-frames.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
 
 const PI = harnessIdSchema.parse("pi");
@@ -72,9 +73,6 @@ interface UnreadSubscription {
   deliver(snapshot: DesktopThreadUnreadSnapshot): void;
   stopped: boolean;
 }
-
-/** Lets a scheduled pass run. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function createHarness(
   options: SidebarThreadTreeOptions = {},
@@ -546,7 +544,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     };
     const open = async (threadId: string) => {
       composer.setAttribute("data-above-composer-conversation-id", threadId);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await afterFrames();
     };
 
     // The way runs down past a1 and a2, turns into a3, then down past b1 and into b2.
@@ -592,7 +590,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
         second: makeNode(PI, "idle", "Second child"),
       },
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await afterFrames();
 
     const drawn = must(
       first.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}="parent"]`),
@@ -725,7 +723,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     replacement.setAttribute("data-codexhost-sidebar-agent-icon", "codex");
     parent.icon.replaceWith(replacement);
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await afterFrames();
 
     const updatedToggle = parent.row.element.querySelector(
       `[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="parent"]`,
@@ -848,7 +846,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     return { composer, trigger, keys };
   }
 
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
+  const waitForMenuPolls = () => new Promise((resolve) => setTimeout(resolve, 250));
 
   it("offers Desktop's own menu for a Thread whose Desktop row is not mounted", async () => {
     const { harness, drawn } = expandedChild({ childMounted: false });
@@ -869,7 +867,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
 
     menu.click();
     expect(harness.openThread).toHaveBeenCalledWith("child-1");
-    await settle();
+    await waitForMenuPolls();
     // The menu opens only once the main view shows the Thread it is for.
     expect(view.keys).toEqual([{ key: "ArrowDown", openThread: "child-1" }]);
     expect(document.activeElement).toBe(view.trigger);
@@ -882,7 +880,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     const press = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
     must(drawn.querySelector(".cxh-tree-title"), "drawn title").dispatchEvent(press);
     expect(press.defaultPrevented).toBe(true);
-    await settle();
+    await waitForMenuPolls();
     // The Thread is already open, so it is not opened again.
     expect(harness.openThread).not.toHaveBeenCalled();
     expect(view.keys).toEqual([{ key: "ArrowDown", openThread: "child-1" }]);
@@ -900,7 +898,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     Object.defineProperty(place, "getClientRects", { value: () => [new DOMRect(0, 0, 600, 40)] });
 
     drawn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    await settle();
+    await waitForMenuPolls();
     expect(harness.openThread).not.toHaveBeenCalled();
     expect(shownView.keys).toEqual([{ key: "ArrowDown", openThread: "child-1" }]);
     // The open Thread's drawn row is marked as the open one, as Desktop marks its own rows.
@@ -915,7 +913,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     harness.openThread.mockImplementation(async () => undefined);
 
     drawn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    await settle();
+    await waitForMenuPolls();
     expect(harness.openThread).toHaveBeenCalledWith("child-1");
     expect(view.keys).toEqual([]);
   });
@@ -932,7 +930,7 @@ describe("sidebar-thread-tree DOM behavior", () => {
     expect(drawn.querySelector(`[${SIDEBAR_TREE_MENU_ATTRIBUTE}]`)).toBeNull();
     expect(drawn.querySelectorAll(`[${SIDEBAR_TREE_ACTION_ATTRIBUTE}]`)).toHaveLength(2);
     drawn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    await settle();
+    await waitForMenuPolls();
     expect(menus).toEqual([child.row.element]);
     expect(harness.openThread).not.toHaveBeenCalled();
     expect(view.keys).toEqual([]);
@@ -1264,10 +1262,6 @@ describe("expanding or collapsing a whole tree with Option", () => {
 describe("context handoffs on Desktop", () => {
   const CLAUDE = harnessIdSchema.parse("claude-code");
 
-  async function settle(): Promise<void> {
-    for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-  }
-
   function sidebar(): HTMLElement {
     const scroll = document.createElement("div");
     scroll.setAttribute("data-app-action-sidebar-scroll", "");
@@ -1340,7 +1334,7 @@ describe("context handoffs on Desktop", () => {
     harness.pushUnread(
       Object.fromEntries(ids.map((id) => [id, options.unread?.includes(id) === true])),
     );
-    await settle();
+    await afterFrames();
     const item = must(rows[0], "the newest Thread's row").item;
     const chainKey = must(ids.at(-1), "where the chain started");
     return {
@@ -1352,7 +1346,7 @@ describe("context handoffs on Desktop", () => {
       /** Desktop's main view shows another Thread. */
       async open(threadId: string) {
         composer.setAttribute("data-above-composer-conversation-id", threadId);
-        await settle();
+        await afterFrames();
       },
     };
   }
@@ -1377,7 +1371,7 @@ describe("context handoffs on Desktop", () => {
         codex: makeNode(CODEX, "idle", "评估第三方支付 SDK"),
       },
     });
-    await settle();
+    await afterFrames();
 
     const group = must(
       claude.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
@@ -1438,7 +1432,7 @@ describe("context handoffs on Desktop", () => {
         codex: makeNode(CODEX, "idle", "Plan the run"),
       },
     });
-    await settle();
+    await afterFrames();
 
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
     expect(claude.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
@@ -1480,7 +1474,7 @@ describe("context handoffs on Desktop", () => {
         codex: makeNode(CODEX, "running", "Old plan"),
       },
     });
-    await settle();
+    await afterFrames();
 
     // The first Thread's own summary comes first, then the line that folds the older Thread.
     const summary = must(
@@ -1521,12 +1515,12 @@ describe("context handoffs on Desktop", () => {
 
     // A tree from codexhost before 0.29.0 carries no handoffs: the rows stay as they are.
     harness.setTree({ revision: 1, truncated: false, parents: {}, nodes });
-    await settle();
+    await afterFrames();
     expect(groupOf()).toBeNull();
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     harness.setTree({ revision: 2, truncated: false, parents: {}, handoffs: HANDOFF, nodes });
-    await settle();
+    await afterFrames();
     expect(groupOf()).not.toBeNull();
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
@@ -1538,7 +1532,7 @@ describe("context handoffs on Desktop", () => {
       handoffs: HANDOFF,
       nodes: { ...nodes, codex: { ...nodes.codex, archived: true } },
     });
-    await settle();
+    await afterFrames();
     expect(groupOf()).toBeNull();
     expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
   });
@@ -1621,7 +1615,7 @@ describe("context handoffs on Desktop", () => {
         codex: makeNode(CODEX, "idle", "Plan the run"),
       },
     });
-    await settle();
+    await afterFrames();
     foldIn(codex.item, "codex").click();
 
     const { title } = handedOffSelectors();
@@ -1673,7 +1667,7 @@ describe("context handoffs on Desktop", () => {
           oldest: makeNode(PI, "idle", "Plan oldest"),
         },
       });
-      await settle();
+      await afterFrames();
       foldIn(list, "oldest").click();
       expect(drawnIn(list), order.join()).toEqual(
         order[0] === "newest" ? ["middle", "oldest"] : ["newest", "middle", "oldest"],
@@ -1694,7 +1688,7 @@ describe("context handoffs on Desktop", () => {
     harness.setRows([successor.row, origin.row]);
     // Neither endpoint is in the host Thread tree's nodes or handoffs.
     harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
-    await settle();
+    await afterFrames();
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
 
     const snapshot: ThreadLinksV1 = {
@@ -1706,7 +1700,7 @@ describe("context handoffs on Desktop", () => {
       },
     };
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
-    await settle();
+    await afterFrames();
 
     const group = must(
       successor.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
@@ -1724,21 +1718,21 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: { ...snapshot, version: 2 } }),
     );
-    await settle();
+    await afterFrames();
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).not.toBeNull();
 
     // A valid empty snapshot clears that provider's links.
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("example-plugin") }),
     );
-    await settle();
+    await afterFrames();
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
     expect(origin.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     // After dispose, subsequent link events are ignored.
     harness.dispose();
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
-    await settle();
+    await afterFrames();
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
   });
 
@@ -1751,7 +1745,7 @@ describe("context handoffs on Desktop", () => {
     const b1 = makeListRow(list, "b1", "Beta Start", { agentIcon: "codex" });
     harness.setRows([a2.row, a1.row, b2.row, b1.row]);
     harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
-    await settle();
+    await afterFrames();
 
     const alpha: ThreadLinksV1 = {
       ...createEmptyThreadLinks("alpha-plugin"),
@@ -1771,7 +1765,7 @@ describe("context handoffs on Desktop", () => {
     };
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: alpha }));
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: beta }));
-    await settle();
+    await afterFrames();
 
     const foldOf = (item: Element, chainKey: string) =>
       item.querySelector(`[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}="${chainKey}"]`);
@@ -1782,7 +1776,7 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("alpha-plugin") }),
     );
-    await settle();
+    await afterFrames();
     expect(a2.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
     expect(a1.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     expect(foldOf(b2.item, "b1")).not.toBeNull();
@@ -1819,7 +1813,7 @@ describe("context handoffs on Desktop", () => {
       },
     };
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
-    await settle();
+    await afterFrames();
 
     foldIn(successor.item, "host-origin").click();
     const drawn = successor.item.querySelector<HTMLElement>(
@@ -2031,14 +2025,14 @@ describe("context handoffs on Desktop", () => {
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("running", "idle") }),
     );
-    await settle();
+    await afterFrames();
     expect(foldIn(top.item, "origin").textContent).toBe("4 handed-off sessions · 1 running");
 
     // step3 goes from running to idle, and step2 from idle to waiting.
     document.dispatchEvent(
       new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshotWith("idle", "waiting") }),
     );
-    await settle();
+    await afterFrames();
     expect(foldIn(top.item, "origin").textContent).toBe("4 handed-off sessions · 1 waiting");
   });
 
@@ -2049,7 +2043,7 @@ describe("context handoffs on Desktop", () => {
     const origin = makeListRow(list, "ext-origin", "Origin", { agentIcon: "codex" });
     harness.setRows([successor.row, origin.row]);
     harness.setTree({ revision: 1, truncated: false, parents: {}, handoffs: {}, nodes: {} });
-    await settle();
+    await afterFrames();
 
     harness.dispose();
     const beforeHtml = list.innerHTML;
@@ -2062,7 +2056,7 @@ describe("context handoffs on Desktop", () => {
       },
     };
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
-    await settle();
+    await afterFrames();
 
     expect(list.innerHTML).toBe(beforeHtml);
     expect(successor.item.querySelector("[data-codexhost-sidebar-tree-handoff]")).toBeNull();
@@ -2071,10 +2065,6 @@ describe("context handoffs on Desktop", () => {
 });
 
 describe("handoffs between children of one parent on Desktop", () => {
-  async function settle(): Promise<void> {
-    for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-  }
-
   const TITLES: Record<string, string> = {
     p: "Plan the checkout",
     q: "Write the tests",
@@ -2118,7 +2108,7 @@ describe("handoffs between children of one parent on Desktop", () => {
         ]),
       ),
     });
-    await settle();
+    await afterFrames();
     const find = (selector: string, label: string) =>
       must(p.item.querySelector<HTMLElement>(selector), label);
     const row = (threadId: string) => find(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="${threadId}"]`, threadId);
@@ -2586,7 +2576,7 @@ describe("Desktop's native unread state", () => {
     expect(summaryOf(parent.item)?.textContent).toBe("1 个子会话");
 
     harness.pushUnread({ parent: false, child: true });
-    await settle();
+    await afterFrames();
     const summary = must(summaryOf(parent.item), "summary");
     expect(summary.textContent).toBe("1 未读 · 共 1 个");
     expect(summary.querySelector('[data-activity="unread"]')?.textContent).toBe("1 未读");
@@ -2601,7 +2591,7 @@ describe("Desktop's native unread state", () => {
 
     // Opening the Thread in Desktop marks it read, and the mark goes with it.
     harness.pushUnread({ parent: false, child: false });
-    await settle();
+    await afterFrames();
     expect(drawnRow(parent.item, "child")?.querySelector(".cxh-tree-status")).toBeNull();
   });
 
@@ -2621,7 +2611,7 @@ describe("Desktop's native unread state", () => {
       },
     });
     harness.pushUnread({ parent: false, run: true, wait: true, done: true });
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item)?.textContent).toBe(
       "1 waiting · 1 running · 1 unread · 3 total",
     );
@@ -2639,7 +2629,7 @@ describe("Desktop's native unread state", () => {
       nodes: { parent: makeNode(PI, "idle", "Parent"), child: makeNode(CODEX, "idle", "Child") },
     });
     harness.pushUnread({ parent: true, child: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
     const root = drawnRow(child.item, "parent");
     expect(root?.querySelector<HTMLElement>(".cxh-tree-status")?.dataset.status).toBe("unread");
@@ -2659,7 +2649,7 @@ describe("Desktop's native unread state", () => {
     };
     watched.harness.setTree(tree);
     watched.harness.pushUnread({ parent: null, child: null });
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item)?.textContent).toBe("1 child sessions");
 
     // codexhost 0.30.0 and earlier have no watchUnread.
@@ -2670,7 +2660,7 @@ describe("Desktop's native unread state", () => {
     const olderChild = makeListRow(otherList, "child", "Child");
     older.harness.setRows([olderParent.row, olderChild.row]);
     older.harness.setTree(tree);
-    await settle();
+    await afterFrames();
     expect(older.harness.api.threads.watchUnread).toBeUndefined();
     expect(summaryOf(olderParent.item)?.textContent).toBe("1 child sessions");
   });
@@ -2685,7 +2675,7 @@ describe("Desktop's native unread state", () => {
     };
     harness.setTree({ revision: 1, truncated: false, parents: { child: "parent" }, nodes });
     harness.pushUnread({ parent: false, child: true });
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item)?.textContent).toBe("1 unread · 1 total");
 
     // A new revision with the same Threads keeps the watch.
@@ -2701,12 +2691,12 @@ describe("Desktop's native unread state", () => {
     const [first, second] = harness.unreadSubscriptions;
     expect([...must(second).ids].sort()).toEqual(["child", "parent", "second"]);
     // The new watch reports every Thread as unknown first; the mark stays meanwhile.
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item)?.textContent).toBe("1 unread · 2 total");
     expect(must(first).stopped).toBe(false);
 
     harness.pushUnread({ parent: false, child: true, second: true }, second);
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item)?.textContent).toBe("2 unread · 2 total");
     expect(must(first).stopped).toBe(true);
 
@@ -2780,7 +2770,7 @@ describe("the collapsed summary line", () => {
       ask: "waiting",
     });
     harness.pushUnread({ parent: false, done: true, run: false, ask: false });
-    await settle();
+    await afterFrames();
     expect(segmentsOf(line)).toEqual({
       parts: ["1 待处理", "1 运行中", "1 未读", "共 3 个"],
       text: "1 待处理 · 1 运行中 · 1 未读 · 共 3 个",
@@ -2797,7 +2787,7 @@ describe("the collapsed summary line", () => {
       ask: "waiting",
     });
     harness.pushUnread({ parent: false, done: true, run: false, ask: false });
-    await settle();
+    await afterFrames();
     expect(segmentsOf(line)).toEqual({
       parts: ["1 waiting", "1 running", "1 unread", "3 total"],
       text: "1 waiting · 1 running · 1 unread · 3 total",
@@ -2865,7 +2855,7 @@ describe("opening a Thread from the collapsed summary", () => {
       parent: false,
       ...Object.fromEntries(Object.entries(threads).map(([id, below]) => [id, below.unread === true])),
     });
-    await settle();
+    await afterFrames();
     return { harness, parent };
   }
 
@@ -3054,13 +3044,13 @@ describe("opening a Thread from the collapsed summary", () => {
         b2: makeNode(CODEX, "running", "核对金额边界情况"),
       },
     });
-    await settle();
+    await afterFrames();
     expect(summaryOf(parent.item).textContent).toContain("3 运行中");
     expect(document.activeElement).toBe(segment(parent.item, "pending"));
 
     // Opening the Thread expands the tree around it; focus follows to its row.
     segment(parent.item, "pending").click();
-    await settle();
+    await afterFrames();
     expect(isExpanded(parent.item)).toBe(true);
     const row = parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="a2"]`);
     expect(row?.getAttribute("aria-current")).toBe("page");
@@ -3075,7 +3065,7 @@ describe("opening a Thread from the collapsed summary", () => {
     focusFrom("pointer");
     pending.focus();
     pending.click();
-    await settle();
+    await afterFrames();
     const row = must(
       parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="a2"]`),
       "opened row",
@@ -3091,7 +3081,7 @@ describe("opening a Thread from the collapsed summary", () => {
     const unread = segment(parent.item, "unread", "a3");
     unread.focus();
     unread.click();
-    await settle();
+    await afterFrames();
     const row = parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="b1"]`);
     expect(row?.getAttribute("aria-current")).toBe("page");
     expect(document.activeElement).toBe(row);
@@ -3445,7 +3435,7 @@ describe("the summary line, the arrows and the keys together", () => {
     harness.pushUnread(
       Object.fromEntries(Object.keys(TITLES).map((threadId) => [threadId, threadId === "b1"])),
     );
-    await settle();
+    await afterFrames();
 
     const find = (selector: string, label: string) =>
       must(list.querySelector<HTMLElement>(selector), label);
@@ -3647,7 +3637,7 @@ describe("the summary line, the arrows and the keys together", () => {
     press(tree.segment("p1", "pending"), true);
     press(tree.segment("p1", "unread"), true);
     expect(tree.harness.openThread.mock.calls).toEqual([["a2"], ["b1"]]);
-    await settle();
+    await afterFrames();
     expect(tree.expanded("p1")).toBe(false);
     expect(tree.storage.remembered()).toEqual([]);
 
@@ -3655,7 +3645,7 @@ describe("the summary line, the arrows and the keys together", () => {
     press(tree.segment("a3", "pending"), true);
     press(tree.segment("a3", "unread"), true);
     expect(tree.harness.openThread.mock.calls).toEqual([["a2"], ["b1"], ["c1"], ["b1"]]);
-    await settle();
+    await afterFrames();
     expect(tree.shown()).toEqual(ONE_LEVEL);
     expect(tree.storage.remembered()).toEqual(["p1"]);
   });
@@ -3667,7 +3657,7 @@ describe("the summary line, the arrows and the keys together", () => {
     tree.followOpening();
 
     press(tree.segment("p1", "pending"));
-    await settle();
+    await afterFrames();
     expect(tree.row("a2").getAttribute("aria-current")).toBe("page");
     expect(tree.shown()).toEqual(ONE_LEVEL);
     expect(storage.remembered()).toEqual([]);
@@ -3677,7 +3667,7 @@ describe("the summary line, the arrows and the keys together", () => {
     expect(tree.expanded("p1")).toBe(false);
     expect(storage.remembered()).toEqual([]);
     press(tree.segment("p1", "unread"));
-    await settle();
+    await afterFrames();
     expect(tree.row("b1").getAttribute("aria-current")).toBe("page");
     expect(tree.shown()).toEqual([
       ["a1", null],
@@ -3690,7 +3680,7 @@ describe("the summary line, the arrows and the keys together", () => {
 
     // A nested parent's segment, pressed with Option held, reveals the rest the same way.
     press(tree.segment("b2", "pending"), true);
-    await settle();
+    await afterFrames();
     expect(tree.row("c1").getAttribute("aria-current")).toBe("page");
     expect(tree.shown()).toEqual(ALL);
     expect(storage.remembered()).toEqual([]);
@@ -3925,7 +3915,7 @@ describe("the color of the way to the open Thread", () => {
   it("takes the color picked in the extension's settings and follows later changes", async () => {
     const picked = settings({ pathColor: "purple" });
     const harness = createHarness({}, { storage: picked.storage });
-    await settle();
+    await afterFrames();
     expect(pathMarks()).toEqual([`${PATH_MARK}purple`]);
 
     picked.save({ pathColor: "rose" });
@@ -3954,7 +3944,7 @@ describe("the color of the way to the open Thread", () => {
       );
     const picked = settings({ pathColor: "purple" });
     const harness = createHarness({}, { storage: picked.storage });
-    await settle();
+    await afterFrames();
     expect(colorStyles()).toHaveLength(1);
     // The colors of src/path-color.ts, under the marks the host writes on the document.
     const pathColor = () =>
@@ -3980,7 +3970,7 @@ describe("the color of the way to the open Thread", () => {
     createHarness({}, { storage });
     picked.save({ pathColor: "green" });
     answer({ pathColor: "purple" });
-    await settle();
+    await afterFrames();
     expect(pathMarks()).toEqual([`${PATH_MARK}green`]);
   });
 
@@ -3988,7 +3978,7 @@ describe("the color of the way to the open Thread", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     // codexhost before Desktop scripts had storage.
     createHarness();
-    await settle();
+    await afterFrames();
     expect(pathMarks()).toEqual([]);
 
     const unreadable = settings({});
@@ -4006,7 +3996,7 @@ describe("the color of the way to the open Thread", () => {
         },
       },
     );
-    await settle();
+    await afterFrames();
     expect(pathMarks()).toEqual([]);
     warn.mockRestore();
   });
@@ -4169,7 +4159,7 @@ describe("the visual marks together with the summary, the arrows and the keys", 
     harness.pushUnread(
       Object.fromEntries(Object.keys(TITLES).map((threadId) => [threadId, threadId === "b1"])),
     );
-    await settle();
+    await afterFrames();
     harness.openThread.mockImplementation(async (threadId: string) => {
       composer.setAttribute("data-above-composer-conversation-id", threadId);
     });
@@ -4303,8 +4293,7 @@ describe("the visual marks together with the summary, the arrows and the keys", 
         Object.keys(HANDOFF_TITLES).map((threadId) => [threadId, HANDOFF_UNREAD.has(threadId)]),
       ),
     );
-    await settle();
-    await settle();
+    await afterFrames();
     const itemOf = (threadId: string) => must(made[rows.indexOf(threadId)], `${threadId} row`).item;
     const find = (selector: string, label: string) =>
       must(list.querySelector<HTMLElement>(selector), label);
@@ -4434,7 +4423,7 @@ describe("the visual marks together with the summary, the arrows and the keys", 
     expect(tree.pathOf()).toEqual([]);
 
     press(tree.segment("p1", "pending"));
-    await settle();
+    await afterFrames();
     expect(tree.row("a2").getAttribute("aria-current")).toBe("page");
     expect(tree.pathOf()).toEqual([
       ["group:p1", ""],
@@ -4445,14 +4434,14 @@ describe("the visual marks together with the summary, the arrows and the keys", 
 
     // The unread grandchild Desktop lists nowhere, from the nested parent's summary.
     press(tree.segment("a3", "unread"));
-    await settle();
+    await afterFrames();
     expect(tree.row("b1").getAttribute("aria-current")).toBe("page");
     expect(tree.pathOf()).toEqual(WAY_TO_B1);
     expect(tree.storage.remembered()).toEqual([]);
 
     // One level deeper, with Option held: the waiting great-grandchild.
     press(tree.segment("b2", "pending"), true);
-    await settle();
+    await afterFrames();
     expect(tree.row("c1").getAttribute("aria-current")).toBe("page");
     expect(tree.pathOf()).toEqual([
       ...WAY_TO_B2.slice(0, -2),
@@ -4647,7 +4636,7 @@ describe("the visual marks together with the summary, the arrows and the keys", 
           getComputedStyle(element).getPropertyValue("--cxh-path-color").replace(/\s/gu, ""),
       );
     press(tree.segment("p1", "unread"));
-    await settle();
+    await afterFrames();
     expect(tree.pathOf()).toEqual(WAY_TO_B1);
     expect(pathMarks()).toEqual([]);
     expect(new Set(colorOnTheWay())).toEqual(new Set([""]));
@@ -4679,7 +4668,7 @@ describe("the visual marks together with the summary, the arrows and the keys", 
     await useDesktopCss();
     const plain = await busyTree();
     press(plain.segment("p1", "unread"));
-    await settle();
+    await afterFrames();
     press(plain.toggle("p1"), true);
     press(plain.toggle("p1"), true);
     expect(plain.pathOf()).toEqual(WAY_TO_B1);
@@ -4762,7 +4751,7 @@ describe("sibling order by delegation time on Desktop", () => {
       delegations,
     });
     harness.pushUnread({ parent: false, x1: false, x2: false, x3: false });
-    await settle();
+    await afterFrames();
     expect(shown(parent.item)).toEqual(["x3", "x2", "x1"]);
 
     // The oldest child gets a new message and runs; another waits; one has a result unread.
@@ -4778,7 +4767,7 @@ describe("sibling order by delegation time on Desktop", () => {
       delegations,
     });
     harness.pushUnread({ parent: false, x1: false, x2: true, x3: false });
-    await settle();
+    await afterFrames();
     expect(shown(parent.item)).toEqual(["x3", "x2", "x1"]);
     expect(
       parent.item
@@ -4948,7 +4937,7 @@ describe("the sibling order together with the summary, the keys and the way to t
       });
     deliver(1);
     harness.pushUnread({ u: true, v: true });
-    await settle();
+    await afterFrames();
     harness.openThread.mockImplementation(async (threadId: string) => {
       composer.setAttribute("data-above-composer-conversation-id", threadId);
     });
@@ -5022,7 +5011,7 @@ describe("the sibling order together with the summary, the keys and the way to t
         { x: T + 60 * MINUTE },
       );
       tree.harness.pushUnread({ u: false, v: false, y: true });
-      await settle();
+      await afterFrames();
       expect(tree.shown(), String(times)).toEqual(order);
       expect(tree.row("x").textContent).toContain("Aardvark");
       const status = tree.row("y").querySelector(".cxh-tree-status");
@@ -5036,11 +5025,11 @@ describe("the sibling order together with the summary, the keys and the way to t
       // The collapsed root: its first unread Thread opens, and the root expands to show it.
       expect(tree.summaryText("p")).toBe("4 waiting · 1 running · 2 unread · 7 total");
       press(tree.segment("p", "unread"));
-      await settle();
+      await afterFrames();
       // n's own summary: its children both wait; the first one drawn opens, and n expands.
       expect(tree.summaryText("n")).toBe("2 waiting · 2 total");
       press(tree.segment("n", "pending"));
-      await settle();
+      await afterFrames();
       // The root collapsed again by hand: its first waiting Thread.
       press(tree.toggle("p"));
       press(tree.segment("p", "pending"));
@@ -5099,7 +5088,7 @@ describe("the sibling order together with the summary, the keys and the way to t
       // Opening the oldest child, drawn last when the times are known, passes every sibling.
       tree.harness.openThread.mockClear();
       await tree.harness.openThread("x");
-      await settle();
+      await afterFrames();
       expect(tree.pathOf(), String(times)).toEqual(
         times
           ? [
@@ -5204,7 +5193,7 @@ describe("the open Thread's tree on Desktop", () => {
         ]),
       ),
     });
-    await settle();
+    await afterFrames();
     return {
       harness,
       list,
@@ -5212,16 +5201,14 @@ describe("the open Thread's tree on Desktop", () => {
       /** Desktop's main view shows another Thread, and the extension draws the sidebar again. */
       async open(threadId: string) {
         composer.setAttribute("data-above-composer-conversation-id", threadId);
-        await settle();
-        // The pass the change scheduled runs in an animation frame, before this one.
-        await new Promise((done) => requestAnimationFrame(() => done(undefined)));
+        await afterFrames();
       },
       async toggle(threadId: string) {
         must(
           list.querySelector<HTMLElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}="${threadId}"]`),
           `${threadId} toggle`,
         ).click();
-        await settle();
+        await afterFrames();
       },
     };
   }
@@ -5329,7 +5316,7 @@ describe("the open Thread's tree on Desktop", () => {
         threads.map((threadId) => [threadId, makeNode(PI, "idle", `Plan ${threadId}`)]),
       ),
     });
-    await settle();
+    await afterFrames();
     return { tone: () => toneIn(list) };
   }
 
@@ -5489,12 +5476,6 @@ describe("the open Thread's tree on Desktop", () => {
   });
 
   describe("observer scoping on Desktop", () => {
-    const flushObserverFrame = async () => {
-      await new Promise((done) => setTimeout(done, 0));
-      await new Promise((done) => requestAnimationFrame(() => done(undefined)));
-      await settle();
-    };
-
     it("ignores conversation-area streaming outside the sidebar without querying added nodes", async () => {
       const scroll = document.createElement("div");
       scroll.setAttribute("data-app-action-sidebar-scroll", "");
@@ -5520,7 +5501,7 @@ describe("the open Thread's tree on Desktop", () => {
           child: makeNode(PI, "idle", "Child"),
         },
       });
-      await flushObserverFrame();
+      await afterFrames();
 
       const msg = document.createElement("div");
       msg.innerHTML = `<pre><code>streaming response</code></pre>`;
@@ -5534,7 +5515,7 @@ describe("the open Thread's tree on Desktop", () => {
       msg.remove();
       document.body.append(tooltip);
       tooltip.remove();
-      await settle();
+      await afterFrames();
 
       expect(msgQuerySpy).not.toHaveBeenCalled();
       expect(tooltipQuerySpy).not.toHaveBeenCalled();
@@ -5572,12 +5553,12 @@ describe("the open Thread's tree on Desktop", () => {
           child: makeNode(PI, "idle", "Child"),
         },
       });
-      await flushObserverFrame();
+      await afterFrames();
       expect(parent.item.hasAttribute("data-cx-sidebar-thread-tree-root-collapsed")).toBe(true);
 
       // Composer attribute change still reveals the open child.
       composer.setAttribute("data-above-composer-conversation-id", "child");
-      await flushObserverFrame();
+      await afterFrames();
       expect(
         parent.item
           .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
@@ -5589,7 +5570,7 @@ describe("the open Thread's tree on Desktop", () => {
       const nextComposer = document.createElement("div");
       nextComposer.setAttribute("data-above-composer-conversation-id", "elsewhere");
       main.append(nextComposer);
-      await flushObserverFrame();
+      await afterFrames();
       expect(
         parent.item
           .querySelector(`[${SIDEBAR_TREE_NODE_ATTRIBUTE}="child"]`)
@@ -5606,15 +5587,15 @@ describe("the open Thread's tree on Desktop", () => {
       const parent2 = makeListRow(list2, "parent", "Old Title", { agentIcon: "codex" });
       const child2 = makeListRow(list2, "child", "Child", { agentIcon: "pi" });
       harness.setRows([parent2.row, child2.row]);
-      await flushObserverFrame();
+      await afterFrames();
       parent2.row.element.setAttribute("data-app-action-sidebar-thread-title", "Renamed");
-      await flushObserverFrame();
+      await afterFrames();
 
       const msg = document.createElement("div");
       msg.innerHTML = `<p>stream after remount</p>`;
       const msgQuerySpy = vi.spyOn(msg, "querySelector");
       transcript.append(msg);
-      await flushObserverFrame();
+      await afterFrames();
       expect(msgQuerySpy).not.toHaveBeenCalled();
     });
   });
@@ -5631,10 +5612,6 @@ describe("what codexhost 0.35.0 counts and presses when it pages a project again
     [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].filter((button) =>
       SHOW_MORE.test((button.textContent ?? "").trim()),
     );
-
-  async function settleAll(): Promise<void> {
-    for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-  }
 
   for (const lang of ["zh-CN", "en"]) {
     it(`adds no row codexhost would count and no button it would press (${lang})`, async () => {
@@ -5691,7 +5668,7 @@ describe("what codexhost 0.35.0 counts and presses when it pages a project again
           k1: makeNode(CODEX, "idle", "Notes"),
         },
       });
-      await settleAll();
+      await afterFrames();
 
       const added = [...list.querySelectorAll<HTMLElement>("*")].filter((node) => !before.has(node));
       // The extension drew child rows, a summary line, handed-off lines and their buttons.
@@ -5935,7 +5912,7 @@ describe("keeping Desktop from scrolling to a hidden row", () => {
         "child-a": makeNode(PI, "idle", "Child A"),
       },
     });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
 
     // Desktop re-renders the row in place; `desktop.css` hides the new element at once.
@@ -6007,19 +5984,6 @@ describe("keeping Desktop from scrolling to a hidden row", () => {
 });
 
 describe("keeping visible project trees out of Recents", () => {
-  /** The page's own frame callback, so that a spy on `window.requestAnimationFrame` does not count it. */
-  const requestFrame = window.requestAnimationFrame.bind(window);
-  /**
-   * Waits until the passes the extension scheduled before this call have run: two animation
-   * frames, which holds however busy the machine is. `settle` waits a fixed 20 ms instead, which a
-   * loaded machine can overrun before the frame comes.
-   */
-  const afterFrames = async (): Promise<void> => {
-    for (let frame = 0; frame < 2; frame += 1) {
-      await new Promise<void>((resolve) => requestFrame(() => resolve()));
-    }
-  };
-
   function settingsStore(initial: Record<string, unknown>) {
     const listeners = new Set<(values: Record<string, unknown>) => void>();
     let values = { ...initial };
@@ -7810,7 +7774,7 @@ describe("Desktop role decorations on drawn rows", () => {
       nodes: { root: makeNode(PI, "idle", "Root"), leaf: makeNode(PI, "idle", "Same title") },
     });
     expandRoot(parent.item);
-    await settle();
+    await afterFrames();
     expectPlain("leaf", parent.item);
     const native = decorate(child, "garnet", "Garnet");
     await vi.waitFor(() => expectRole("leaf", "garnet", "Garnet", parent.item));

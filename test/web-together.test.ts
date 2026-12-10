@@ -11,6 +11,7 @@ import {
 } from "@codexhost/shared-contracts";
 import { WEB_HANDOFF_FOLDS_KEY } from "../src/web/handoff-web.js";
 import { activate } from "../src/web/index.js";
+import { afterFrames as settle } from "./after-frames.js";
 
 /**
  * The extension's three parts on Web together: handoff groups (handoff-web.ts), the way to the open
@@ -79,10 +80,6 @@ afterEach(() => {
   for (const { name } of [...document.documentElement.attributes])
     if (name.startsWith("data-cx-")) document.documentElement.removeAttribute(name);
 });
-
-async function settle(): Promise<void> {
-  for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-}
 
 function must<T>(value: T | null | undefined, what: string): T {
   if (value === null || value === undefined) throw new Error(`Missing ${what}`);

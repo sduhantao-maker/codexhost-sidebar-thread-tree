@@ -20,6 +20,7 @@ import {
   createEmptyThreadLinks,
   type ThreadLinksV1,
 } from "../src/thread-links.js";
+import { afterFrames as settle } from "./after-frames.js";
 
 const ID = "sidebar-thread-tree";
 const NOW = Date.UTC(2026, 10, 28, 8, 0, 0);
@@ -31,10 +32,6 @@ afterEach(() => {
   document.documentElement.lang = "";
   localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
 });
-
-async function settle(): Promise<void> {
-  for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-}
 
 /** A Web sidebar list, built like codexhost Web's (`Rows.tsx`, `ThreadTreeControls.tsx`). */
 function webSidebar(): HTMLElement {

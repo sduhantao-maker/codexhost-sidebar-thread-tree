@@ -1,3 +1,241 @@
+// src/web/mirror.ts
+var MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
+var MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
+var MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
+var ROW_SELECTOR = "[data-row-key]";
+function closestElement(target, selector) {
+  const node = target;
+  const element = node?.nodeType === 1 ? node : node?.parentElement ?? null;
+  return element?.closest(selector) ?? null;
+}
+function mirrorOf(native) {
+  const copy = native.cloneNode(true);
+  for (const mount of copy.querySelectorAll(MOUNT_SELECTOR)) mount.remove();
+  for (const element of [copy, ...copy.querySelectorAll("*")]) {
+    for (const name of [...element.getAttributeNames()]) {
+      if (name.startsWith("data-cx-ext-")) element.removeAttribute(name);
+    }
+    element.removeAttribute("id");
+    element.removeAttribute("aria-controls");
+    element.removeAttribute("draggable");
+    if (element.hasAttribute("tabindex")) element.setAttribute("tabindex", "-1");
+    const key = element.getAttribute("data-row-key");
+    if (key !== null) {
+      element.removeAttribute("data-row-key");
+      element.setAttribute(MIRROR_KEY_ATTRIBUTE, key);
+    }
+  }
+  return copy;
+}
+function pathFrom(ancestor, node) {
+  const path = [];
+  for (let current = node; current !== ancestor; current = current.parentElement) {
+    if (!current?.parentElement) return null;
+    path.unshift([...current.parentElement.children].indexOf(current));
+  }
+  return path;
+}
+function follow(root, path) {
+  let current = root;
+  for (const index of path) {
+    current = current?.children[index];
+    if (!current) return null;
+  }
+  return current ?? null;
+}
+function counterpart(copy, native, target) {
+  if (!copy) return null;
+  const path = pathFrom(copy, target);
+  return path ? follow(native, path) : null;
+}
+function openMenuAt(view, row, x, y) {
+  row.dispatchEvent(
+    new view.MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: x,
+      clientY: y,
+      button: 2
+    })
+  );
+}
+function forwardPress(view, scope, copy, native, target) {
+  const menu = closestElement(target, '[aria-haspopup="menu"]');
+  if (menu && scope.contains(menu)) {
+    const row = counterpart(copy, native, menu)?.closest(ROW_SELECTOR);
+    const rect = menu.getBoundingClientRect();
+    if (row) openMenuAt(view, row, rect.left, rect.bottom);
+    return;
+  }
+  const element = counterpart(copy, native, target);
+  if (element instanceof view.HTMLElement) element.click();
+}
+function forwardMenu(view, copy, native, target, x, y) {
+  const row = counterpart(copy, native, target)?.closest(ROW_SELECTOR);
+  if (row) openMenuAt(view, row, x, y);
+}
+function watchMirrors(view, onChange) {
+  let nextId = 0;
+  const watched = /* @__PURE__ */ new Map();
+  return {
+    signature(native) {
+      let state = watched.get(native);
+      if (!state) {
+        const created = {
+          // Unique per element of Web's: Web may replace a branch with a new element.
+          id: nextId += 1,
+          version: 0,
+          observer: new view.MutationObserver((mutations) => {
+            for (const mutation of mutations) {
+              if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
+                continue;
+              const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+              if (target?.closest(MOUNT_SELECTOR)) continue;
+              if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
+                (node) => node.nodeType === 1 && node.matches(MOUNT_SELECTOR)
+              ))
+                continue;
+              created.version += 1;
+              onChange();
+              return;
+            }
+          })
+        };
+        created.observer.observe(native, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          characterData: true
+        });
+        watched.set(native, created);
+        state = created;
+      }
+      return `${String(state.id)}.${String(state.version)}`;
+    },
+    release(keep) {
+      for (const [native, state] of watched) {
+        if (keep.has(native)) continue;
+        state.observer.disconnect();
+        watched.delete(native);
+      }
+    },
+    dispose() {
+      for (const state of watched.values()) state.observer.disconnect();
+      watched.clear();
+    }
+  };
+}
+
+// src/web/group-seats.ts
+var FORMER_ROOM_ATTRIBUTE = "data-former-group-room-id";
+var FORMER_MEMBER_ATTRIBUTE = "data-former-group-member-id";
+var FORMER_SEAT_SELECTOR = `[${FORMER_ROOM_ATTRIBUTE}][${FORMER_MEMBER_ATTRIBUTE}]`;
+var GROUP_SEATS_KEY = "codexhost.sidebar-thread-tree.web-group-seats.v1";
+var MAX_REMEMBERED_SEATS = 500;
+var SEAT_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1e3;
+function sameRoomMapping(left, right) {
+  if (left.size !== right.size) return false;
+  for (const [threadId, record] of left) {
+    if (right.get(threadId)?.roomId !== record.roomId) return false;
+  }
+  return true;
+}
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function loadSeats(storage, max) {
+  const loaded = [];
+  try {
+    const raw = storage?.getItem(GROUP_SEATS_KEY);
+    if (!raw) return /* @__PURE__ */ new Map();
+    const parsed = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) return /* @__PURE__ */ new Map();
+    for (const [rawThreadId, value] of Object.entries(parsed)) {
+      const threadId = rawThreadId.trim();
+      if (!threadId || !isPlainRecord(value)) continue;
+      const roomId = typeof value.roomId === "string" ? value.roomId.trim() : "";
+      const seenAt = value.seenAt;
+      if (!roomId || typeof seenAt !== "number" || !Number.isFinite(seenAt) || seenAt < 0) continue;
+      loaded.push([threadId, { roomId, seenAt }]);
+    }
+  } catch {
+    return /* @__PURE__ */ new Map();
+  }
+  loaded.sort((left, right) => left[1].seenAt - right[1].seenAt);
+  return new Map(loaded.slice(-max));
+}
+function saveSeats(storage, entries) {
+  if (!storage) return;
+  try {
+    const out = /* @__PURE__ */ Object.create(null);
+    for (const [threadId, record] of entries) out[threadId] = record;
+    storage.setItem(GROUP_SEATS_KEY, JSON.stringify(out));
+  } catch {
+  }
+}
+function createGroupSeatHistory(storage, max = MAX_REMEMBERED_SEATS, refreshIntervalMs = SEAT_REFRESH_INTERVAL_MS) {
+  const limit = Math.max(1, Math.floor(max));
+  const refreshAfter = Number.isFinite(refreshIntervalMs) && refreshIntervalMs > 0 ? refreshIntervalMs : SEAT_REFRESH_INTERVAL_MS;
+  let entries = loadSeats(storage, limit);
+  return {
+    roomOf(threadId) {
+      const key = threadId.trim();
+      return key ? entries.get(key)?.roomId ?? null : null;
+    },
+    record(observed, seenAt) {
+      if (observed.size === 0) return;
+      const at = Number.isFinite(seenAt) && seenAt >= 0 ? seenAt : 0;
+      let dirty = false;
+      for (const [rawThreadId, rawRoomId] of observed) {
+        const threadId = rawThreadId.trim();
+        const roomId = rawRoomId.trim();
+        if (!threadId || !roomId) continue;
+        const current = entries.get(threadId);
+        if (current && current.roomId === roomId && at - current.seenAt < refreshAfter) continue;
+        entries.delete(threadId);
+        entries.set(threadId, { roomId, seenAt: at });
+        dirty = true;
+      }
+      if (!dirty) return;
+      if (entries.size > limit) {
+        const ordered = [...entries.entries()].sort((left, right) => left[1].seenAt - right[1].seenAt);
+        const excess = entries.size - limit;
+        for (let index = 0; index < excess; index += 1) {
+          const evicted = ordered[index];
+          if (evicted) entries.delete(evicted[0]);
+        }
+      }
+      saveSeats(storage, entries);
+    },
+    reload() {
+      const next = loadSeats(storage, limit);
+      const changed = !sameRoomMapping(entries, next);
+      entries = next;
+      return changed;
+    }
+  };
+}
+function formerGroupOf(threadId, seats, context) {
+  if (context) {
+    const markedRooms = /* @__PURE__ */ new Set();
+    for (const marker of context.row.querySelectorAll(FORMER_SEAT_SELECTOR)) {
+      if (marker.closest(MOUNT_SELECTOR)) continue;
+      const roomId = marker.getAttribute(FORMER_ROOM_ATTRIBUTE)?.trim();
+      if (roomId && marker.getAttribute(FORMER_MEMBER_ATTRIBUTE)?.trim()) markedRooms.add(roomId);
+    }
+    if (markedRooms.size > 0) {
+      const eligible = [...markedRooms].filter((roomId) => context.rooms.has(roomId));
+      if (eligible.length > 1) {
+        const remembered = seats.roomOf(threadId);
+        if (remembered && eligible.includes(remembered)) return remembered;
+      }
+      return eligible[0] ?? null;
+    }
+  }
+  return seats.roomOf(threadId);
+}
+
 // src/thread-links.ts
 var THREAD_LINKS_EVENT = "codexhost:thread-links";
 var THREAD_LINKS_REQUEST_EVENT = "codexhost:thread-links:request";
@@ -19,7 +257,7 @@ function createEmptyThreadLinks(provider) {
     endpoints: {}
   };
 }
-function isPlainRecord(value) {
+function isPlainRecord2(value) {
   if (typeof value !== "object" || value === null) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -43,7 +281,7 @@ function compareThreadLinkPriority(left, right) {
   return right.createdAtMs - left.createdAtMs || compareIds(left.target, right.target);
 }
 function parseEndpoint(value) {
-  if (!isPlainRecord(value)) return void 0;
+  if (!isPlainRecord2(value)) return void 0;
   const { status, harnessId, title, updatedAtMs } = value;
   if (status !== "running" && status !== "waiting" && status !== "idle" && status !== "unknown")
     return void 0;
@@ -59,10 +297,10 @@ function parseEndpoint(value) {
   return endpoint;
 }
 function validateThreadLinks(value) {
-  if (!isPlainRecord(value) || value.version !== THREAD_LINKS_VERSION || !isThreadLinksProvider(value.provider) || value.kind !== THREAD_LINKS_KIND)
+  if (!isPlainRecord2(value) || value.version !== THREAD_LINKS_VERSION || !isThreadLinksProvider(value.provider) || value.kind !== THREAD_LINKS_KIND)
     return void 0;
   const { provider, links, endpoints } = value;
-  if (!Array.isArray(links) || links.length > MAX_THREAD_LINKS || !isPlainRecord(endpoints))
+  if (!Array.isArray(links) || links.length > MAX_THREAD_LINKS || !isPlainRecord2(endpoints))
     return void 0;
   const endpointCount = Object.keys(endpoints).length;
   if (endpointCount > MAX_THREAD_LINK_ENDPOINTS) return void 0;
@@ -70,7 +308,7 @@ function validateThreadLinks(value) {
   const linksByTarget = /* @__PURE__ */ new Map();
   const validEndpoints = /* @__PURE__ */ new Map();
   for (const entry of links) {
-    if (!isPlainRecord(entry)) continue;
+    if (!isPlainRecord2(entry)) continue;
     const { target, source, createdAtMs } = entry;
     if (!isLinkThreadId(target) || !isLinkThreadId(source) || target === source || !isLinkTimestamp(createdAtMs))
       continue;
@@ -413,135 +651,6 @@ function handedOffParts(fold, chinese) {
 function handedOffLabel(title, fold, chinese) {
   const said = fold.expanded ? handedOffCount(fold.count, chinese) : handedOffParts(fold, chinese).map((part) => `${part.lead ?? ""}${part.text}`).join(HANDED_OFF_SEPARATOR);
   return chinese ? `${title}\uFF0C${said}\uFF0C${fold.expanded ? "\u6536\u8D77" : "\u5C55\u5F00"}` : `${title}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
-}
-
-// src/web/mirror.ts
-var MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
-var MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
-var MIRROR_KEY_ATTRIBUTE = "data-cxh-row-key";
-var ROW_SELECTOR = "[data-row-key]";
-function closestElement(target, selector) {
-  const node = target;
-  const element = node?.nodeType === 1 ? node : node?.parentElement ?? null;
-  return element?.closest(selector) ?? null;
-}
-function mirrorOf(native) {
-  const copy = native.cloneNode(true);
-  for (const mount of copy.querySelectorAll(MOUNT_SELECTOR)) mount.remove();
-  for (const element of [copy, ...copy.querySelectorAll("*")]) {
-    for (const name of [...element.getAttributeNames()]) {
-      if (name.startsWith("data-cx-ext-")) element.removeAttribute(name);
-    }
-    element.removeAttribute("id");
-    element.removeAttribute("aria-controls");
-    element.removeAttribute("draggable");
-    if (element.hasAttribute("tabindex")) element.setAttribute("tabindex", "-1");
-    const key = element.getAttribute("data-row-key");
-    if (key !== null) {
-      element.removeAttribute("data-row-key");
-      element.setAttribute(MIRROR_KEY_ATTRIBUTE, key);
-    }
-  }
-  return copy;
-}
-function pathFrom(ancestor, node) {
-  const path = [];
-  for (let current = node; current !== ancestor; current = current.parentElement) {
-    if (!current?.parentElement) return null;
-    path.unshift([...current.parentElement.children].indexOf(current));
-  }
-  return path;
-}
-function follow(root, path) {
-  let current = root;
-  for (const index of path) {
-    current = current?.children[index];
-    if (!current) return null;
-  }
-  return current ?? null;
-}
-function counterpart(copy, native, target) {
-  if (!copy) return null;
-  const path = pathFrom(copy, target);
-  return path ? follow(native, path) : null;
-}
-function openMenuAt(view, row, x, y) {
-  row.dispatchEvent(
-    new view.MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      clientX: x,
-      clientY: y,
-      button: 2
-    })
-  );
-}
-function forwardPress(view, scope, copy, native, target) {
-  const menu = closestElement(target, '[aria-haspopup="menu"]');
-  if (menu && scope.contains(menu)) {
-    const row = counterpart(copy, native, menu)?.closest(ROW_SELECTOR);
-    const rect = menu.getBoundingClientRect();
-    if (row) openMenuAt(view, row, rect.left, rect.bottom);
-    return;
-  }
-  const element = counterpart(copy, native, target);
-  if (element instanceof view.HTMLElement) element.click();
-}
-function forwardMenu(view, copy, native, target, x, y) {
-  const row = counterpart(copy, native, target)?.closest(ROW_SELECTOR);
-  if (row) openMenuAt(view, row, x, y);
-}
-function watchMirrors(view, onChange) {
-  let nextId = 0;
-  const watched = /* @__PURE__ */ new Map();
-  return {
-    signature(native) {
-      let state = watched.get(native);
-      if (!state) {
-        const created = {
-          // Unique per element of Web's: Web may replace a branch with a new element.
-          id: nextId += 1,
-          version: 0,
-          observer: new view.MutationObserver((mutations) => {
-            for (const mutation of mutations) {
-              if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx-"))
-                continue;
-              const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
-              if (target?.closest(MOUNT_SELECTOR)) continue;
-              if (mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
-                (node) => node.nodeType === 1 && node.matches(MOUNT_SELECTOR)
-              ))
-                continue;
-              created.version += 1;
-              onChange();
-              return;
-            }
-          })
-        };
-        created.observer.observe(native, {
-          subtree: true,
-          childList: true,
-          attributes: true,
-          characterData: true
-        });
-        watched.set(native, created);
-        state = created;
-      }
-      return `${String(state.id)}.${String(state.version)}`;
-    },
-    release(keep) {
-      for (const [native, state] of watched) {
-        if (keep.has(native)) continue;
-        state.observer.disconnect();
-        watched.delete(native);
-      }
-    },
-    dispose() {
-      for (const state of watched.values()) state.observer.disconnect();
-      watched.clear();
-    }
-  };
 }
 
 // src/path-color.ts
@@ -2176,11 +2285,31 @@ var ROW_KEY_ATTRIBUTE = "data-row-key";
 var ROW_SELECTOR3 = `[${ROW_KEY_ATTRIBUTE}]`;
 var RECENT_KEY = "recent-group:";
 var COUNT_KEYS = ["group:", "pinned-group:"];
+var COPY_KEYS = [RECENT_KEY, "group:", "pinned-group:"];
+var FOLDER_ROW_KEY = "session:";
+var PROJECT_ATTRIBUTE = "data-sidebar-group";
+var SECTION_ATTRIBUTE = "data-sidebar-custom-section";
+var PINNED_SELECTOR = '[data-sidebar-pinned="true"]';
+var PINNED_MARK_SELECTOR2 = "[data-sidebar-pinned]";
+var PINNED_ROW_ATTRIBUTE2 = "data-thread-pinned";
+var GROUP_ROW_ATTRIBUTE = "data-cxh-group-row";
+var SEAT_CLASS = "cxh-group-seat";
 var PREFIX_ATTRIBUTE = "data-group-prefix";
 var PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
 var MIRROR_PREFIX_ATTRIBUTE = "data-cxh-group-prefix";
 var BRANCH_SELECTOR2 = "[data-thread-branch]";
 var STATUS_ATTRIBUTE = "data-session-status";
+var ICON_SELECTOR2 = "[data-harness-id]";
+var ICON_MARK_ATTRIBUTE2 = "data-cxh-icon";
+var ICON_STAND_INS2 = [
+  "[data-thread-icon-toggle]",
+  "[data-role-avatar]",
+  "[data-group-prefix]",
+  "[data-role-badge]"
+];
+var TITLE_SELECTOR2 = "[data-session-title]";
+var FORMER_SEAT_ATTRIBUTE = "data-cxh-former-seat";
+var FORMER_FOLD_ATTRIBUTE = "data-group-former-fold";
 var MEMBER_ANCHOR_SELECTORS = [
   "[data-harness-id]",
   "[data-cxh-role-agent]",
@@ -2280,6 +2409,33 @@ function createGroupHandoffBridge() {
     }
   };
 }
+function formerSeatCount(count, chinese) {
+  return chinese ? `${String(count)} \u4E2A\u6362\u4E0B\u7684\u4F1A\u8BDD` : `${String(count)} replaced session${count === 1 ? "" : "s"}`;
+}
+function formerSeatParts(fold, chinese) {
+  if (fold.expanded) return [{ text: chinese ? "\u6536\u8D77\u6362\u4E0B\u7684\u4F1A\u8BDD" : "Collapse replaced sessions" }];
+  const parts = [{ text: formerSeatCount(fold.count, chinese) }];
+  if (fold.running > 0)
+    parts.push({
+      text: chinese ? `${String(fold.running)} \u8FD0\u884C\u4E2D` : `${String(fold.running)} running`,
+      activity: "running"
+    });
+  if (fold.pending > 0)
+    parts.push({
+      text: chinese ? `${String(fold.pending)} \u5F85\u5904\u7406` : `${String(fold.pending)} waiting`,
+      activity: "pending"
+    });
+  if (fold.unread > 0)
+    parts.push({
+      text: chinese ? `${String(fold.unread)} \u672A\u8BFB` : `${String(fold.unread)} unread`,
+      activity: "unread"
+    });
+  return parts;
+}
+function formerSeatLabel(name, fold, chinese) {
+  const said = fold.expanded ? formerSeatCount(fold.count, chinese) : formerSeatParts(fold, chinese).map((part) => part.text).join(" \xB7 ");
+  return chinese ? `${name}\uFF0C${said}\uFF0C${fold.expanded ? "\u6536\u8D77" : "\u5C55\u5F00"}` : `${name}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
+}
 function groupFoldLabels(chinese) {
   return {
     members: (total) => total === null ? chinese ? "\u6210\u5458\u4F1A\u8BDD" : "Member sessions" : chinese ? `${String(total)} \u4E2A\u6210\u5458\u4F1A\u8BDD` : `${String(total)} member session${total === 1 ? "" : "s"}`,
@@ -2324,10 +2480,12 @@ function shownNumbers(row) {
 function activateWebGroups(api, options = {}) {
   const root = options.root ?? document;
   const view = root.defaultView ?? window;
+  const now = options.now ?? Date.now;
   let disposed = false;
   let scheduled = false;
   let rafId;
   const folds = /* @__PURE__ */ new Map();
+  const seats = /* @__PURE__ */ new Map();
   const marks = /* @__PURE__ */ new Map();
   const { storage: settings } = api;
   const readsSettings = typeof settings?.get === "function" && typeof settings.onChange === "function";
@@ -2352,8 +2510,13 @@ function activateWebGroups(api, options = {}) {
     return /* @__PURE__ */ new Set();
   })();
   const revealed = /* @__PURE__ */ new Set();
-  let revealedFor = null;
-  const isExpanded = (roomId) => remembered.has(roomId) || revealed.has(roomId);
+  const revealedFor = /* @__PURE__ */ new Map();
+  const formerExpanded = /* @__PURE__ */ new Set();
+  const formerRevealed = /* @__PURE__ */ new Set();
+  const formerRevealedFor = /* @__PURE__ */ new Map();
+  const seatHistory = createGroupSeatHistory(local);
+  const isExpanded = (key) => remembered.has(key) || revealed.has(key);
+  const isFormerExpanded = (key) => formerExpanded.has(key) || formerRevealed.has(key);
   const save = () => {
     try {
       local?.setItem(GROUP_FOLDS_KEY, JSON.stringify([...remembered].slice(-MAX_REMEMBERED)));
@@ -2392,6 +2555,55 @@ function activateWebGroups(api, options = {}) {
     }
     return "summary";
   };
+  const ownRowOfBranch = (branch) => {
+    for (const row of branch.querySelectorAll(ROW_SELECTOR3)) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR2}`) === branch) return row;
+    }
+    return null;
+  };
+  const recordObservedSeats = (scope) => {
+    const observed = /* @__PURE__ */ new Map();
+    for (const prefix of scope.querySelectorAll(`${PREFIX_SELECTOR}[${ROOM_ATTRIBUTE}]`)) {
+      if (prefix.closest(MOUNT_SELECTOR)) continue;
+      const roomId = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
+      if (!roomId) continue;
+      const row = prefix.closest(ROW_SELECTOR3);
+      if (!row || row.getAttribute("role") !== "treeitem") continue;
+      const branch = row.closest(BRANCH_SELECTOR2);
+      if (!branch || ownRowOfBranch(branch) !== row) continue;
+      const threadId = threadIdOfRow(row, branch);
+      if (threadId) observed.set(threadId, roomId);
+    }
+    seatHistory.record(observed, now());
+  };
+  const openInBranch = (branch, row) => row.getAttribute("aria-current") === "page" || [...branch.querySelectorAll(`[${ROW_KEY_ATTRIBUTE}][aria-current="page"]`)].some(
+    (element) => !element.closest(MOUNT_SELECTOR)
+  );
+  const collectFormerSeats = (list, rooms, folderOnly, claimed) => {
+    for (const child of list.children) {
+      if (!(child instanceof view.HTMLElement) || !child.hasAttribute("data-thread-branch"))
+        continue;
+      if (child.closest(MOUNT_SELECTOR)) continue;
+      const row = ownRowOfBranch(child);
+      if (!row || row.getAttribute("role") !== "treeitem") continue;
+      const rowKey = row.getAttribute(ROW_KEY_ATTRIBUTE) ?? "";
+      if (folderOnly ? !rowKey.startsWith(FOLDER_ROW_KEY) : rowKey.startsWith("linked:")) continue;
+      if (row.getAttribute(PINNED_ROW_ATTRIBUTE2) === "true") continue;
+      if ([...row.querySelectorAll(PREFIX_SELECTOR)].some(
+        (prefix) => !prefix.closest(MOUNT_SELECTOR)
+      ))
+        continue;
+      const threadId = threadIdOfRow(row, child);
+      if (!threadId || claimed.has(threadId)) continue;
+      const roomId = formerGroupOf(threadId, seatHistory, { row, rooms });
+      const room = roomId ? rooms.get(roomId) : void 0;
+      if (!room || room.members.some((member) => member.threadId === threadId)) continue;
+      const status = row.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE) ?? null;
+      room.former.push({ threadId, branch: child, row, status });
+      if (room.openFormer === null && openInBranch(child, row)) room.openFormer = threadId;
+    }
+  };
   const membersOf = (list) => {
     const members = [];
     for (const prefix of list.querySelectorAll(PREFIX_SELECTOR)) {
@@ -2421,6 +2633,35 @@ function activateWebGroups(api, options = {}) {
     const [total] = counts;
     return counts.size === 1 && total !== void 0 && total >= shown ? total : null;
   };
+  const listsOfMembers = (scope) => {
+    const lists = /* @__PURE__ */ new Set();
+    for (const prefix of scope.querySelectorAll(PREFIX_SELECTOR)) {
+      if (prefix.closest(MOUNT_SELECTOR)) continue;
+      const list = prefix.closest(ROW_SELECTOR3)?.closest(BRANCH_SELECTOR2)?.parentElement;
+      if (list?.getAttribute("role") === "group" && !list.closest(BRANCH_SELECTOR2)) lists.add(list);
+    }
+    return [...lists];
+  };
+  const inPinned = (list, marked) => {
+    if (marked) return list.closest(PINNED_SELECTOR) !== null;
+    const rows = [...list.children].filter((child) => child.hasAttribute("data-thread-branch")).map((child) => child.querySelector(ROW_SELECTOR3));
+    return rows.length > 0 && rows.every((row) => row?.getAttribute(PINNED_ROW_ATTRIBUTE2) === "true");
+  };
+  const sourceOf = (rows) => {
+    for (const key of COPY_KEYS) {
+      const row = rows.find(
+        (candidate) => (candidate.getAttribute(ROW_KEY_ATTRIBUTE) ?? "").startsWith(key) && avatarsOf(candidate)
+      );
+      if (row) return row;
+    }
+    return void 0;
+  };
+  const seatKey = (list, roomId) => {
+    const holder = list.closest(`[${PROJECT_ATTRIBUTE}], [${SECTION_ATTRIBUTE}]`);
+    const section = holder?.getAttribute(SECTION_ATTRIBUTE);
+    const scope = section !== null && section !== void 0 ? `section:${section}` : `group:${holder?.getAttribute(PROJECT_ATTRIBUTE) ?? ""}`;
+    return JSON.stringify([scope, roomId]);
+  };
   const plan = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     if (!scope) return { rooms: [], idMembers: [] };
@@ -2441,6 +2682,7 @@ function activateWebGroups(api, options = {}) {
       if (!named) roomsNamed.set(name, named = /* @__PURE__ */ new Set());
       named.add(roomId);
     }
+    recordObservedSeats(scope);
     const members = /* @__PURE__ */ new Map();
     const claimed = options.claims?.current() ?? /* @__PURE__ */ new Set();
     const rooms = [];
@@ -2464,24 +2706,76 @@ function activateWebGroups(api, options = {}) {
         (member) => member.roomId !== null ? member.roomId === roomId : named && member.name === name
       );
       for (const member of own) {
-        if (member.roomId === roomId) idMembers.push({ list, roomId, threadId: member.threadId });
+        if (member.roomId === roomId)
+          idMembers.push({ list, key: roomId, roomId, threadId: member.threadId });
       }
       const folding = own.filter((member) => !claimed.has(member.threadId));
       if (folding.length === 0) continue;
       const byId = own.some((member) => member.roomId !== null);
       rooms.push({
+        key: roomId,
         roomId,
         name,
         list,
-        item,
-        row,
-        avatars,
+        own: { item, row, avatars },
+        seat: null,
         members: folding,
+        former: [],
         open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? options.groupHandoffs?.openInRoom(roomId) ?? null,
+        openFormer: null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
         running: own.filter((member) => member.status === "ongoing").length,
         waiting: own.filter((member) => member.status === "warning").length
       });
+    }
+    const pinnedMarked = scope.querySelector(PINNED_MARK_SELECTOR2) !== null;
+    for (const list of listsOfMembers(scope)) {
+      if (members.has(list) || inPinned(list, pinnedMarked)) continue;
+      const listed = membersOf(list);
+      if (!listed) continue;
+      const byRoom = /* @__PURE__ */ new Map();
+      for (const member of listed) {
+        if (member.roomId === null) continue;
+        if (!member.row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(FOLDER_ROW_KEY)) continue;
+        let own = byRoom.get(member.roomId);
+        if (!own) byRoom.set(member.roomId, own = []);
+        own.push(member);
+      }
+      for (const [roomId, own] of byRoom) {
+        const rows = rowsOfRoom.get(roomId) ?? [];
+        if (rows.some((row) => row.parentElement?.closest('[role="group"]') === list)) continue;
+        const source = sourceOf(rows);
+        if (!source) continue;
+        const key = seatKey(list, roomId);
+        for (const member of own) idMembers.push({ list, key, roomId, threadId: member.threadId });
+        const folding = own.filter((member) => !claimed.has(member.threadId));
+        const [first] = folding;
+        if (!first) continue;
+        rooms.push({
+          key,
+          roomId,
+          name: groupName(source) ?? "",
+          list,
+          own: null,
+          seat: { source, host: first.branch },
+          members: folding,
+          former: [],
+          open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? options.groupHandoffs?.openInRoom(roomId) ?? null,
+          openFormer: null,
+          total: own.length,
+          running: own.filter((member) => member.status === "ongoing").length,
+          waiting: own.filter((member) => member.status === "warning").length
+        });
+      }
+    }
+    const roomsByList = /* @__PURE__ */ new Map();
+    for (const room of rooms) {
+      let targets = roomsByList.get(room.list);
+      if (!targets) roomsByList.set(room.list, targets = /* @__PURE__ */ new Map());
+      targets.set(room.roomId, room);
+    }
+    for (const [list, targets] of roomsByList) {
+      collectFormerSeats(list, targets, !members.has(list), claimed);
     }
     return { rooms, idMembers };
   };
@@ -2539,22 +2833,108 @@ function activateWebGroups(api, options = {}) {
     const current = [...list.children];
     if (current.length !== children.length || children.some((child, index) => current[index] !== child))
       list.replaceChildren(...children);
-    if (container.firstElementChild !== list || container.childElementCount !== 1)
-      container.replaceChildren(list);
+    if (room.former.length === 0) {
+      fold.formerWrappers.clear();
+      fold.formerNatives.clear();
+      fold.formerSection = null;
+      setAttribute2(list, "data-followed", null);
+      if (container.firstElementChild !== list || container.childElementCount !== 1)
+        container.replaceChildren(list);
+      return;
+    }
+    const formerShown = isFormerExpanded(room.key);
+    setAttribute2(list, "data-followed", formerShown ? "true" : null);
+    let section = fold.formerSection;
+    if (!section) {
+      section = root.createElement("div");
+      section.className = "cxh-group-former";
+      section.setAttribute("role", "group");
+      const line2 = root.createElement("div");
+      line2.className = "cxh-group-former-fold";
+      const button2 = root.createElement("button");
+      button2.type = "button";
+      button2.className = "cxh-group-former-summary";
+      button2.setAttribute(FORMER_FOLD_ATTRIBUTE, "true");
+      line2.append(button2);
+      section.append(line2);
+      fold.formerSection = section;
+    }
+    setAttribute2(section, "data-expanded", String(formerShown));
+    const line = section.firstElementChild;
+    const button = line.firstElementChild;
+    const chinese = chineseLocale();
+    const counts = {
+      count: room.former.length,
+      running: room.former.filter((item) => item.status === "ongoing").length,
+      pending: room.former.filter((item) => item.status === "warning").length,
+      unread: room.former.filter((item) => item.status === "done").length,
+      expanded: formerShown
+    };
+    const lineSignature = JSON.stringify([chinese, room.name, counts]);
+    if (line.dataset.signature !== lineSignature) {
+      button.setAttribute("aria-expanded", String(formerShown));
+      button.setAttribute("aria-label", formerSeatLabel(room.name, counts, chinese));
+      button.replaceChildren(
+        ...formerSeatParts(counts, chinese).map((part, index) => {
+          const text = `${index > 0 ? " \xB7 " : ""}${part.text}`;
+          if (!part.activity) return root.createTextNode(text);
+          const span = root.createElement("span");
+          span.setAttribute("data-cxh-activity", part.activity);
+          span.textContent = text;
+          return span;
+        })
+      );
+      line.dataset.signature = lineSignature;
+    }
+    const nextFormerWrappers = /* @__PURE__ */ new Map();
+    fold.formerNatives = /* @__PURE__ */ new Map();
+    if (formerShown) {
+      for (const former of room.former) {
+        mirrored.add(former.branch);
+        fold.formerNatives.set(former.threadId, former.branch);
+        let wrapper = fold.formerWrappers.get(former.threadId);
+        if (!wrapper) {
+          wrapper = root.createElement("div");
+          wrapper.className = "cxh-group-former-row";
+          wrapper.dataset.thread = former.threadId;
+        }
+        const signature = `${mirrors.signature(former.branch)}:${indent ?? "pad"}`;
+        if (wrapper.dataset.signature !== signature) {
+          const copy = mirrorOf(former.branch);
+          const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+          if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
+          if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+          setAttribute2(wrapper, "data-indent", indent ? null : "pad");
+          wrapper.replaceChildren(copy);
+          wrapper.dataset.signature = signature;
+        }
+        nextFormerWrappers.set(former.threadId, wrapper);
+      }
+    }
+    fold.formerWrappers = nextFormerWrappers;
+    const sectionChildren = [line, ...nextFormerWrappers.values()];
+    const currentSection = [...section.children];
+    if (currentSection.length !== sectionChildren.length || sectionChildren.some((child, index) => currentSection[index] !== child))
+      section.replaceChildren(...sectionChildren);
+    if (container.childElementCount !== 2 || container.children[0] !== list || container.children[1] !== section)
+      container.replaceChildren(list, section);
   };
   const renderSummary = (fold, room, style) => {
     fold.wrappers.clear();
     fold.natives.clear();
+    fold.formerWrappers.clear();
+    fold.formerNatives.clear();
+    fold.formerSection = null;
     if (fold.mount.container.childElementCount > 0) fold.mount.container.replaceChildren();
     if (style !== "summary") {
       disposeSummary(fold);
       return;
     }
-    if (fold.summaryMount && (!fold.summaryMount.container.isConnected || fold.summaryMount.container.parentElement !== room.row)) {
+    if (fold.summaryMount && (!fold.summaryMount.container.isConnected || fold.summaryMount.container.parentElement !== fold.row)) {
       disposeSummary(fold);
     }
     if (!fold.summaryMount) {
-      const summaryMount = api.dom.mount(room.row, "append");
+      const summaryMount = api.dom.mount(fold.row, "append");
       if (!summaryMount) return;
       summaryMount.container.classList.add("cxh-group-summary-mount");
       summaryMount.container.setAttribute("data-cxh-group-summary", "");
@@ -2592,11 +2972,11 @@ function activateWebGroups(api, options = {}) {
     }
     if (container.firstElementChild !== summary || container.childElementCount !== 1)
       container.replaceChildren(summary);
-    if (room.row.lastElementChild !== container) room.row.append(container);
+    if (fold.row.lastElementChild !== container) fold.row.append(container);
   };
-  const measure = (fold, room) => {
+  const measure = (fold) => {
     const container = fold.mount.container;
-    const name = room.row.querySelector(":scope > span[title]");
+    const name = fold.row.querySelector(":scope > span[title]");
     if (!name) return;
     const px = (value) => `${String(Math.round(value * 2) / 2)}px`;
     const set = (element, property, value) => {
@@ -2613,12 +2993,12 @@ function activateWebGroups(api, options = {}) {
     }
     if (container.offsetParent === null) return;
     const box = layoutOffset(container);
-    const stack = room.avatars.querySelector(':scope > [aria-hidden="true"]');
+    const stack = fold.avatars.querySelector(':scope > [aria-hidden="true"]');
     const first = stack?.firstElementChild;
-    const avatar = first instanceof view.HTMLElement ? first : stack ?? room.avatars;
+    const avatar = first instanceof view.HTMLElement ? first : stack ?? fold.avatars;
     const avatarBox = layoutOffset(avatar);
     const slot = fold.arrowMount.container;
-    set(slot, "--cxh-chevron-x", px(avatarBox.x - layoutOffset(room.avatars).x));
+    set(slot, "--cxh-chevron-x", px(avatarBox.x - layoutOffset(fold.avatars).x));
     set(slot, "--cxh-chevron-w", px(avatar.offsetWidth));
     if (fold.wrappers.size === 0) return;
     const visible = (element) => element.offsetWidth > 0 && element.offsetHeight > 0 && view.getComputedStyle(element).visibility !== "hidden";
@@ -2648,19 +3028,74 @@ function activateWebGroups(api, options = {}) {
       );
       index += 1;
     }
+    const formerSection = fold.formerSection;
+    if (!formerSection || !formerSection.isConnected) return;
+    const summaryStartOf = (row) => {
+      const summary = row.querySelector(SUMMARY_SELECTOR2);
+      if (summary && visible(summary)) {
+        const padding = Number.parseFloat(view.getComputedStyle(summary).paddingLeft);
+        return layoutOffset(summary).x + (Number.isFinite(padding) ? padding : 0);
+      }
+      for (const badge of row.querySelectorAll("[data-role-badge]"))
+        if (visible(badge)) return layoutOffset(badge).x;
+      const title = row.querySelector(TITLE_SELECTOR2);
+      return title ? layoutOffset(title).x : null;
+    };
+    const memberWrappers = [...fold.wrappers.values()];
+    const referenceRow = memberWrappers.at(-1)?.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`) ?? memberWrappers[0]?.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`) ?? null;
+    const formerStart = referenceRow ? summaryStartOf(referenceRow) : null;
+    if (formerStart !== null)
+      set(formerSection, "--cxh-former-title-x", px(formerStart - layoutOffset(formerSection).x));
+    const standInOf = (row) => {
+      for (const selector of ICON_STAND_INS2)
+        for (const candidate of row.querySelectorAll(selector))
+          if (visible(candidate)) return candidate;
+      return null;
+    };
+    for (const wrapper of fold.formerWrappers.values()) {
+      const top = layoutOffset(wrapper).y - box.y;
+      const row = wrapper.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      if (!row) continue;
+      const icon = anchorOf(row);
+      if (icon) {
+        const iconBox = layoutOffset(icon);
+        set(wrapper, "--cxh-icon-cy", px(iconBox.y - box.y - top + icon.offsetHeight / 2));
+        set(wrapper, "--cxh-elbow-w", px(Math.max(4, iconBox.x - box.x - axis - 3)));
+      }
+      const standIn = !row.querySelector(ICON_SELECTOR2) ? standInOf(row) : null;
+      for (const marked of row.querySelectorAll(`[${ICON_MARK_ATTRIBUTE2}]`))
+        if (marked !== standIn) marked.removeAttribute(ICON_MARK_ATTRIBUTE2);
+      if (standIn && !standIn.hasAttribute(ICON_MARK_ATTRIBUTE2))
+        standIn.setAttribute(ICON_MARK_ATTRIBUTE2, "");
+    }
   };
-  const toggle = (roomId, source) => {
+  const toggleFormer = (key, source) => {
     if (disposed || api.signal.aborted) return;
     const focused = root.activeElement !== null && source.contains(root.activeElement);
-    if (isExpanded(roomId)) {
-      remembered.delete(roomId);
-      revealed.delete(roomId);
+    if (isFormerExpanded(key)) {
+      formerExpanded.delete(key);
+      formerRevealed.delete(key);
     } else {
-      remembered.add(roomId);
+      formerExpanded.add(key);
+    }
+    apply();
+    if (focused) {
+      const button = folds.get(key)?.formerSection?.querySelector(".cxh-group-former-summary");
+      button?.focus({ preventScroll: true });
+    }
+  };
+  const toggle = (key, source) => {
+    if (disposed || api.signal.aborted) return;
+    const focused = root.activeElement !== null && source.contains(root.activeElement);
+    if (isExpanded(key)) {
+      remembered.delete(key);
+      revealed.delete(key);
+    } else {
+      remembered.add(key);
     }
     save();
     apply();
-    if (focused && !source.isConnected) folds.get(roomId)?.arrow.focus({ preventScroll: true });
+    if (focused && !source.isConnected) folds.get(key)?.arrow.focus({ preventScroll: true });
   };
   const wireArrow = (fold) => {
     const arrow = fold.arrow;
@@ -2672,7 +3107,7 @@ function activateWebGroups(api, options = {}) {
       (event) => {
         event.preventDefault();
         event.stopPropagation();
-        toggle(fold.roomId, arrow);
+        toggle(fold.key, arrow);
       },
       { signal }
     );
@@ -2682,7 +3117,7 @@ function activateWebGroups(api, options = {}) {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) toggle(fold.roomId, arrow);
+        if (!event.repeat) toggle(fold.key, arrow);
       },
       { signal }
     );
@@ -2708,7 +3143,7 @@ function activateWebGroups(api, options = {}) {
         if (!summary) return;
         event.preventDefault();
         event.stopPropagation();
-        toggle(fold.roomId, summary);
+        toggle(fold.key, summary);
       },
       { signal }
     );
@@ -2720,7 +3155,7 @@ function activateWebGroups(api, options = {}) {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) toggle(fold.roomId, summary);
+        if (!event.repeat) toggle(fold.key, summary);
       },
       { signal }
     );
@@ -2731,14 +3166,26 @@ function activateWebGroups(api, options = {}) {
     for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"])
       container.addEventListener(type, (event) => event.stopPropagation(), { signal });
     const memberAt = (target) => {
-      const wrapper = closestElement(target, ".cxh-group-member");
+      const wrapper = closestElement(target, ".cxh-group-member, .cxh-group-former-row");
       const copy = wrapper?.firstElementChild ?? null;
-      const native = wrapper ? fold.natives.get(wrapper.dataset.thread ?? "") : void 0;
+      const threadId = wrapper?.dataset.thread ?? "";
+      const native = wrapper ? wrapper.classList.contains("cxh-group-former-row") ? fold.formerNatives.get(threadId) : fold.natives.get(threadId) : void 0;
       return wrapper && copy && native && container.contains(wrapper) && copy.contains(target) ? { wrapper, copy, native } : null;
+    };
+    const formerFoldAt = (target) => {
+      const button = closestElement(target, `[${FORMER_FOLD_ATTRIBUTE}]`);
+      return button && container.contains(button) ? button : null;
     };
     container.addEventListener(
       "click",
       (event) => {
+        const formerButton = formerFoldAt(event.target);
+        if (formerButton) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleFormer(fold.key, formerButton);
+          return;
+        }
         const member = memberAt(event.target);
         if (!member) return;
         event.preventDefault();
@@ -2750,6 +3197,18 @@ function activateWebGroups(api, options = {}) {
           member.native,
           event.target
         );
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const formerButton = formerFoldAt(event.target);
+        if (!formerButton) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) toggleFormer(fold.key, formerButton);
       },
       { signal }
     );
@@ -2773,14 +3232,14 @@ function activateWebGroups(api, options = {}) {
     );
   };
   const disposeFold = (fold) => {
-    folds.delete(fold.roomId);
+    folds.delete(fold.key);
     disposeSummary(fold);
     fold.mount.dispose();
     fold.arrowMount.dispose();
   };
-  const createFold = (room) => {
-    const mount = api.dom.mount(room.item, "append");
-    const arrowMount = mount ? api.dom.mount(room.avatars, "append") : void 0;
+  const createFold = (room, place) => {
+    const mount = api.dom.mount(place.item, "append");
+    const arrowMount = mount ? api.dom.mount(place.avatars, "append") : void 0;
     if (!mount || !arrowMount) {
       mount?.dispose();
       return null;
@@ -2796,21 +3255,120 @@ function activateWebGroups(api, options = {}) {
     arrow.append(chevron);
     arrowMount.container.append(arrow);
     const fold = {
+      key: room.key,
       roomId: room.roomId,
-      item: room.item,
-      row: room.row,
+      item: place.item,
+      row: place.row,
       mount,
       summaryMount: null,
       summaryAbort: null,
-      avatars: room.avatars,
+      avatars: place.avatars,
       arrowMount,
       arrow,
       wrappers: /* @__PURE__ */ new Map(),
-      natives: /* @__PURE__ */ new Map()
+      natives: /* @__PURE__ */ new Map(),
+      formerWrappers: /* @__PURE__ */ new Map(),
+      formerNatives: /* @__PURE__ */ new Map(),
+      formerSection: null
     };
     wire(fold);
     wireArrow(fold);
     return fold;
+  };
+  const disposeSeat = (seat) => {
+    seats.delete(seat.key);
+    seat.mount.dispose();
+  };
+  const wireSeat = (seat) => {
+    const container = seat.mount.container;
+    const signal = api.signal;
+    for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"])
+      container.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    const rowAt = (target) => {
+      const row = seat.place?.row ?? null;
+      return row && target instanceof view.Node && row.contains(target) ? row : null;
+    };
+    const placeOf = (row, target) => {
+      const mount = closestElement(target, MOUNT_SELECTOR);
+      return mount && mount !== container && row.contains(mount) ? row : target;
+    };
+    container.addEventListener(
+      "click",
+      (event) => {
+        const row = rowAt(event.target);
+        if (!row) return;
+        event.preventDefault();
+        event.stopPropagation();
+        forwardPress(view, row, row, seat.source, placeOf(row, event.target));
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "contextmenu",
+      (event) => {
+        const row = rowAt(event.target);
+        if (!row) return;
+        event.preventDefault();
+        event.stopPropagation();
+        forwardMenu(
+          view,
+          row,
+          seat.source,
+          placeOf(row, event.target),
+          event.clientX,
+          event.clientY
+        );
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const row = seat.place?.row;
+        if (!row || event.target !== row) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) forwardPress(view, row, row, seat.source, row);
+      },
+      { signal }
+    );
+  };
+  const drawSeat = (room, mirrored) => {
+    if (!room.seat) return null;
+    const { source, host } = room.seat;
+    let seat = seats.get(room.key);
+    if (seat && (seat.host !== host || !seat.mount.container.isConnected)) {
+      disposeSeat(seat);
+      seat = void 0;
+    }
+    if (!seat) {
+      const mount = api.dom.mount(host, "append");
+      if (!mount) return null;
+      mount.container.classList.add(SEAT_CLASS);
+      seat = { key: room.key, host, source, mount, place: null, signature: "" };
+      seats.set(room.key, seat);
+      wireSeat(seat);
+    }
+    mirrored.add(source);
+    const signature = mirrors.signature(source);
+    if (!seat.place || seat.source !== source || seat.signature !== signature) {
+      const copy = mirrorOf(source);
+      const avatars = avatarsOf(copy);
+      if (!avatars) {
+        disposeSeat(seat);
+        return null;
+      }
+      copy.setAttribute(GROUP_ROW_ATTRIBUTE, "");
+      copy.setAttribute("tabindex", "0");
+      if (seat.place) seat.place.row.replaceWith(copy);
+      else seat.mount.container.prepend(copy);
+      seat.place = { item: seat.mount.container, row: copy, avatars };
+      seat.source = source;
+      seat.signature = signature;
+    }
+    if (host.lastElementChild !== seat.mount.container) host.append(seat.mount.container);
+    return seat.place;
   };
   const render = (rooms, idMembers) => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
@@ -2818,28 +3376,43 @@ function activateWebGroups(api, options = {}) {
     const nextMarks = /* @__PURE__ */ new Map();
     const live = /* @__PURE__ */ new Set();
     const mirrored = /* @__PURE__ */ new Set();
-    const open = rooms.find((room) => room.open !== null);
-    if (!open) revealedFor = null;
-    else if (open.open !== revealedFor) {
-      revealedFor = open.open;
-      if (!isExpanded(open.roomId)) revealed.add(open.roomId);
-    }
     for (const room of rooms) {
-      let fold = folds.get(room.roomId);
-      if (fold && (fold.item !== room.item || fold.row !== room.row || fold.avatars !== room.avatars || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected)) {
+      const openInGroup = room.open ?? room.openFormer;
+      if (openInGroup === null) revealedFor.delete(room.key);
+      else if (revealedFor.get(room.key) !== openInGroup) {
+        revealedFor.set(room.key, openInGroup);
+        if (!isExpanded(room.key)) revealed.add(room.key);
+      }
+      if (room.openFormer === null) formerRevealedFor.delete(room.key);
+      else if (formerRevealedFor.get(room.key) !== room.openFormer) {
+        formerRevealedFor.set(room.key, room.openFormer);
+        if (!isFormerExpanded(room.key)) formerRevealed.add(room.key);
+      }
+    }
+    for (const key of [...revealedFor.keys()])
+      if (!rooms.some((room) => room.key === key)) revealedFor.delete(key);
+    for (const key of [...formerRevealedFor.keys()])
+      if (!rooms.some((room) => room.key === key)) formerRevealedFor.delete(key);
+    for (const room of rooms) {
+      const place = room.own ?? drawSeat(room, mirrored);
+      if (!place) continue;
+      let fold = folds.get(room.key);
+      if (fold && (fold.item !== place.item || fold.row !== place.row || fold.avatars !== place.avatars || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected)) {
         disposeFold(fold);
         fold = void 0;
       }
       if (!fold) {
-        const created = createFold(room);
+        const created = createFold(room, place);
         if (!created) continue;
-        folds.set(room.roomId, fold = created);
+        folds.set(room.key, fold = created);
       }
-      live.add(room.roomId);
-      nextMarks.set(room.item, "group");
-      nextMarks.set(room.avatars, "group-avatars");
-      for (const member of room.members) nextMarks.set(member.branch, "grouped");
-      const shown = isExpanded(room.roomId);
+      live.add(room.key);
+      nextMarks.set(place.item, "group");
+      nextMarks.set(place.avatars, "group-avatars");
+      for (const member of room.members)
+        nextMarks.set(member.branch, member.branch === room.seat?.host ? "group-host" : "grouped");
+      for (const former of room.former) nextMarks.set(former.branch, "grouped");
+      const shown = isExpanded(room.key);
       setAttribute2(fold.mount.container, "data-expanded", String(shown));
       const labels = groupFoldLabels(chineseLocale());
       const label = shown ? labels.collapse(room.total) : labels.expand(room.total);
@@ -2848,17 +3421,18 @@ function activateWebGroups(api, options = {}) {
       setAttribute2(fold.arrow, "title", label);
       if (shown) renderMembers(fold, room, mirrored);
       else renderSummary(fold, room, style);
-      if (room.item.lastElementChild !== fold.mount.container)
-        room.item.append(fold.mount.container);
-      if (room.avatars.lastElementChild !== fold.arrowMount.container)
-        room.avatars.append(fold.arrowMount.container);
-      measure(fold, room);
+      if (fold.item.lastElementChild !== fold.mount.container)
+        fold.item.append(fold.mount.container);
+      if (fold.avatars.lastElementChild !== fold.arrowMount.container)
+        fold.avatars.append(fold.arrowMount.container);
+      measure(fold);
     }
-    for (const fold of [...folds.values()]) if (!live.has(fold.roomId)) disposeFold(fold);
+    for (const fold of [...folds.values()]) if (!live.has(fold.key)) disposeFold(fold);
+    for (const seat of [...seats.values()]) if (!live.has(seat.key)) disposeSeat(seat);
     const watched = /* @__PURE__ */ new Set();
     for (const room of rooms) {
-      const fold = folds.get(room.roomId);
-      if (fold) watched.add(room.row).add(fold.mount.container);
+      const fold = folds.get(room.key);
+      if (fold) watched.add(fold.row).add(fold.mount.container);
     }
     for (const element of resized) {
       if (watched.has(element)) continue;
@@ -2876,23 +3450,23 @@ function activateWebGroups(api, options = {}) {
     if (options.groupHandoffs) {
       const nextSlots = /* @__PURE__ */ new Map();
       const orders = /* @__PURE__ */ new Map();
-      for (const { list, roomId, threadId } of idMembers) {
+      for (const { list, key, roomId, threadId } of idMembers) {
         let byThread = nextSlots.get(list);
         if (!byThread) nextSlots.set(list, byThread = /* @__PURE__ */ new Map());
-        const fold = folds.get(roomId);
-        const wrapper = fold && isExpanded(roomId) ? fold.wrappers.get(threadId) ?? null : null;
+        const fold = folds.get(key);
+        const wrapper = fold && isExpanded(key) ? fold.wrappers.get(threadId) ?? null : null;
         if (fold && wrapper && wrapper.isConnected) {
-          let order = orders.get(roomId);
-          if (!order) orders.set(roomId, order = [...fold.wrappers.keys()]);
+          let order = orders.get(key);
+          if (!order) orders.set(key, order = [...fold.wrappers.keys()]);
           const index = order.indexOf(threadId);
           const axis = fold.mount.container.style.getPropertyValue("--cxh-group-axis");
           byThread.set(threadId, {
             roomId,
             wrapper,
             foldContainer: fold.mount.container,
-            followed: index >= 0 && index < order.length - 1,
+            followed: index >= 0 && (index < order.length - 1 || fold.formerWrappers.size > 0),
             indent: indentOf(list),
-            revision: `${wrapper.dataset.signature ?? ""}|${axis}`
+            revision: `${wrapper.dataset.signature ?? ""}|${axis}|${fold.formerWrappers.size > 0 ? "1" : "0"}`
           });
         } else {
           byThread.set(threadId, {
@@ -2934,8 +3508,11 @@ function activateWebGroups(api, options = {}) {
     attributeFilter: [
       ROW_KEY_ATTRIBUTE,
       ROOM_ATTRIBUTE,
+      FORMER_ROOM_ATTRIBUTE,
+      FORMER_MEMBER_ATTRIBUTE,
       "data-group-prefix",
       "data-thread-branch",
+      PINNED_ROW_ATTRIBUTE2,
       STATUS_ATTRIBUTE,
       "title",
       "role",
@@ -2958,6 +3535,11 @@ function activateWebGroups(api, options = {}) {
   });
   const stopClaims = options.claims?.subscribe(schedule);
   const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
+  const onStorage = (event) => {
+    if (disposed || event.key !== null && event.key !== GROUP_SEATS_KEY) return;
+    if (seatHistory.reload()) schedule();
+  };
+  view.addEventListener("storage", onStorage);
   const setEnabled = (next) => {
     if (disposed || next === enabled) return;
     enabled = next;
@@ -2991,6 +3573,7 @@ function activateWebGroups(api, options = {}) {
     disposed = true;
     stopClaims?.();
     stopOpens?.();
+    view.removeEventListener("storage", onStorage);
     try {
       stopSettings?.();
     } catch {
@@ -3002,6 +3585,7 @@ function activateWebGroups(api, options = {}) {
     if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
     mirrors.dispose();
     for (const fold of [...folds.values()]) disposeFold(fold);
+    for (const seat of [...seats.values()]) disposeSeat(seat);
     if (!api.signal.aborted) for (const element of [...marks.keys()]) setMark(element, null);
     marks.clear();
     options.groupHandoffs?.publishSlots(/* @__PURE__ */ new Map());

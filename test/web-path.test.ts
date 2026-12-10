@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebExtensionApi } from "@codexhost/shared-contracts";
 import { PATH_COLOR_VALUES, PATH_DIM_SHARE } from "../src/path-color.js";
 import { activateWebPath } from "../src/web/path-web.js";
+import { afterFrames as settle } from "./after-frames.js";
 import { normalized, usePseudoPaint } from "./pseudo-paint.js";
 
 const ID = "sidebar-thread-tree";
@@ -75,10 +76,6 @@ afterEach(() => {
   for (const { name } of [...document.documentElement.attributes])
     if (name.startsWith("data-cx-")) document.documentElement.removeAttribute(name);
 });
-
-async function settle(): Promise<void> {
-  for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-}
 
 /** A Thread and, when it is expanded, its children. */
 type Tree = readonly [threadId: string, children?: readonly Tree[]];

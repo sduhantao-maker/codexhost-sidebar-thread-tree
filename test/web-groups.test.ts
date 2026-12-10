@@ -14,13 +14,19 @@ import {
 import {
   FOLD_GROUP_MEMBERS_SETTING,
   GROUP_FOLDS_KEY,
+  GROUP_SEATS_KEY,
+  MAX_REMEMBERED_SEATS,
+  SEAT_REFRESH_INTERVAL_MS,
   activateWebGroups,
   foldGroupMembersOf,
+  formerGroupOf,
   type WebGroupOptions,
 } from "../src/web/group-web.js";
+import { createGroupSeatHistory } from "../src/web/group-seats.js";
 import { WEB_HANDOFF_FOLDS_KEY } from "../src/web/handoff-web.js";
 import { activate } from "../src/web/index.js";
 import { THREAD_LINKS_EVENT, type ThreadLinksV1 } from "../src/thread-links.js";
+import { afterFrames as settle } from "./after-frames.js";
 
 /**
  * Group chats in codexhost Web's sidebar (group-web.ts): the member Threads of a group fold under
@@ -111,10 +117,6 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function settle(): Promise<void> {
-  for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 20));
-}
-
 function must<T>(value: T | null | undefined, what: string): T {
   if (value === null || value === undefined) throw new Error(`Missing ${what}`);
   return value;
@@ -133,6 +135,10 @@ interface Thread {
   collapsed?: "summary" | "ring";
   /** From codexhost 0.34.0 on, the prefix also carries its group's id. */
   groupId?: string;
+  /** Web's row key: `recent:`, `session:` (a folder, a section, Pinned) or `linked:<folder>:`. */
+  rowKey?: string;
+  /** The Threads this one delegated to, listed below it while its tree is expanded. */
+  children?: readonly Thread[];
 }
 
 /** A group chat's row. */
@@ -178,10 +184,14 @@ function countMeta(room: CountedRoom): string {
 
 /**
  * Rows.tsx: a branch holds the row, inside Web's hover card; members carry the group prefix. A
- * pinned Thread is listed in Pinned, under a `session:` row key (WorkspaceBrowser.tsx).
+ * pinned Thread is listed in Pinned, and a Thread of a project folder or a custom section in its
+ * list, under a `session:` row key; Recent's rows are `recent:` (WorkspaceBrowser.tsx).
  */
-function threadBranch(thread: Thread, section: "recent" | "pinned" = "recent"): HTMLElement {
-  const key = section === "pinned" ? "session" : "recent";
+function threadBranch(
+  thread: Thread,
+  section: "recent" | "pinned" | "folder" = "recent",
+): HTMLElement {
+  const key = section === "recent" ? "recent" : "session";
   const title = thread.title ?? thread.role ?? `Thread ${thread.id}`;
   const icon = thread.role
     ? `<span title="${thread.role} · Pi" role="img" aria-label="${thread.role} · Pi" data-role-avatar="" style="width: 22px; height: 22px;"><img alt=""></span>`
@@ -200,18 +210,36 @@ function threadBranch(thread: Thread, section: "recent" | "pinned" = "recent"): 
     thread.collapsed === "summary"
       ? '<button type="button" data-thread-summary aria-expanded="false">2 个子会话</button>'
       : "";
+  const children = thread.children?.length
+    ? `<div role="group" data-thread-guide="" class="children">${thread.children
+        .map((child) => threadBranch({ ...child, rowKey: child.rowKey ?? `${key}:${child.id}` }, section).outerHTML)
+        .join("")}</div>`
+    : "";
   return element(`<div class="branch" data-thread-branch="${thread.id}">
     <span class="hoverCard">
-      <div data-row-key="${key}:${thread.id}" data-thread-depth="0" data-thread-sortable="false" data-thread-pinned="${String(section === "pinned")}" role="treeitem" aria-selected="${String(thread.current === true)}"${thread.current ? ' aria-current="page"' : ""} aria-level="1"${thread.collapsed ? ' aria-expanded="false"' : ""} tabindex="-1" draggable="true" style="--dsh-thread-indent: 0px;" class="sessionRow">
+      <div data-row-key="${thread.rowKey ?? `${key}:${thread.id}`}" data-thread-depth="0" data-thread-sortable="false" data-thread-pinned="${String(section === "pinned")}" role="treeitem" aria-selected="${String(thread.current === true)}"${thread.current ? ' aria-current="page"' : ""} aria-level="1"${thread.collapsed ? ' aria-expanded="false"' : ""} tabindex="-1" draggable="true" style="--dsh-thread-indent: 0px;" class="sessionRow">
         <div class="sessionMain"><span class="slot"><div data-slot="sidebar.session.row.identity" style="display: contents;">${icon}</div>${ring}<span class="statusOverlay"><div data-slot="sidebar.session.row.leading" style="display: contents;"></div></span></span><div data-slot="sidebar.session.row.titlePrefix" style="display: contents;">${prefix}${badge}</div><span data-session-title="true" class="title"><span class="titleText">${title}</span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5分钟</span><span data-row-actions="" class="rowActions"><span><button type="button" aria-label="会话“${title}”的操作" aria-haspopup="menu" aria-expanded="false"><svg></svg></button></span><span class="quickActions"><div data-slot="sidebar.workspaces.session.row.action" style="display: contents;"><button type="button" aria-label="归档会话"><svg></svg></button><button type="button" aria-label="置顶会话"><svg></svg></button></div></span></span></span></div>${summary}
       </div>
-    </span>
+    </span>${children}
   </div>`);
 }
 
 /**
+ * A project folder (`data-sidebar-group`, whose Thread list is indented by Web) or a custom section
+ * (`data-sidebar-custom-section`, which lists its Threads in the section itself) and the Threads it
+ * lists, Threads of any group's members included. WorkspaceBrowser.tsx, PinnedSection.tsx.
+ */
+interface Folder {
+  key: string;
+  name: string;
+  threads: readonly Thread[];
+  kind?: "project" | "section";
+}
+
+/**
  * codexhost Web's sidebar: Pinned and Group chats show each group's row with its member count;
- * Recent (WorkspaceBrowser.tsx) interleaves the group rows with the Threads, members included.
+ * Recent (WorkspaceBrowser.tsx) interleaves the group rows with the Threads, members included; a
+ * project folder lists its Threads, and never a group's row.
  */
 function webSidebar(options: {
   recent: readonly Entry[];
@@ -219,6 +247,7 @@ function webSidebar(options: {
   pinned?: readonly CountedRoom[];
   /** Pinned Threads, members of a group included: codexhost shows them in Pinned. */
   pinnedThreads?: readonly Thread[];
+  folders?: readonly Folder[];
 }) {
   const region = document.createElement("div");
   region.setAttribute("data-cx-region", "sidebar");
@@ -245,6 +274,33 @@ function webSidebar(options: {
       rows.append(must(item.querySelector("[data-group-room-id]"), "section row"));
     }
     region.append(section);
+  }
+  const folders = new Map<string, { list: HTMLElement; branches: Map<string, HTMLElement> }>();
+  for (const folder of options.folders ?? []) {
+    const holder =
+      folder.kind === "section"
+        ? element(
+            `<div role="group" aria-label="${folder.name}" class="section" data-sidebar-custom-section="${folder.key}"><div role="treeitem" tabindex="-1" data-row-key="section:native-section:${folder.key}" aria-expanded="true">${folder.name}</div></div>`,
+          )
+        : element(
+            `<div data-sidebar-group="${folder.key}" style="--dsh-workspace-indent: 0px;"><span class="projectHeader"><div role="treeitem" tabindex="-1" data-row-key="workspace:${folder.key}" aria-expanded="true"><span>${folder.name}</span></div></span><div role="group" style="--dsh-workspace-indent: 22px;" class="groupSessions"></div></div>`,
+          );
+    const list =
+      folder.kind === "section"
+        ? holder
+        : must(holder.querySelector<HTMLElement>('[role="group"]'), "folder list");
+    const own = new Map<string, HTMLElement>();
+    for (const thread of folder.threads) {
+      const branch = threadBranch(thread, "folder");
+      own.set(thread.id, branch);
+      list.append(branch);
+    }
+    if (folder.kind !== "section")
+      list.append(
+        element(`<button type="button" data-row-key="overflow:${folder.key}" tabindex="-1">展开显示</button>`),
+      );
+    folders.set(folder.key, { list, branches: own });
+    region.append(holder);
   }
   const recent = element(
     '<div data-sidebar-group="" style="--dsh-workspace-indent: 0px;"><div role="group" style="--dsh-workspace-indent: 0px;" class="groupSessions"></div></div>',
@@ -273,6 +329,24 @@ function webSidebar(options: {
     must(branches.get(threadId)?.querySelector<HTMLElement>("[data-row-key]"), `row ${threadId}`);
   const groupRowOf = (roomId: string) =>
     must(items.get(roomId)?.querySelector<HTMLElement>("[data-group-room-id]"), `group ${roomId}`);
+  /** A folder's Thread list, and its Threads' branches and rows by Thread. */
+  const folderOf = (key: string) => {
+    const folder = must(folders.get(key), `folder ${key}`);
+    const branchOf = (threadId: string) =>
+      must(folder.branches.get(threadId), `branch ${threadId} in ${key}`);
+    return {
+      list: folder.list,
+      branchOf,
+      rowOf: (threadId: string) =>
+        must(branchOf(threadId).querySelector<HTMLElement>("[data-row-key]"), `row ${threadId}`),
+    };
+  };
+  /** A group's row in Group chats, Pinned or Recent, whichever the page shows first. */
+  const sourceOf = (key: "group" | "pinned-group" | "recent-group", roomId: string) =>
+    must(
+      region.querySelector<HTMLElement>(`[data-row-key="${key}:${roomId}"]`),
+      `${key} row of ${roomId}`,
+    );
   return {
     region,
     list,
@@ -280,6 +354,8 @@ function webSidebar(options: {
     rowOf,
     itemOf: (roomId: string) => must(items.get(roomId), `item ${roomId}`),
     groupRowOf,
+    folderOf,
+    sourceOf,
   };
 }
 
@@ -1585,6 +1661,133 @@ describe("the setting that folds group chat members", () => {
   });
 });
 
+/** codexhost Web's extension API with every part of the extension on it, and the Thread tree it reports. */
+function fullWebApi(
+  initial: ThreadTreeSnapshot,
+  options: {
+    settings?: Record<string, unknown>;
+    read?: () => Promise<Record<string, unknown>>;
+    open?: string | null;
+  } = {},
+) {
+  const abort = new AbortController();
+  const disposers: Array<() => void> = [];
+  const treeListeners = new Set<(tree: ThreadTreeSnapshot) => void>();
+  const sessionListeners = new Set<(session: { id: string } | null) => void>();
+  const storageListeners = new Set<(values: Record<string, unknown>) => void>();
+  let values = { ...(options.settings ?? {}) };
+  let active = options.open ?? null;
+  const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
+  const api: WebExtensionApi = {
+    id: ID,
+    apiVersion: 1,
+    signal: abort.signal,
+    dom: {
+      mount(target, position = "append") {
+        if (typeof target === "string") return undefined;
+        const container = document.createElement("div");
+        container.setAttribute(MOUNT, ID);
+        target[position](container);
+        return { container, dispose: () => container.remove() };
+      },
+      mark: (target, name) => target.setAttribute(`${MARK}${name}`, ""),
+      unmark: (target, name) => target.removeAttribute(`${MARK}${name}`),
+    },
+    track: (dispose) => {
+      disposers.push(() => void dispose());
+    },
+    threads: {
+      watchTree(callback) {
+        treeListeners.add(callback);
+        setTimeout(() => callback(initial), 0);
+        return () => {
+          treeListeners.delete(callback);
+        };
+      },
+    },
+    navigate: { openThread },
+    harnesses: { describe: () => undefined },
+  };
+  if (options.open !== undefined) {
+    Object.assign(api, {
+      session: {
+        getActive: () => (active === null ? null : { id: active, title: "", running: false }),
+        onChange(listener: (session: { id: string } | null) => void) {
+          sessionListeners.add(listener);
+          return () => {
+            sessionListeners.delete(listener);
+          };
+        },
+      },
+    });
+  }
+  if (options.settings !== undefined) {
+    Object.assign(api, {
+      storage: {
+        get: options.read ?? (async () => ({ ...values })),
+        set: async (next: Record<string, unknown>) => (values = { ...values, ...next }),
+        onChange(listener: (values: Record<string, unknown>) => void) {
+          storageListeners.add(listener);
+          return () => {
+            storageListeners.delete(listener);
+          };
+        },
+      },
+    });
+  }
+  const stop = activate(api);
+  cleanups.push(() => {
+    stop();
+    abort.abort();
+    for (const dispose of disposers) dispose();
+  });
+  return {
+    api,
+    stop,
+    openThread,
+    push(next: ThreadTreeSnapshot) {
+      for (const listener of [...treeListeners]) listener(next);
+    },
+    open(threadId: string | null) {
+      active = threadId;
+      for (const listener of [...sessionListeners])
+        listener(threadId === null ? null : { id: threadId });
+    },
+    save(next: Record<string, unknown>) {
+      values = { ...values, ...next };
+      for (const listener of [...storageListeners]) listener({ ...values });
+    },
+  };
+}
+
+function makeTree(
+  nodes: Record<
+    string,
+    {
+      harnessId?: string;
+      title?: string;
+      status?: "running" | "waiting" | "idle" | "unknown";
+      archived?: boolean;
+      updatedAtMs?: number;
+    }
+  >,
+  handoffs: Record<string, { sourceThreadId: string; createdAtMs: number }>,
+  parents: Record<string, string> = {},
+): ThreadTreeSnapshot {
+  return threadTreeSnapshotSchema.parse({
+    revision: 1,
+    parents,
+    handoffs,
+    nodes: Object.fromEntries(
+      Object.entries(nodes).map(([id, node]) => [
+        id,
+        { harnessId: "codex", status: "idle", archived: false, ...node },
+      ]),
+    ),
+    truncated: false,
+  });
+}
+
 describe("group seat handoffs on Web", () => {
   /** The selector of web.css's rule that dims an older handed-off Thread's title. */
   function olderTitleSelector(): string {
@@ -1606,132 +1809,6 @@ describe("group seat handoffs on Web", () => {
     );
     expect(rules).toHaveLength(1);
     return must(rules[0]?.[1], "older icon rule").replace(/\s+/gu, " ").trim();
-  }
-
-  function fullWebApi(
-    initial: ThreadTreeSnapshot,
-    options: {
-      settings?: Record<string, unknown>;
-      read?: () => Promise<Record<string, unknown>>;
-      open?: string | null;
-    } = {},
-  ) {
-    const abort = new AbortController();
-    const disposers: Array<() => void> = [];
-    const treeListeners = new Set<(tree: ThreadTreeSnapshot) => void>();
-    const sessionListeners = new Set<(session: { id: string } | null) => void>();
-    const storageListeners = new Set<(values: Record<string, unknown>) => void>();
-    let values = { ...(options.settings ?? {}) };
-    let active = options.open ?? null;
-    const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
-    const api: WebExtensionApi = {
-      id: ID,
-      apiVersion: 1,
-      signal: abort.signal,
-      dom: {
-        mount(target, position = "append") {
-          if (typeof target === "string") return undefined;
-          const container = document.createElement("div");
-          container.setAttribute(MOUNT, ID);
-          target[position](container);
-          return { container, dispose: () => container.remove() };
-        },
-        mark: (target, name) => target.setAttribute(`${MARK}${name}`, ""),
-        unmark: (target, name) => target.removeAttribute(`${MARK}${name}`),
-      },
-      track: (dispose) => {
-        disposers.push(() => void dispose());
-      },
-      threads: {
-        watchTree(callback) {
-          treeListeners.add(callback);
-          setTimeout(() => callback(initial), 0);
-          return () => {
-            treeListeners.delete(callback);
-          };
-        },
-      },
-      navigate: { openThread },
-      harnesses: { describe: () => undefined },
-    };
-    if (options.open !== undefined) {
-      Object.assign(api, {
-        session: {
-          getActive: () => (active === null ? null : { id: active, title: "", running: false }),
-          onChange(listener: (session: { id: string } | null) => void) {
-            sessionListeners.add(listener);
-            return () => {
-              sessionListeners.delete(listener);
-            };
-          },
-        },
-      });
-    }
-    if (options.settings !== undefined) {
-      Object.assign(api, {
-        storage: {
-          get: options.read ?? (async () => ({ ...values })),
-          set: async (next: Record<string, unknown>) => (values = { ...values, ...next }),
-          onChange(listener: (values: Record<string, unknown>) => void) {
-            storageListeners.add(listener);
-            return () => {
-              storageListeners.delete(listener);
-            };
-          },
-        },
-      });
-    }
-    const stop = activate(api);
-    cleanups.push(() => {
-      stop();
-      abort.abort();
-      for (const dispose of disposers) dispose();
-    });
-    return {
-      api,
-      stop,
-      openThread,
-      push(next: ThreadTreeSnapshot) {
-        for (const listener of [...treeListeners]) listener(next);
-      },
-      open(threadId: string | null) {
-        active = threadId;
-        for (const listener of [...sessionListeners])
-          listener(threadId === null ? null : { id: threadId });
-      },
-      save(next: Record<string, unknown>) {
-        values = { ...values, ...next };
-        for (const listener of [...storageListeners]) listener({ ...values });
-      },
-    };
-  }
-
-  function makeTree(
-    nodes: Record<
-      string,
-      {
-        harnessId?: string;
-        title?: string;
-        status?: "running" | "waiting" | "idle" | "unknown";
-        archived?: boolean;
-        updatedAtMs?: number;
-      }
-    >,
-    handoffs: Record<string, { sourceThreadId: string; createdAtMs: number }>,
-    parents: Record<string, string> = {},
-  ): ThreadTreeSnapshot {
-    return threadTreeSnapshotSchema.parse({
-      revision: 1,
-      parents,
-      handoffs,
-      nodes: Object.fromEntries(
-        Object.entries(nodes).map(([id, node]) => [
-          id,
-          { harnessId: "codex", status: "idle", archived: false, ...node },
-        ]),
-      ),
-      truncated: false,
-    });
   }
 
   /**
@@ -2208,8 +2285,8 @@ describe("group seat handoffs on Web", () => {
 
     // Once settings resolve with foldGroupMembers enabled, m-only moves into the group cleanly.
     for (const resolve of answers) resolve({ [FOLD_GROUP_MEMBERS_SETTING]: true });
-    await settle();
-    expect(folded(page.branchOf("m-only"))).toBe(true);
+    // The group can fold its only member after the handoff releases its claim in a later frame.
+    await vi.waitFor(() => expect(folded(page.branchOf("m-only"))).toBe(true));
     expect(page.branchOf("m-only").querySelector(".cxh-handoff")).toBeNull();
     expect(page.branchOf("old-a").hasAttribute(`${MARK}hidden`)).toBe(true);
     expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("1 个成员会话");
@@ -2484,5 +2561,1842 @@ describe("group seat handoffs on Web", () => {
     const group = must(wrapper.querySelector<HTMLElement>(":scope > .cxh-handoff"), "handoff group");
     expect(group.style.getPropertyValue("--cxh-guide-x")).toBe("18.5px");
     expect(group.hasAttribute("data-cxh-lead")).toBe(false);
+  });
+});
+
+/**
+ * Group chats in project folders and custom sections (group-web.ts). codexhost draws a group's row
+ * in Recent, Group chats and Pinned only, so a folder lists the group's members one by one. The
+ * extension draws a copy of one of those rows where the folder's first member stands, and folds the
+ * folder's members under it as it does in Recent.
+ */
+describe("group chats in project folders on Web", () => {
+  const FOLDER = "codex-project:folder-a";
+  const OTHER = "codex-project:folder-b";
+  const SECTION = "section-a";
+
+  const dev = (id: string, extra: Partial<Thread> = {}): Thread => ({
+    id,
+    group: DEV.name,
+    groupId: DEV.id,
+    role: "排版员",
+    ...extra,
+  });
+
+  /**
+   * Two members of the group among other Threads, and an old seat: a Role's badge like a member's
+   * has, with no group's name before its title.
+   */
+  function threadsOfFolder(): Thread[] {
+    return [
+      { id: "f-plain", title: "整理文档" },
+      dev("f-dev-1", { title: "梳理布局" }),
+      { id: "f-note", title: "整理笔记" },
+      dev("f-dev-2", { role: "配色员", title: "核对配色", status: "ongoing", collapsed: "summary" }),
+      { id: "f-old", role: "配色员", title: "核对配色（旧）" },
+      { id: "f-tail", title: "收尾" },
+    ];
+  }
+
+  function folderPage(
+    options: {
+      threads?: readonly Thread[];
+      /** Group chats' rows; none while Web's section is folded away. */
+      section?: readonly CountedRoom[] | null;
+      recent?: readonly Entry[];
+      pinned?: readonly CountedRoom[];
+      folders?: readonly Folder[];
+    } = {},
+  ) {
+    return webSidebar({
+      recent: options.recent ?? [],
+      ...(options.section === null ? {} : { section: options.section ?? [{ ...DEV, count: "3" }] }),
+      ...(options.pinned ? { pinned: options.pinned } : {}),
+      folders: [
+        { key: FOLDER, name: "示例项目", threads: options.threads ?? threadsOfFolder() },
+        ...(options.folders ?? []),
+      ],
+    });
+  }
+
+  /** The extension's container of the group's row, in the branch of the folder's first member. */
+  const seatOf = (branch: Element) => branch.querySelector<HTMLElement>(":scope > .cxh-group-seat");
+  const seatIn = (branch: Element) => must(seatOf(branch), "container of the group's row");
+  const copyOf = (seat: Element) =>
+    must(
+      seat.querySelector<HTMLElement>(':scope > [role="treeitem"][data-group-room-id]'),
+      "copy of the group's row",
+    );
+  const foldOf = (seat: Element) =>
+    must(seat.querySelector<HTMLElement>(":scope > .cxh-group-fold"), "fold");
+  const arrowOf = (seat: Element) =>
+    must(seat.querySelector<HTMLButtonElement>("button.cxh-group-toggle"), "arrow button");
+  const rowKeysOf = (fold: Element) =>
+    [...fold.querySelectorAll<HTMLElement>(":scope > .cxh-group-members > .cxh-group-member")].map(
+      (member) => member.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
+    );
+  const marksOf = (node: Element) => node.getAttributeNames().filter((name) => name.startsWith("data-cx-ext-"));
+  const restart = () => {
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+  };
+
+  /** jsdom lays nothing out: every element sits in the body, `data-x` pixels from its left, 20 by 20. */
+  function useFlatLayout(): void {
+    const spies = [
+      vi
+        .spyOn(HTMLElement.prototype, "offsetParent", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return this === document.body ? null : document.body;
+        }),
+      vi
+        .spyOn(HTMLElement.prototype, "offsetLeft", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return Number(this.getAttribute("data-x") ?? 0);
+        }),
+      vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockReturnValue(0),
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(20),
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(20),
+    ];
+    cleanups.push(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+  }
+
+  it("draws the group's row where the folder's first member stands, and folds the folder's members under it", async () => {
+    useStyles();
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    const order = [...folder.list.children];
+    const before = folder.list.innerHTML;
+    webApi();
+    await settle();
+
+    // Web's branches keep their places; the group's row stands in the branch of the first member.
+    expect([...folder.list.children]).toEqual(order);
+    const host = folder.branchOf("f-dev-1");
+    expect(host.hasAttribute(`${MARK}group-host`)).toBe(true);
+    const seat = seatIn(host);
+    expect(seat.hasAttribute(MOUNT)).toBe(true);
+    const copy = copyOf(seat);
+    // A copy of the row Group chats shows (the page has no other), which Web's own keyboard and
+    // motion code never take for one of its rows.
+    expect(copy.getAttribute("data-cxh-row-key")).toBe(`group:${DEV.id}`);
+    expect(copy.hasAttribute("data-row-key")).toBe(false);
+    expect(copy.getAttribute("data-group-room-id")).toBe(DEV.id);
+    expect(copy.querySelectorAll(".stack [data-role-avatar]")).toHaveLength(2);
+    expect(copy.querySelector(".groupTitle")?.textContent).toBe("前端小组");
+    // The first member's own row gives way to it, and the other member's branch is hidden.
+    expect(getComputedStyle(must(host.querySelector(":scope > .hoverCard"), "own row")).display).toBe("none");
+    expect(getComputedStyle(seat).display).not.toBe("none");
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+    expect(folded(host)).toBe(false);
+    // The line counts this folder's members only, and the running ones as their rows show them.
+    const summary = must(summaryOf(seat), "summary line");
+    expect(summary.textContent).toBe("2 个成员会话 · 1 运行中");
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(summary.getAttribute("aria-label")).toBe("前端小组，2 个成员会话 · 1 运行中，展开");
+    // Inside the copy of the row, so Web's hover, selection and wallpaper surfaces paint both as one.
+    expect(summary.closest(`[${MOUNT}]`)?.parentElement).toBe(copy);
+    // Web's other Threads are as Web shows them: the old seat is no member of the group.
+    for (const id of ["f-plain", "f-note", "f-old", "f-tail"]) {
+      expect(marksOf(folder.branchOf(id)), id).toEqual([]);
+      expect(folder.branchOf(id).querySelector(`[${MOUNT}]`), id).toBeNull();
+    }
+    // Web's own markup is unchanged but for the extension's marks and containers.
+    const clean = folder.list.cloneNode(true) as HTMLElement;
+    for (const mount of clean.querySelectorAll(`[${MOUNT}]`)) mount.remove();
+    for (const node of clean.querySelectorAll("*")) for (const name of marksOf(node)) node.removeAttribute(name);
+    expect(clean.innerHTML).toBe(before);
+    // The group's own rows are as Web draws them, with no mount of the extension's.
+    expect(page.sourceOf("group", DEV.id).querySelector(`[${MOUNT}]`)).toBeNull();
+  });
+
+  it("expands: the members hang under the row one level in, without the group's name before their titles", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    must(summaryOf(seat), "summary line").click();
+    await settle();
+
+    const fold = foldOf(seat);
+    expect(fold.getAttribute("data-expanded")).toBe("true");
+    expect(summaryOf(seat)).toBeNull();
+    expect(arrowOf(seat).getAttribute("aria-expanded")).toBe("true");
+    expect(arrowOf(seat).getAttribute("aria-label")).toBe("收起 2 个成员会话");
+    // In the order Web lists them in the folder, as copies Web's keyboard and motion code skip.
+    expect(rowKeysOf(fold)).toEqual(["session:f-dev-1", "session:f-dev-2"]);
+    expect(fold.querySelector("[data-row-key]")).toBeNull();
+    const copies = [...fold.querySelectorAll<HTMLElement>(".cxh-group-member")];
+    for (const copy of copies) {
+      expect(copy.querySelector("[data-group-prefix]")).toBeNull();
+      expect(copy.querySelector("[data-role-badge]")).not.toBeNull();
+      // One level in from the folder's own indent, the way Web indents its rows and their guides.
+      const branch = must(copy.querySelector<HTMLElement>("[data-thread-branch]"), "copied branch");
+      expect(branch.style.getPropertyValue("--dsh-workspace-indent")).toBe("calc(22px + 24px)");
+    }
+    // A member keeps what hangs from it: the line of its delegated Threads is in its copy.
+    expect(copies[1]?.querySelector("[data-thread-summary]")?.textContent).toBe("2 个子会话");
+    // Web's own rows stay hidden, and the old seat stays where Web shows it.
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+    expect(folded(folder.branchOf("f-old"))).toBe(false);
+
+    // Collapsing brings the line back.
+    arrowOf(seat).click();
+    await settle();
+    expect(fold.getAttribute("data-expanded")).toBe("false");
+    expect(summaryOf(seat)?.textContent).toBe("2 个成员会话 · 1 运行中");
+  });
+
+  it("draws the guides from the group's first avatar to each member's icon", async () => {
+    useFlatLayout();
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    // The first avatar of the group's row, and the Role avatar of each member's row.
+    must(page.sourceOf("group", DEV.id).querySelector(".stack > :first-child"), "avatar").setAttribute("data-x", "30");
+    for (const id of ["f-dev-1", "f-dev-2"])
+      must(folder.rowOf(id).querySelector("[data-role-avatar]"), "role avatar").setAttribute("data-x", "70");
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    must(summaryOf(seat), "summary line").click();
+    await settle();
+
+    const fold = foldOf(seat);
+    // The stem runs down the middle of the first avatar (30 + 20 / 2 + 0.5), and each member's
+    // elbow turns into its icon: 70 - 40.5 - 3 wide, 10px down to the middle of the icon.
+    expect(fold.style.getPropertyValue("--cxh-group-axis")).toBe("40.5px");
+    const [first, second] = [...fold.querySelectorAll<HTMLElement>(".cxh-group-member")];
+    for (const member of [first, second]) {
+      expect(member?.style.getPropertyValue("--cxh-elbow-w")).toBe("26.5px");
+      expect(member?.style.getPropertyValue("--cxh-icon-cy")).toBe("10px");
+    }
+    // It starts below the avatars (20 + 10), and the next member's stem runs on from it.
+    expect(first?.style.getPropertyValue("--cxh-stem-start")).toBe("30px");
+    expect(second?.style.getPropertyValue("--cxh-stem-start")).toBe("0px");
+  });
+
+  it("hands a press on the row to the original row, while the arrow and the summary line only expand and collapse", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    const source = page.sourceOf("group", DEV.id);
+    const presses: string[] = [];
+    source.addEventListener("click", () => presses.push("open"));
+    source.addEventListener("contextmenu", (event) =>
+      presses.push(`menu@${String(event.clientX)},${String(event.clientY)}`),
+    );
+    source.querySelector(".menuTrigger")?.addEventListener("click", () => presses.push("more"));
+    // Web's own handlers sit above the folder's rows: none of them hears a press meant for the row.
+    const heard: string[] = [];
+    for (const type of ["pointerdown", "mousedown", "click", "dblclick", "contextmenu", "keydown"])
+      folder.list.addEventListener(type, () => heard.push(type));
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    const copy = copyOf(seat);
+    const fold = foldOf(seat);
+    const name = must(copy.querySelector<HTMLElement>(".groupTitle"), "name");
+
+    // The rest of the row opens the group chat, as the original row does.
+    for (const type of ["pointerdown", "mousedown", "dblclick"])
+      name.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    name.click();
+    expect(presses).toEqual(["open"]);
+    expect(fold.getAttribute("data-expanded")).toBe("false");
+    // Its button and its menu are Web's: the press goes to the same place of the original row.
+    must(copy.querySelector<HTMLElement>(".menuTrigger"), "menu button").click();
+    name.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 50 }),
+    );
+    expect(presses).toEqual(["open", "more", "open", "menu@40,50"]);
+    // The margin of the summary line is the row's, as in Recent: a press or a menu there is the row's.
+    presses.length = 0;
+    const margin = must(copy.querySelector<HTMLElement>(".cxh-group-summary-mount"), "summary line's margin");
+    margin.click();
+    margin.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 7, clientY: 9 }),
+    );
+    expect(presses).toEqual(["open", "menu@7,9"]);
+    // Enter and Space on the row open the group chat, as Web's row does for its own keys.
+    presses.length = 0;
+    expect(copy.getAttribute("tabindex")).toBe("0");
+    copy.focus();
+    expect(press(copy, "Enter").defaultPrevented).toBe(true);
+    expect(press(copy, " ").defaultPrevented).toBe(true);
+    expect(presses).toEqual(["open", "open"]);
+
+    // The arrow and the summary line only expand and collapse.
+    presses.length = 0;
+    arrowOf(seat).click();
+    await settle();
+    expect(fold.getAttribute("data-expanded")).toBe("true");
+    arrowOf(seat).click();
+    await settle();
+    const summary = must(summaryOf(seat), "summary line");
+    for (const type of ["pointerdown", "mousedown", "dblclick"])
+      summary.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    summary.click();
+    await settle();
+    expect(fold.getAttribute("data-expanded")).toBe("true");
+    expect(press(arrowOf(seat), "Enter").defaultPrevented).toBe(true);
+    await settle();
+    expect(fold.getAttribute("data-expanded")).toBe("false");
+    expect(presses).toEqual([]);
+    expect(heard).toEqual([]);
+  });
+
+  it("hands a press on a member's copy to Web's own row, and keeps the member's own tree and handoff chain", async () => {
+    const page = folderPage({
+      threads: [
+        { id: "f-plain", title: "整理文档" },
+        dev("f-dev-1", { title: "梳理布局" }),
+        dev("f-dev-2", { role: "配色员", title: "核对配色（接续）" }),
+        { id: "f-old", title: "核对配色" },
+      ],
+    });
+    const folder = page.folderOf(FOLDER);
+    fullWebApi(
+      makeTree(
+        { "f-plain": {}, "f-dev-1": {}, "f-dev-2": {}, "f-old": {} },
+        { "f-dev-2": { sourceThreadId: "f-old", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+
+    // The chain follows its newest Thread into the folder's group: the replaced Thread hides in the
+    // folder and no handoff line stands among the folder's own rows.
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+    expect(folder.branchOf("f-old").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(folder.list.querySelector(":scope > [data-thread-branch] > .cxh-handoff")).toBeNull();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    // The group's line counts the members, and not the Thread the member replaced.
+    expect(summaryOf(seat)?.textContent).toBe("2 个成员会话");
+
+    must(summaryOf(seat), "summary line").click();
+    await settle();
+    const wrapper = must(
+      foldOf(seat).querySelector<HTMLElement>('.cxh-group-member[data-thread="f-dev-2"]'),
+      "copy of the member",
+    );
+    const line = must(wrapper.querySelector<HTMLElement>('[data-handoff-fold="f-old"]'), "handoff line");
+    expect(line.textContent).toBe("1 个已转接会话");
+    line.click();
+    await settle();
+    const older = must(wrapper.querySelector('[data-cxh-row-key="session:f-old"]'), "older Thread");
+    expect(older.hasAttribute("data-cxh-handed-off")).toBe(true);
+
+    // A press on a member's copy goes to Web's own row of it.
+    const presses: string[] = [];
+    folder.rowOf("f-dev-1").addEventListener("click", () => presses.push("row"));
+    const copy = must(
+      foldOf(seat).querySelector<HTMLElement>('[data-cxh-row-key="session:f-dev-1"]'),
+      "copy of a member's row",
+    );
+    must(copy.querySelector<HTMLElement>(".titleText"), "title").click();
+    expect(presses).toEqual(["row"]);
+  });
+
+  it("leaves the folder as Web shows it while the page shows no row of the group", async () => {
+    const page = folderPage({ section: null });
+    const folder = page.folderOf(FOLDER);
+    const before = page.region.innerHTML;
+    webApi();
+    await settle();
+
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+    for (const id of ["f-dev-1", "f-dev-2"]) expect(folded(folder.branchOf(id)), id).toBe(false);
+  });
+
+  it("takes the row away when the page stops showing any row of the group, and draws it again with one", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    const before = folder.list.innerHTML;
+    webApi();
+    await settle();
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+
+    // Group chats is folded away, and Recent has no row of the group either.
+    const row = page.sourceOf("group", DEV.id);
+    const rows = must(row.parentElement, "Group chats' rows");
+    row.remove();
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(folder.list.innerHTML).toBe(before);
+
+    rows.append(row);
+    await settle();
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+    expect(seatOf(folder.branchOf("f-dev-1"))).not.toBeNull();
+  });
+
+  it("folds only the Threads whose prefix carries the group's id: a replaced seat is no member, and no Role name guesses one", async () => {
+    const page = folderPage({
+      threads: [
+        dev("f-dev-1", { role: "配色员", title: "核对配色" }),
+        // The seat a reset replaced: the same Role's badge, no group's name, and no handoff record.
+        { id: "f-old", role: "配色员", title: "核对配色（旧）" },
+        // Before codexhost 0.34.0 a prefix names its group but carries no id.
+        { id: "f-named", group: DEV.name, role: "记录员", title: "整理记录" },
+        { id: "f-tail", title: "收尾" },
+      ],
+    });
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    expect(summaryOf(seat)?.textContent).toBe("1 个成员会话");
+    for (const id of ["f-old", "f-named", "f-tail"]) {
+      expect(folded(folder.branchOf(id)), id).toBe(false);
+      expect(marksOf(folder.branchOf(id)), id).toEqual([]);
+    }
+  });
+
+  it("draws no row for members it cannot place at the top of the folder's own list: pinned, linked or below another Thread", async () => {
+    // Pinned keeps its members, as Web lists them there.
+    let page = webSidebar({
+      recent: [],
+      section: [{ ...DEV, count: "3" }],
+      pinnedThreads: [dev("p-dev-1"), dev("p-dev-2", { role: "配色员" })],
+    });
+    webApi();
+    await settle();
+    expect(leftovers()).toEqual([]);
+    restart();
+
+    // A tree Web shows through another project (`linked:`), and a member below another Thread.
+    page = folderPage({
+      threads: [
+        { id: "f-plain", title: "整理文档", children: [dev("f-child", { title: "子任务" })] },
+        dev("f-linked", { rowKey: `linked:${FOLDER}:f-linked`, title: "其他项目的树" }),
+        { id: "f-tail", title: "收尾" },
+      ],
+    });
+    webApi();
+    await settle();
+    expect(leftovers()).toEqual([]);
+    restart();
+
+    // Next to a member Web lists in the folder itself, they stay as Web shows them.
+    page = folderPage({
+      threads: [
+        dev("f-dev-1", { title: "梳理布局" }),
+        dev("f-linked", { rowKey: `linked:${FOLDER}:f-linked`, role: "配色员", title: "其他项目的树" }),
+        { id: "f-plain", title: "整理文档", children: [dev("f-child", { role: "记录员", title: "子任务" })] },
+      ],
+    });
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    expect(summaryOf(seatIn(folder.branchOf("f-dev-1")))?.textContent).toBe("1 个成员会话");
+    expect(folded(folder.branchOf("f-linked"))).toBe(false);
+    expect(folder.list.querySelectorAll(".cxh-group-seat")).toHaveLength(1);
+    expect(marksOf(folder.branchOf("f-linked"))).toEqual([]);
+    expect(marksOf(folder.branchOf("f-plain"))).toEqual([]);
+  });
+
+  it("sets the row in from the left as Web sets the folder's own rows", () => {
+    // Web indents a session row by its list's indent through the row's own padding, which the
+    // group's row, made for Recent, has no use for.
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}@]+)\{([^{}]*)\}/gu)].map(([, selector = "", body = ""]) => ({
+      selector: selector.replace(/\s+/gu, " ").trim(),
+      body: body.replace(/\s+/gu, " ").trim(),
+    }));
+    const indent = rules.filter(
+      ({ selector, body }) =>
+        selector.includes(".cxh-group-seat") && /padding-inline-start:\s*calc\(8px \+ var\(--dsh-workspace-indent, 0px\)\)/u.test(body),
+    );
+    expect(indent).toHaveLength(1);
+    expect(indent[0]?.selector).toContain('[data-group-room-id]');
+  });
+
+  it("draws the row in a custom section's list too, where the section lists its Threads itself", async () => {
+    const page = webSidebar({
+      recent: [],
+      section: [{ ...DEV, count: "3" }],
+      folders: [
+        { key: SECTION, name: "自定义分区", kind: "section", threads: threadsOfFolder() },
+        { key: FOLDER, name: "示例项目", threads: [dev("g-dev-1"), { id: "g-plain", title: "整理文档" }] },
+      ],
+    });
+    webApi();
+    await settle();
+
+    const section = page.folderOf(SECTION);
+    const seat = seatIn(section.branchOf("f-dev-1"));
+    expect(summaryOf(seat)?.textContent).toBe("2 个成员会话 · 1 运行中");
+    expect(folded(section.branchOf("f-dev-2"))).toBe(true);
+    // Each list has a row of its own, counting its own members.
+    const project = page.folderOf(FOLDER);
+    expect(summaryOf(seatIn(project.branchOf("g-dev-1")))?.textContent).toBe("1 个成员会话");
+    expect(document.querySelectorAll(".cxh-group-seat")).toHaveLength(2);
+  });
+
+  it("copies Recent's row when the page shows it, else Group chats' row, else Pinned's", async () => {
+    // Recent's row says when the group last had news, as the group's row there does.
+    let page = folderPage({ recent: [{ room: DEV }], pinned: [{ ...DEV, count: "3" }] });
+    webApi();
+    await settle();
+    let copy = copyOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1")));
+    expect(copy.getAttribute("data-cxh-row-key")).toBe(`recent-group:${DEV.id}`);
+    expect(copy.querySelector(".memberCount")?.textContent).toBe("21 分钟前");
+    restart();
+
+    page = folderPage({ pinned: [{ ...DEV, count: "3" }] });
+    webApi();
+    await settle();
+    copy = copyOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1")));
+    expect(copy.getAttribute("data-cxh-row-key")).toBe(`group:${DEV.id}`);
+    restart();
+
+    page = folderPage({ section: null, pinned: [{ ...DEV, count: "3" }] });
+    webApi();
+    await settle();
+    copy = copyOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1")));
+    expect(copy.getAttribute("data-cxh-row-key")).toBe(`pinned-group:${DEV.id}`);
+  });
+
+  it("follows the original row: the group chat opened, a new name, a new state", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    expect(copyOf(seat).getAttribute("aria-selected")).toBe("false");
+
+    // Web marks the row of the open group chat as selected, in each list that shows it.
+    const source = page.sourceOf("group", DEV.id);
+    source.classList.add("selected");
+    source.setAttribute("aria-selected", "true");
+    const title = must(source.querySelector(".groupTitle"), "name");
+    title.setAttribute("title", "前端小组二期");
+    title.textContent = "前端小组二期";
+    await settle();
+
+    const copy = copyOf(seat);
+    expect(copy.getAttribute("aria-selected")).toBe("true");
+    expect(copy.classList.contains("selected")).toBe(true);
+    expect(copy.querySelector(".groupTitle")?.textContent).toBe("前端小组二期");
+    // The line and the arrow are still there, and still work.
+    expect(summaryOf(seat)?.getAttribute("aria-label")).toBe("前端小组二期，2 个成员会话 · 1 运行中，展开");
+    must(summaryOf(seat), "summary line").click();
+    await settle();
+    expect(foldOf(seat).getAttribute("data-expanded")).toBe("true");
+    expect(rowKeysOf(foldOf(seat))).toEqual(["session:f-dev-1", "session:f-dev-2"]);
+  });
+
+  it("paints the row and its line as one: hover, selection and wallpaper, as in Recent", async () => {
+    useStyles();
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    const copy = copyOf(seat);
+    const summary = must(summaryOf(seat), "summary line");
+    const mount = must(summary.closest<HTMLElement>(`[${MOUNT}]`), "summary container");
+
+    expect(getComputedStyle(copy).flexWrap).toBe("wrap");
+    expect(getComputedStyle(mount).flexBasis).toBe("100%");
+    expect(getComputedStyle(copy).paddingTop).toBe("5px");
+    const norm = (value: string) => value.replace(/\s+/gu, " ").replace(/,\s+/gu, ",").trim();
+    const surface = () => norm(getComputedStyle(copy).getPropertyValue("--dsh-row-surface"));
+    pointAt(summary);
+    expect(copy.matches(":hover")).toBe(true);
+    expect(surface()).toBe("color-mix(in srgb,var(--dsw-alias-label-primary) 4%,var(--dsw-specific-sidebar-fill))");
+    copy.classList.add("selected");
+    copy.setAttribute("aria-selected", "true");
+    document.body.toggleAttribute("data-state-changed");
+    expect(surface()).toBe("color-mix(in srgb,var(--dsw-alias-label-primary) 8%,var(--dsw-specific-sidebar-fill))");
+    document.body.setAttribute("data-codexhost-wallpaper", "");
+    expect(surface()).toBe("color-mix(in srgb,var(--dsw-alias-label-primary) 12%,transparent)");
+    pointAt(document.body, "mouseout");
+    expect(surface()).toBe("color-mix(in srgb,var(--dsw-alias-label-primary) 9%,transparent)");
+    document.body.removeAttribute("data-codexhost-wallpaper");
+    // The line has no hover surface of its own.
+    expect(getComputedStyle(summary).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  });
+
+  it("turns the group's avatars into an arrow under the pointer, and shows no summary line in Web's compact tree style", async () => {
+    useStyles();
+    const page = folderPage({
+      threads: [dev("f-dev-1", { title: "梳理布局", collapsed: "ring" }), dev("f-dev-2", { role: "配色员" })],
+    });
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    const seat = seatIn(folder.branchOf("f-dev-1"));
+    // Web's compact tree shows a ring round a parent's icon and no summary line; so does the group.
+    expect(summaryOf(seat)).toBeNull();
+    const arrow = must(seat.querySelector(".cxh-group-chevron"), "arrow");
+    const avatars = must(copyOf(seat).querySelector('.avatarSlot > [aria-hidden="true"]'), "avatars");
+    expect(getComputedStyle(arrow).display).toBe("none");
+    pointAt(must(copyOf(seat).querySelector(".groupTitle"), "name"));
+    expect(getComputedStyle(arrow).display).not.toBe("none");
+    expect(getComputedStyle(avatars).visibility).toBe("hidden");
+    expect(arrowOf(seat).getAttribute("aria-label")).toBe("展开 2 个成员会话");
+    pointAt(document.body, "mouseout");
+    // Expanding works without the line.
+    arrowOf(seat).click();
+    await settle();
+    expect(rowKeysOf(foldOf(seat))).toEqual(["session:f-dev-1", "session:f-dev-2"]);
+  });
+
+  it("remembers what the user expands apart from Recent's, and expands for the open member for this window only", async () => {
+    const dev3 = (id: string) => ({ thread: dev(id, { title: `最近 ${id}` }) });
+    const recent: Entry[] = [{ room: DEV }, dev3("dev-1"), dev3("dev-2"), dev3("dev-3")];
+    let page = folderPage({ recent });
+    webApi();
+    await settle();
+    const recentFold = () => page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded");
+    const folderFold = () => foldOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).getAttribute("data-expanded");
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("3 个成员会话");
+    expect(summaryOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1")))?.textContent).toBe("2 个成员会话 · 1 运行中");
+    expect([recentFold(), folderFold()]).toEqual(["false", "false"]);
+
+    // Expanding in the folder leaves Recent as it is: it lists all the members, the folder its own.
+    arrowOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).click();
+    await settle();
+    expect([recentFold(), folderFold()]).toEqual(["false", "true"]);
+    const saved = (): string[] => JSON.parse(localStorage.getItem(GROUP_FOLDS_KEY) ?? "[]") as string[];
+    expect(saved()).toHaveLength(1);
+    expect(saved()[0]).toContain(FOLDER);
+    expect(saved()[0]).toContain(DEV.id);
+    expect(saved()[0]).not.toBe(DEV.id);
+
+    // And the other way round: each place keeps its own choice.
+    must(page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-group-toggle"), "Recent's arrow").click();
+    await settle();
+    expect(saved()).toHaveLength(2);
+    expect(saved()).toContain(DEV.id);
+    arrowOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).click();
+    await settle();
+    expect([recentFold(), folderFold()]).toEqual(["true", "false"]);
+    expect(saved()).toEqual([DEV.id]);
+
+    // Web opens again: Recent's group shows its members from the start, the folder's stays folded.
+    arrowOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).click();
+    await settle();
+    restart();
+    page = folderPage({ recent });
+    webApi();
+    await settle();
+    expect([recentFold(), folderFold()]).toEqual(["true", "true"]);
+    arrowOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).click();
+    must(page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-group-toggle"), "Recent's arrow").click();
+    await settle();
+    expect(saved()).toEqual([]);
+    restart();
+
+    // The open member expands its group for this window only, where the member is listed.
+    page = folderPage({
+      threads: [dev("f-dev-1", { title: "梳理布局" }), dev("f-dev-2", { role: "配色员", current: true })],
+    });
+    webApi();
+    await settle();
+    expect(folderFold()).toBe("true");
+    expect(saved()).toEqual([]);
+    arrowOf(seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"))).click();
+    await settle();
+    expect(folderFold()).toBe("false");
+    expect(saved()).toEqual([]);
+  });
+
+  it("gives each folder its own row and its own count for a group whose members are in both", async () => {
+    const page = folderPage({
+      folders: [
+        {
+          key: OTHER,
+          name: "另一个项目",
+          threads: [{ id: "o-plain", title: "整理文档" }, dev("o-dev-1", { role: "记录员", status: "warning" })],
+        },
+      ],
+    });
+    webApi();
+    await settle();
+
+    const first = seatIn(page.folderOf(FOLDER).branchOf("f-dev-1"));
+    const second = seatIn(page.folderOf(OTHER).branchOf("o-dev-1"));
+    expect(summaryOf(first)?.textContent).toBe("2 个成员会话 · 1 运行中");
+    expect(summaryOf(second)?.textContent).toBe("1 个成员会话 · 1 待处理");
+    arrowOf(second).click();
+    await settle();
+    expect(foldOf(second).getAttribute("data-expanded")).toBe("true");
+    expect(foldOf(first).getAttribute("data-expanded")).toBe("false");
+    expect(rowKeysOf(foldOf(second))).toEqual(["session:o-dev-1"]);
+  });
+
+  it("draws a row for each group a folder lists members of, each where its first member stands", async () => {
+    const lab = (id: string, extra: Partial<Thread> = {}): Thread => ({
+      id,
+      group: LAB.name,
+      groupId: LAB.id,
+      role: "评审员",
+      ...extra,
+    });
+    const page = folderPage({
+      section: [
+        { ...DEV, count: "3" },
+        { ...LAB, count: "2" },
+      ],
+      threads: [
+        dev("f-dev-1"),
+        lab("f-lab-1", { status: "warning" }),
+        { id: "f-plain", title: "整理文档" },
+        dev("f-dev-2", { role: "配色员" }),
+        lab("f-lab-2", { role: "校对员" }),
+      ],
+    });
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+
+    const first = seatIn(folder.branchOf("f-dev-1"));
+    const second = seatIn(folder.branchOf("f-lab-1"));
+    expect(copyOf(first).querySelector(".groupTitle")?.textContent).toBe("前端小组");
+    expect(copyOf(second).querySelector(".groupTitle")?.textContent).toBe("论文小组");
+    expect(summaryOf(first)?.textContent).toBe("2 个成员会话");
+    expect(summaryOf(second)?.textContent).toBe("2 个成员会话 · 1 待处理");
+    for (const id of ["f-dev-2", "f-lab-2"]) expect(folded(folder.branchOf(id)), id).toBe(true);
+    expect(folded(folder.branchOf("f-plain"))).toBe(false);
+    // Expanding one leaves the other as it is.
+    arrowOf(second).click();
+    await settle();
+    expect(rowKeysOf(foldOf(second))).toEqual(["session:f-lab-1", "session:f-lab-2"]);
+    expect(foldOf(first).getAttribute("data-expanded")).toBe("false");
+  });
+
+  it("keeps the row and its choice through the copied row being replaced and the folder being closed", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    arrowOf(seatIn(folder.branchOf("f-dev-1"))).click();
+    await settle();
+
+    // Web draws the original row again as a new element.
+    const source = page.sourceOf("group", DEV.id);
+    const fresh = source.cloneNode(true) as HTMLElement;
+    fresh.setAttribute("aria-selected", "true");
+    source.replaceWith(fresh);
+    await settle();
+    let seat = seatIn(folder.branchOf("f-dev-1"));
+    expect(copyOf(seat).getAttribute("aria-selected")).toBe("true");
+    expect(foldOf(seat).getAttribute("data-expanded")).toBe("true");
+    expect(rowKeysOf(foldOf(seat))).toEqual(["session:f-dev-1", "session:f-dev-2"]);
+    // Presses go to the new element.
+    const presses: string[] = [];
+    fresh.addEventListener("click", () => presses.push("open"));
+    must(copyOf(seat).querySelector<HTMLElement>(".groupTitle"), "name").click();
+    expect(presses).toEqual(["open"]);
+
+    // The user closes the folder: Web takes its list away, and the extension leaves nothing of it.
+    const holder = must(folder.list.parentElement, "folder");
+    folder.list.remove();
+    await settle();
+    expect(document.querySelectorAll(".cxh-group-seat")).toHaveLength(0);
+    // It opens again: the row is back, and expanded as the user left it.
+    holder.append(folder.list);
+    await settle();
+    seat = seatIn(folder.branchOf("f-dev-1"));
+    expect(foldOf(seat).getAttribute("data-expanded")).toBe("true");
+    expect(rowKeysOf(foldOf(seat))).toEqual(["session:f-dev-1", "session:f-dev-2"]);
+  });
+
+  it("moves the row to the next member when Web takes the first one away", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    expect(seatOf(folder.branchOf("f-dev-1"))).not.toBeNull();
+
+    folder.branchOf("f-dev-1").remove();
+    await settle();
+    expect(seatOf(folder.branchOf("f-dev-2"))).not.toBeNull();
+    expect(folder.branchOf("f-dev-2").hasAttribute(`${MARK}group-host`)).toBe(true);
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(false);
+    expect(summaryOf(seatIn(folder.branchOf("f-dev-2")))?.textContent).toBe("1 个成员会话 · 1 运行中");
+    expect(folder.list.querySelectorAll(".cxh-group-seat")).toHaveLength(1);
+  });
+
+  it("leaves a row the list already has to Web, and never draws a second one", async () => {
+    // Should codexhost one day draw a group's row in a folder itself, as it does in Recent.
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    folder.list.prepend(groupItem("recent-group", DEV, '<span class="metaCluster"><span class="memberCount">21 分钟前</span></span>'));
+    webApi();
+    await settle();
+
+    expect(folder.list.querySelector(".cxh-group-seat")).toBeNull();
+    expect(folder.list.querySelectorAll("[data-group-room-id]:not([data-group-prefix])")).toHaveLength(1);
+    // Its members fold under it, as they do in Recent.
+    expect(folded(folder.branchOf("f-dev-1"))).toBe(true);
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(true);
+    expect(summaryOf(folder.list)?.textContent).toBe("2 个成员会话 · 1 运行中");
+  });
+
+  it("does not draw a row in Recent, which has the group's row itself, or in a list with no row of it", async () => {
+    // Recent lists members without the group's row; Group chats shows it, but Recent stays as Web shows it.
+    const page = webSidebar({
+      recent: [{ thread: dev("r-dev-1", { title: "梳理布局" }) }, { thread: { id: "r-plain", title: "整理文档" } }],
+      section: [{ ...DEV, count: "3" }],
+    });
+    webApi();
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(folded(page.branchOf("r-dev-1"))).toBe(false);
+  });
+
+  it("leaves nothing behind while the setting is off, and when the extension stops", async () => {
+    useStyles();
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    const before = page.region.innerHTML;
+    const { save, stop } = webApi({ settings: { [FOLD_GROUP_MEMBERS_SETTING]: true } });
+    await settle();
+    expect(seatOf(folder.branchOf("f-dev-1"))).not.toBeNull();
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: false });
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+    expect(folded(folder.branchOf("f-dev-2"))).toBe(false);
+    expect(getComputedStyle(must(folder.branchOf("f-dev-1").querySelector(":scope > .hoverCard"), "own row")).display).not.toBe("none");
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: true });
+    await settle();
+    expect(seatOf(folder.branchOf("f-dev-1"))).not.toBeNull();
+    arrowOf(seatIn(folder.branchOf("f-dev-1"))).click();
+    await settle();
+    expect(foldOf(seatIn(folder.branchOf("f-dev-1"))).childElementCount).toBe(1);
+
+    stop();
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+  });
+
+  it("starts folded off: with the setting off from the start, nothing of the folder changes", async () => {
+    const page = folderPage();
+    const before = page.region.innerHTML;
+    webApi({ settings: { [FOLD_GROUP_MEMBERS_SETTING]: false } });
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+  });
+
+  it("wakes for no change of its own: neither folded nor expanded does the row make the extension draw again", async () => {
+    const page = folderPage();
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+    const frames = vi.spyOn(window, "requestAnimationFrame");
+    await settle();
+    expect(frames).not.toHaveBeenCalled();
+
+    arrowOf(seatIn(folder.branchOf("f-dev-1"))).click();
+    await settle();
+    frames.mockClear();
+    await settle();
+    expect(frames).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Former group seats on Web (group-web.ts / group-seats.ts): when a member's seat is reset to a
+ * new Thread, the old Thread loses its group prefix and sits at the top of Recent and project
+ * folders with its Role badge. Host markers, or this browser's record of observed members, place
+ * former seats under their group's "N replaced sessions" line.
+ */
+describe("former group seats on Web", () => {
+  const SEATS_KEY = GROUP_SEATS_KEY;
+  const FOLDER = "codex-project:folder-a";
+  const SECTION = "section-a";
+
+  const memberOf = (room: Room, id: string, extra: Partial<Thread> = {}): Thread => ({
+    id,
+    group: room.name,
+    groupId: room.id,
+    role: "配色员",
+    ...extra,
+  });
+
+  const formerFoldOf = (scope: Element) =>
+    scope.querySelector<HTMLButtonElement>(".cxh-group-former-summary");
+
+  const formerRowsOf = (scope: Element) =>
+    [...scope.querySelectorAll<HTMLElement>(".cxh-group-former-row")];
+
+  const addMarker = (row: Element, roomId: string, seatId = "seat-a") => {
+    const marker = element(`<span hidden aria-hidden="true"
+      data-former-group-room-id="${roomId}" data-former-group-member-id="${seatId}"></span>`);
+    const slot = must(row.querySelector('[data-slot="sidebar.session.row.titlePrefix"]'), "title prefix");
+    slot.append(marker);
+    return marker;
+  };
+
+  it.each([
+    { label: "marker alone", markers: [LAB.id], stored: null, expected: LAB.id },
+    { label: "marker over history", markers: [LAB.id], stored: DEV.id, expected: LAB.id },
+    {
+      label: "matching history among eligible markers", markers: [LAB.id, DEV.id],
+      stored: DEV.id, expected: DEV.id,
+    },
+    {
+      label: "first eligible marker in DOM order", markers: ["absent", LAB.id, DEV.id],
+      stored: null, expected: LAB.id,
+    },
+    { label: "several seats in one room", markers: [LAB.id, LAB.id], stored: null, expected: LAB.id },
+    { label: "no eligible marked room", markers: ["absent"], stored: DEV.id, expected: null },
+  ])("assigns a former seat once using $label", async ({ markers, stored, expected }) => {
+    const page = idGroups();
+    if (stored)
+      localStorage.setItem(SEATS_KEY, JSON.stringify({ "plain-1": { roomId: stored, seenAt: 1 } }));
+    markers.forEach((roomId, index) => addMarker(page.rowOf("plain-1"), roomId, `seat-${index}`));
+    webApi();
+    await settle();
+
+    expect(folded(page.branchOf("plain-1"))).toBe(expected !== null);
+    expect(createGroupSeatHistory(localStorage).roomOf("plain-1")).toBe(stored);
+    for (const room of [DEV, LAB]) must(summaryOf(page.itemOf(room.id)), "group summary").click();
+    await settle();
+    for (const room of [DEV, LAB])
+      expect(formerFoldOf(page.itemOf(room.id))?.textContent, room.id).toBe(
+        room.id === expected ? "1 个换下的会话" : undefined,
+      );
+  });
+
+  it("selects the only eligible marker in a folder even when Recent and history favor another room", async () => {
+    const thread = { id: "previous" };
+    localStorage.setItem(SEATS_KEY, JSON.stringify({ previous: { roomId: LAB.id, seenAt: 1 } }));
+    const page = webSidebar({
+      recent: [{ room: LAB }, { thread: memberOf(LAB, "lab-a") }, { thread }],
+      section: [DEV, LAB],
+      folders: [{ key: FOLDER, name: "示例项目", threads: [memberOf(DEV, "dev-a"), thread] }],
+    });
+    const folder = page.folderOf(FOLDER);
+    for (const row of [page.rowOf(thread.id), folder.rowOf(thread.id)]) {
+      addMarker(row, LAB.id);
+      addMarker(row, DEV.id);
+    }
+    webApi();
+    await settle();
+
+    const copy = must(folder.list.querySelector(".cxh-group-seat"), "group copy");
+    must(summaryOf(copy), "folder group summary").click();
+    must(summaryOf(page.itemOf(LAB.id)), "recent group summary").click();
+    await settle();
+    expect(formerFoldOf(copy)?.textContent).toBe("1 个换下的会话");
+    expect(formerFoldOf(page.itemOf(LAB.id))?.textContent).toBe("1 个换下的会话");
+  });
+
+  it("keeps a marked current member and ignores a former marker found only inside a mounted copy", async () => {
+    const page = idGroups();
+    addMarker(page.rowOf("dev-1"), LAB.id);
+    const mount = element(`<div ${MOUNT}="${ID}">
+      <div data-cxh-row-key="recent:plain-1"><span data-slot="sidebar.session.row.titlePrefix"></span></div>
+    </div>`);
+    addMarker(mount, LAB.id);
+    page.rowOf("plain-1").append(mount);
+    webApi();
+    await settle();
+
+    for (const room of [DEV, LAB]) must(summaryOf(page.itemOf(room.id)), "group summary").click();
+    await settle();
+    const dev = page.itemOf(DEV.id);
+    expect(dev.querySelector('.cxh-group-member[data-thread="dev-1"]')).not.toBeNull();
+    expect(folded(page.branchOf("plain-1"))).toBe(false);
+    expect(formerFoldOf(page.region)).toBeNull();
+  });
+
+  it("tracks native marker attribute changes and restores the marked row when folding is disabled", async () => {
+    const page = idGroups();
+    const marker = addMarker(page.rowOf("plain-1"), LAB.id);
+    marker.removeAttribute("data-former-group-member-id");
+    const { save, stop } = webApi({ settings: { [FOLD_GROUP_MEMBERS_SETTING]: true } });
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(false);
+
+    marker.dataset.formerGroupMemberId = "seat-a";
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(true);
+    marker.dataset.formerGroupRoomId = "absent";
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(false);
+    marker.dataset.formerGroupRoomId = DEV.id;
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(true);
+    marker.removeAttribute("data-former-group-room-id");
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(false);
+    marker.dataset.formerGroupRoomId = LAB.id;
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(true);
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: false });
+    await settle();
+    expect(folded(page.branchOf("plain-1"))).toBe(false);
+    expect(page.rowOf("plain-1").contains(marker)).toBe(true);
+    expect(marker.dataset.formerGroupRoomId).toBe(LAB.id);
+    expect(marker.dataset.formerGroupMemberId).toBe("seat-a");
+    expect(leftovers()).toEqual([]);
+    stop();
+    expect(leftovers()).toEqual([]);
+  });
+
+  const formerTitleSelector = (): string => {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+      ([, selector = "", body = ""]) =>
+        selector.includes("[data-cxh-former-seat]") && body.includes("--dsw-alias-label-tertiary"),
+    );
+    expect(rules).toHaveLength(1);
+    return must(rules[0]?.[1], "former title dimming rule").replace(/\s+/gu, " ").trim();
+  };
+
+  const formerIconSelector = (): string => {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+      ([, selector = "", body = ""]) =>
+        selector.includes("[data-cxh-former-seat]") && /opacity:\s*0\.45/u.test(body),
+    );
+    expect(rules).toHaveLength(1);
+    return must(rules[0]?.[1], "former icon dimming rule").replace(/\s+/gu, " ").trim();
+  };
+
+  const restart = () => {
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+  };
+
+  it("records Thread -> roomId whenever a member row with data-group-room-id appears, caps history, and updates on room change", async () => {
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "t-recent", { title: "成员甲" }) },
+        // Prefix without data-group-room-id (0.33.0) must not be recorded.
+        { thread: { id: "t-name-only", group: DEV.name, role: "记录员", title: "无编号成员" } },
+        // Role-only Thread without a group prefix must not be recorded.
+        { thread: { id: "t-role-only", role: "配色员", title: "仅角色" } },
+      ],
+      section: [
+        { ...DEV, count: "2" },
+        { ...LAB, count: "1" },
+      ],
+      folders: [
+        { key: FOLDER, name: "示例项目", threads: [memberOf(DEV, "t-folder", { title: "文件夹成员" })] },
+        { key: SECTION, name: "自定义分区", kind: "section", threads: [memberOf(LAB, "t-section", { title: "分区成员" })] },
+      ],
+    });
+    webApi();
+    await settle();
+
+    const raw = localStorage.getItem(SEATS_KEY);
+    expect(raw).not.toBeNull();
+    const saved = JSON.parse(raw ?? "{}") as Record<string, { roomId: string; seenAt: number }>;
+    expect(saved["t-recent"]?.roomId).toBe(DEV.id);
+    expect(saved["t-folder"]?.roomId).toBe(DEV.id);
+    expect(saved["t-section"]?.roomId).toBe(LAB.id);
+    expect(saved["t-name-only"]).toBeUndefined();
+    expect(saved["t-role-only"]).toBeUndefined();
+
+    // Moving t-recent into LAB updates its recorded room to LAB.
+    const prefix = must(page.rowOf("t-recent").querySelector("[data-group-prefix]"), "prefix");
+    prefix.setAttribute("data-group-room-id", LAB.id);
+    prefix.setAttribute("title", LAB.name);
+    await settle();
+    const moved = JSON.parse(localStorage.getItem(SEATS_KEY) ?? "{}") as Record<
+      string,
+      { roomId: string; seenAt: number }
+    >;
+    expect(moved["t-recent"]?.roomId).toBe(LAB.id);
+
+    // History stays within the 500-entry cap, evicting the oldest seen entries first.
+    restart();
+    const seeded: Record<string, { roomId: string; seenAt: number }> = {};
+    for (let index = 0; index < 500; index += 1) {
+      seeded[`old-${String(index)}`] = { roomId: DEV.id, seenAt: 1000 + index };
+    }
+    localStorage.setItem(SEATS_KEY, JSON.stringify(seeded));
+    webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "fresh-1") },
+        { thread: memberOf(DEV, "fresh-2") },
+      ],
+      section: [{ ...DEV, count: "2" }],
+    });
+    webApi();
+    await settle();
+    const capped = JSON.parse(localStorage.getItem(SEATS_KEY) ?? "{}") as Record<
+      string,
+      { roomId: string; seenAt: number }
+    >;
+    expect(Object.keys(capped)).toHaveLength(500);
+    expect(capped["fresh-1"]?.roomId).toBe(DEV.id);
+    expect(capped["fresh-2"]?.roomId).toBe(DEV.id);
+    expect(capped["old-0"]).toBeUndefined();
+    expect(capped["old-1"]).toBeUndefined();
+    expect(capped["old-2"]?.roomId).toBe(DEV.id);
+  });
+
+  it("folds a former seat whose prefix disappeared under '1 个换下的会话', dims its copy, and forwards clicks to the native row", async () => {
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-keep", { role: "排版员", title: "现任成员" }) },
+        { thread: memberOf(DEV, "m-reset", { role: "配色员", title: "即将换下" }) },
+      ],
+      section: [{ ...DEV, count: "2" }],
+    });
+    webApi();
+    await settle();
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("2 个成员会话");
+
+    // Seat reset: m-reset loses its group prefix but keeps its Role badge at top level.
+    must(page.rowOf("m-reset").querySelector("[data-group-prefix]"), "prefix").remove();
+    await settle();
+
+    // Group collapsed: summary counts only active members, while m-reset is hidden.
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("1 个成员会话");
+    expect(folded(page.branchOf("m-keep"))).toBe(true);
+    expect(folded(page.branchOf("m-reset"))).toBe(true);
+    expect(formerFoldOf(page.itemOf(DEV.id))).toBeNull();
+
+    // Expand group: active member shows, followed by collapsed "1 个换下的会话".
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+    expect(page.itemOf(DEV.id).querySelectorAll(".cxh-group-member")).toHaveLength(1);
+    const formerButton = must(formerFoldOf(page.itemOf(DEV.id)), "former summary button");
+    expect(formerButton.textContent).toBe("1 个换下的会话");
+    expect(formerButton.getAttribute("aria-expanded")).toBe("false");
+    expect(formerButton.getAttribute("aria-label")).toBe("前端小组，1 个换下的会话，展开");
+    expect(formerRowsOf(page.itemOf(DEV.id))).toHaveLength(0);
+
+    // Expand former seats: copy renders dimmed and forwards clicks and right-clicks to the native row.
+    formerButton.click();
+    await settle();
+    expect(formerButton.getAttribute("aria-expanded")).toBe("true");
+    expect(formerButton.textContent).toBe("收起换下的会话");
+    expect(formerButton.getAttribute("aria-label")).toBe("前端小组，1 个换下的会话，收起");
+    const rows = formerRowsOf(page.itemOf(DEV.id));
+    expect(rows).toHaveLength(1);
+    const copyRow = must(
+      rows[0]?.querySelector<HTMLElement>('[data-cxh-row-key="recent:m-reset"]'),
+      "former copy row",
+    );
+    expect(copyRow.hasAttribute("data-cxh-former-seat")).toBe(true);
+    expect(copyRow.querySelector("[data-role-badge]")?.textContent).toBe("配色员");
+    expect(
+      must(copyRow.querySelector("[data-session-title]"), "former title").matches(
+        formerTitleSelector(),
+      ),
+    ).toBe(true);
+    expect(formerIconSelector()).toContain("[data-cxh-former-seat]");
+
+    const events: string[] = [];
+    page.rowOf("m-reset").addEventListener("click", () => events.push("click"));
+    page.rowOf("m-reset").addEventListener("contextmenu", (event) =>
+      events.push(`menu@${String(event.clientX)},${String(event.clientY)}`),
+    );
+    must(copyRow.querySelector<HTMLElement>(".titleText"), "copy title").click();
+    copyRow.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 12, clientY: 34 }),
+    );
+    expect(events).toEqual(["click", "menu@12,34"]);
+
+    // Collapse former seats back via Enter key.
+    formerButton.focus();
+    expect(press(formerButton, "Enter").defaultPrevented).toBe(true);
+    await settle();
+    expect(formerButton.getAttribute("aria-expanded")).toBe("false");
+    expect(formerRowsOf(page.itemOf(DEV.id))).toHaveLength(0);
+    expect(document.activeElement).toBe(formerButton);
+  });
+
+  it("keeps former seats separated by recorded group even when two groups share the same Role", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({
+        "old-dev": { roomId: DEV.id, seenAt: 100 },
+        "old-lab": { roomId: LAB.id, seenAt: 200 },
+      }),
+    );
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "dev-active", { role: "配色员", title: "前端现任" }) },
+        { room: LAB },
+        { thread: memberOf(LAB, "lab-active", { role: "配色员", title: "论文现任" }) },
+        { thread: { id: "old-dev", role: "配色员", title: "前端旧座" } },
+        { thread: { id: "old-lab", role: "配色员", title: "论文旧座" } },
+      ],
+      section: [
+        { ...DEV, count: "1" },
+        { ...LAB, count: "1" },
+      ],
+    });
+    webApi();
+    await settle();
+
+    // Expand both groups and their former-seat sections.
+    must(summaryOf(page.itemOf(DEV.id)), "DEV summary").click();
+    must(summaryOf(page.itemOf(LAB.id)), "LAB summary").click();
+    await settle();
+    must(formerFoldOf(page.itemOf(DEV.id)), "DEV former").click();
+    must(formerFoldOf(page.itemOf(LAB.id)), "LAB former").click();
+    await settle();
+
+    expect(
+      formerRowsOf(page.itemOf(DEV.id)).map((el) =>
+        el.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:old-dev"]);
+    expect(
+      formerRowsOf(page.itemOf(LAB.id)).map((el) =>
+        el.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:old-lab"]);
+  });
+
+  it("never folds an unrecorded Role session, never guessing by Role, title or avatar", async () => {
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "dev-1", { role: "配色员", title: "核对配色" }) },
+        { thread: { id: "stranger", role: "配色员", title: "核对配色（旧）" } },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    webApi();
+    await settle();
+
+    expect(folded(page.branchOf("stranger"))).toBe(false);
+    must(summaryOf(page.itemOf(DEV.id)), "DEV summary").click();
+    await settle();
+    expect(formerFoldOf(page.itemOf(DEV.id))).toBeNull();
+  });
+
+  it("skips pinned, handoff-claimed, and non-top-level former seats", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({
+        "pin-in-pinned": { roomId: DEV.id, seenAt: 100 },
+        "pin-in-recent": { roomId: DEV.id, seenAt: 101 },
+        "handoff-old": { roomId: DEV.id, seenAt: 102 },
+        "seat-handoff-old": { roomId: DEV.id, seenAt: 103 },
+        "child-old": { roomId: DEV.id, seenAt: 104 },
+        "valid-old": { roomId: DEV.id, seenAt: 105 },
+      }),
+    );
+    const page = webSidebar({
+      pinnedThreads: [{ id: "pin-in-pinned", role: "配色员", title: "置顶旧座" }],
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "dev-1", { role: "排版员", title: "现任一" }) },
+        { thread: memberOf(DEV, "dev-2", { role: "配色员", title: "现任二" }) },
+        { thread: { id: "pin-in-recent", role: "配色员", title: "最近里的置顶旧座" } },
+        { thread: { id: "handoff-head", title: "顶层交接新会话" } },
+        { thread: { id: "handoff-old", role: "配色员", title: "顶层交接旧座" } },
+        { thread: { id: "seat-handoff-old", role: "配色员", title: "群交接旧座" } },
+        {
+          thread: {
+            id: "parent-1",
+            title: "父会话",
+            children: [{ id: "child-old", role: "配色员", title: "子级旧座" }],
+          },
+        },
+        { thread: { id: "valid-old", role: "配色员", title: "真正换下的旧座" } },
+      ],
+      section: [{ ...DEV, count: "2" }],
+    });
+    page.rowOf("pin-in-recent").setAttribute("data-thread-pinned", "true");
+    fullWebApi(
+      makeTree(
+        {
+          "dev-1": {},
+          "dev-2": {},
+          "handoff-head": {},
+          "handoff-old": {},
+          "seat-handoff-old": {},
+          "parent-1": {},
+          "child-old": {},
+          "valid-old": {},
+        },
+        {
+          "handoff-head": { sourceThreadId: "handoff-old", createdAtMs: 10 },
+          "dev-2": { sourceThreadId: "seat-handoff-old", createdAtMs: 20 },
+        },
+        { "child-old": "parent-1" },
+      ),
+    );
+    await settle();
+
+    // Pinned stays unhidden; top-level handoff keeps handoff-old; group handoff keeps seat-handoff-old;
+    // child stays under parent-1; only valid-old is folded as a former seat.
+    expect(folded(page.branchOf("pin-in-pinned"))).toBe(false);
+    expect(folded(page.branchOf("pin-in-recent"))).toBe(false);
+    expect(folded(page.branchOf("handoff-old"))).toBe(false);
+    expect(page.branchOf("handoff-old").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(folded(page.branchOf("seat-handoff-old"))).toBe(false);
+    expect(page.branchOf("seat-handoff-old").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(folded(must(page.list.querySelector('[data-thread-branch="child-old"]'), "child"))).toBe(
+      false,
+    );
+    expect(folded(page.branchOf("valid-old"))).toBe(true);
+
+    must(summaryOf(page.itemOf(DEV.id)), "DEV summary").click();
+    await settle();
+    const formerButton = must(formerFoldOf(page.itemOf(DEV.id)), "former button");
+    expect(formerButton.textContent).toBe("1 个换下的会话");
+    formerButton.click();
+    await settle();
+    expect(
+      formerRowsOf(page.itemOf(DEV.id)).map((el) =>
+        el.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:valid-old"]);
+  });
+
+  it("counts only active members on the collapsed group summary, while the former summary shows running, waiting and unread counts", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({
+        "old-run": { roomId: DEV.id, seenAt: 100 },
+        "old-wait": { roomId: DEV.id, seenAt: 101 },
+        "old-unread": { roomId: DEV.id, seenAt: 102 },
+      }),
+    );
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "dev-1", { role: "排版员", title: "成员一" }) },
+        { thread: { id: "old-run", role: "配色员", status: "ongoing", title: "旧运行" } },
+        { thread: { id: "old-wait", role: "记录员", status: "warning", title: "旧待处理" } },
+        { thread: { id: "old-unread", role: "校对员", status: "done", title: "旧未读" } },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    webApi();
+    await settle();
+
+    // Collapsed group summary counts active members only, ignoring former seats and their statuses.
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("1 个成员会话");
+
+    // Expanded group shows former summary with running, waiting, unread counts.
+    must(summaryOf(page.itemOf(DEV.id)), "DEV summary").click();
+    await settle();
+    const formerButton = must(formerFoldOf(page.itemOf(DEV.id)), "former button");
+    expect(formerButton.textContent).toBe("3 个换下的会话 · 1 运行中 · 1 待处理 · 1 未读");
+    expect(formerButton.querySelector('[data-cxh-activity="running"]')?.textContent).toBe(
+      " · 1 运行中",
+    );
+    expect(formerButton.querySelector('[data-cxh-activity="pending"]')?.textContent).toBe(
+      " · 1 待处理",
+    );
+    expect(formerButton.querySelector('[data-cxh-activity="unread"]')?.textContent).toBe(
+      " · 1 未读",
+    );
+
+    // English wording follows src/handoff.ts style.
+    document.documentElement.lang = "en";
+    await settle();
+    expect(formerButton.textContent).toBe(
+      "3 replaced sessions · 1 running · 1 waiting · 1 unread",
+    );
+    formerButton.click();
+    await settle();
+    expect(formerButton.textContent).toBe("Collapse replaced sessions");
+  });
+
+  it("folds former seats under the extension's group row copy inside a project folder and skips linked rows", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({
+        "f-old-1": { roomId: DEV.id, seenAt: 100 },
+        "f-linked-old": { roomId: DEV.id, seenAt: 101 },
+      }),
+    );
+    const page = webSidebar({
+      recent: [],
+      section: [{ ...DEV, count: "2" }],
+      folders: [
+        {
+          key: FOLDER,
+          name: "示例项目",
+          threads: [
+            memberOf(DEV, "f-dev-1", { role: "排版员", title: "项目现任" }),
+            { id: "f-old-1", role: "配色员", title: "项目旧座" },
+            { id: "f-linked-old", role: "配色员", rowKey: `linked:${FOLDER}:f-linked-old`, title: "跨项目旧座" },
+            { id: "f-unseen", role: "配色员", title: "无记录角色会话" },
+          ],
+        },
+      ],
+    });
+    const folder = page.folderOf(FOLDER);
+    webApi();
+    await settle();
+
+    const seat = must(folder.branchOf("f-dev-1").querySelector<HTMLElement>(":scope > .cxh-group-seat"), "seat");
+    expect(summaryOf(seat)?.textContent).toBe("1 个成员会话");
+    expect(folded(folder.branchOf("f-old-1"))).toBe(true);
+    expect(folded(folder.branchOf("f-linked-old"))).toBe(false);
+    expect(folded(folder.branchOf("f-unseen"))).toBe(false);
+
+    must(summaryOf(seat), "folder group summary").click();
+    await settle();
+    const formerButton = must(formerFoldOf(seat), "folder former button");
+    expect(formerButton.textContent).toBe("1 个换下的会话");
+    formerButton.click();
+    await settle();
+    const rows = formerRowsOf(seat);
+    expect(rows).toHaveLength(1);
+    const copyRow = must(
+      rows[0]?.querySelector<HTMLElement>('[data-cxh-row-key="session:f-old-1"]'),
+      "folder former copy",
+    );
+    expect(copyRow.hasAttribute("data-cxh-former-seat")).toBe(true);
+    const copyBranch = must(rows[0]?.querySelector<HTMLElement>("[data-thread-branch]"), "branch");
+    expect(copyBranch.style.getPropertyValue("--dsh-workspace-indent")).toBe("calc(22px + 24px)");
+  });
+
+  it("auto-expands the group and former-seats line for the current window only when opening a former seat", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({ "m-old": { roomId: DEV.id, seenAt: 100 } }),
+    );
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任" }) },
+        { thread: { id: "m-old", role: "配色员", title: "旧座" } },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    webApi();
+    await settle();
+
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "false",
+    );
+    // Open the former seat.
+    page.rowOf("m-old").setAttribute("aria-current", "page");
+    page.rowOf("m-old").setAttribute("aria-selected", "true");
+    await settle();
+
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+    const formerButton = must(formerFoldOf(page.itemOf(DEV.id)), "former button");
+    expect(formerButton.getAttribute("aria-expanded")).toBe("true");
+    const copyRow = must(
+      page.itemOf(DEV.id).querySelector<HTMLElement>('[data-cxh-row-key="recent:m-old"]'),
+      "open former copy",
+    );
+    // Open former seat is not dimmed, and nothing was written to GROUP_FOLDS_KEY.
+    expect(
+      must(copyRow.querySelector("[data-session-title]"), "title").matches(formerTitleSelector()),
+    ).toBe(false);
+    expect(localStorage.getItem(GROUP_FOLDS_KEY)).toBeNull();
+  });
+
+  it("restores the sidebar cleanly when foldGroupMembers turns off, keeping local seat history intact", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({ "m-old": { roomId: DEV.id, seenAt: 100 } }),
+    );
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任" }) },
+        { thread: { id: "m-old", role: "配色员", title: "旧座" } },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    const before = page.region.innerHTML;
+    const { save, stop } = webApi({ settings: { [FOLD_GROUP_MEMBERS_SETTING]: true } });
+    await settle();
+    expect(folded(page.branchOf("m-old"))).toBe(true);
+
+    must(summaryOf(page.itemOf(DEV.id)), "summary").click();
+    await settle();
+    must(formerFoldOf(page.itemOf(DEV.id)), "former").click();
+    await settle();
+    expect(formerRowsOf(page.itemOf(DEV.id))).toHaveLength(1);
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: false });
+    await settle();
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+    expect(folded(page.branchOf("m-old"))).toBe(false);
+    // Local seat history stays saved so re-enabling still recognizes the former seat.
+    expect(localStorage.getItem(SEATS_KEY)).not.toBeNull();
+
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: true });
+    await settle();
+    expect(folded(page.branchOf("m-old"))).toBe(true);
+
+    stop();
+    expect(leftovers()).toEqual([]);
+    expect(page.region.innerHTML).toBe(before);
+  });
+
+  it("reads former group membership through formerGroupOf and silently ignores storage errors", async () => {
+    const history = createGroupSeatHistory(localStorage, 3);
+    history.record(new Map([["t-1", DEV.id]]), 10);
+    history.record(new Map([["t-2", LAB.id]]), 20);
+    history.record(new Map([["t-3", DEV.id]]), 30);
+    expect(formerGroupOf("t-1", history)).toBe(DEV.id);
+    expect(formerGroupOf("t-2", history)).toBe(LAB.id);
+    expect(formerGroupOf("unknown", history)).toBeNull();
+    // Refresh t-1 after the refresh interval so t-2 becomes the oldest, then add t-4 to evict t-2.
+    history.record(new Map([["t-1", DEV.id]]), 10 + SEAT_REFRESH_INTERVAL_MS);
+    history.record(new Map([["t-4", LAB.id]]), 20 + SEAT_REFRESH_INTERVAL_MS);
+    expect(formerGroupOf("t-2", history)).toBeNull();
+    expect(formerGroupOf("t-1", history)).toBe(DEV.id);
+    expect(formerGroupOf("t-4", history)).toBe(LAB.id);
+    expect(MAX_REMEMBERED_SEATS).toBe(500);
+
+    // Corrupted JSON or throwing storage never breaks normal group folding.
+    localStorage.setItem(SEATS_KEY, "{not-valid-json");
+    const broken = createGroupSeatHistory(localStorage);
+    expect(formerGroupOf("t-1", broken)).toBeNull();
+
+    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任" }) },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    expect(() => webApi()).not.toThrow();
+    await settle();
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("1 个成员会话");
+    expect(folded(page.branchOf("m-1"))).toBe(true);
+    getSpy.mockRestore();
+    setSpy.mockRestore();
+  });
+
+  it("folds former seats in a custom section and reloads seat history on cross-tab storage events", async () => {
+    const page = webSidebar({
+      recent: [],
+      section: [{ ...DEV, count: "1" }],
+      folders: [
+        {
+          key: SECTION,
+          name: "自定义分区",
+          kind: "section",
+          threads: [
+            memberOf(DEV, "s-dev-1", { role: "排版员", title: "分区现任" }),
+            { id: "s-old-1", role: "配色员", title: "分区旧座" },
+          ],
+        },
+      ],
+    });
+    const customSection = page.folderOf(SECTION);
+    webApi();
+    await settle();
+    expect(folded(customSection.branchOf("s-old-1"))).toBe(false);
+
+    // Another tab records s-old-1 and notifies via StorageEvent.
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({ "s-old-1": { roomId: DEV.id, seenAt: 500 } }),
+    );
+    window.dispatchEvent(new StorageEvent("storage", { key: SEATS_KEY }));
+    await settle();
+
+    expect(folded(customSection.branchOf("s-old-1"))).toBe(true);
+    const seat = must(
+      customSection.branchOf("s-dev-1").querySelector<HTMLElement>(":scope > .cxh-group-seat"),
+      "section seat",
+    );
+    must(summaryOf(seat), "section summary").click();
+    await settle();
+    expect(formerFoldOf(seat)?.textContent).toBe("1 个换下的会话");
+  });
+
+  it("measures guides, stand-in icons, and continuous stem alongside a last-member handoff without looping", async () => {
+    localStorage.setItem(
+      SEATS_KEY,
+      JSON.stringify({ "old-seat": { roomId: DEV.id, seenAt: 100 } }),
+    );
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "成员一" }) },
+        { thread: memberOf(DEV, "m-2", { role: "配色员", title: "成员二（接续）" }) },
+        { thread: { id: "ho-old", title: "交接旧会话" } },
+        { thread: { id: "old-seat", role: "记录员", title: "换下旧座" } },
+      ],
+      section: [{ ...DEV, count: "2" }],
+    });
+    const list = page.list;
+    type Box = { top: number; left: number; width: number; height: number; parent: HTMLElement | null };
+    const box = (el: HTMLElement): Box => {
+      const parent = el.parentElement;
+      if (el === list) return { top: 100, left: 12, width: 260, height: 800, parent: null };
+      if (!list.contains(el)) return { top: 0, left: 0, width: 0, height: 0, parent: null };
+      if (el.classList.contains("groupTitle")) return { top: 6, left: 48, width: 120, height: 20, parent };
+      if (el.parentElement?.classList.contains("stack"))
+        return { top: 6, left: 8, width: 20, height: 20, parent };
+      if (el.classList.contains("avatarSlot")) return { top: 0, left: 0, width: 40, height: 32, parent };
+      if (el.classList.contains("cxh-group-fold")) return { top: 34, left: 0, width: 260, height: 240, parent };
+      if (el.classList.contains("cxh-group-members")) return { top: 0, left: 0, width: 260, height: 120, parent };
+      if (el.classList.contains("cxh-group-member")) {
+        const index = parent ? [...parent.children].indexOf(el) : 0;
+        return { top: 34 * index, left: 0, width: 260, height: 32, parent };
+      }
+      if (el.classList.contains("cxh-group-former")) return { top: 120, left: 0, width: 260, height: 80, parent };
+      if (el.classList.contains("cxh-group-former-fold")) return { top: 0, left: 0, width: 260, height: 24, parent };
+      if (el.classList.contains("cxh-group-former-row")) return { top: 26, left: 0, width: 260, height: 32, parent };
+      if (el.classList.contains("cxh-handoff")) return { top: 34, left: 0, width: 260, height: 58, parent };
+      if (el.classList.contains("cxh-handoff-fold")) return { top: 0, left: 0, width: 260, height: 24, parent };
+      if (el.classList.contains("cxh-handoff-unit")) return { top: 26, left: 0, width: 260, height: 32, parent };
+      if (el.hasAttribute("data-role-avatar")) return { top: 5, left: 28, width: 22, height: 22, parent };
+      if (el.hasAttribute("data-role-badge")) return { top: 8, left: 54, width: 48, height: 16, parent };
+      if (el.hasAttribute("data-harness-id")) return { top: 9, left: 32, width: 14, height: 14, parent };
+      if (el.hasAttribute("data-session-title")) return { top: 6, left: 54, width: 100, height: 20, parent };
+      if (el.getAttribute("role") === "treeitem") return { top: 0, left: 0, width: 260, height: 32, parent };
+      return { top: 0, left: 0, width: 0, height: 0, parent };
+    };
+    const spies = [
+      vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).top;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).left;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).width;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).height;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).parent;
+      }),
+    ];
+    cleanups.push(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+    fullWebApi(
+      makeTree(
+        { "m-1": {}, "m-2": {}, "ho-old": {}, "old-seat": {} },
+        { "m-2": { sourceThreadId: "ho-old", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+    must(page.itemOf(DEV.id).querySelector<HTMLElement>('[data-handoff-fold="ho-old"]'), "handoff").click();
+    await settle();
+
+    // While former seats are collapsed, m-2's handoff unit ends the guide and .cxh-group-members is not followed.
+    const membersList = must(page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-group-members"), "members");
+    const formerSection = must(page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-group-former"), "former");
+    expect(membersList.hasAttribute("data-followed")).toBe(false);
+    expect(formerSection.style.getPropertyValue("--cxh-former-title-x")).toBe("54px");
+    expect(
+      page.itemOf(DEV.id).querySelector(".cxh-handoff-unit")?.getAttribute("data-cxh-guide"),
+    ).toBe("end");
+
+    // Expanding former seats marks .cxh-group-members as followed, removes guide="end" from m-2's
+    // handoff unit so the stem stays unbroken, and marks the former seat's Role avatar as stand-in icon.
+    must(formerFoldOf(page.itemOf(DEV.id)), "former fold").click();
+    await settle();
+    expect(membersList.getAttribute("data-followed")).toBe("true");
+    expect(
+      page.itemOf(DEV.id).querySelector(".cxh-handoff-unit")?.getAttribute("data-cxh-guide"),
+    ).toBeNull();
+    const formerRow = must(formerRowsOf(page.itemOf(DEV.id))[0], "former row");
+    expect(formerRow.style.getPropertyValue("--cxh-icon-cy")).toBe("16px");
+    expect(formerRow.style.getPropertyValue("--cxh-elbow-w")).toBe("6.5px");
+    const roleAvatar = must(formerRow.querySelector("[data-role-avatar]"), "former role avatar");
+    expect(roleAvatar.hasAttribute("data-cxh-icon")).toBe(true);
+    expect(roleAvatar.matches(formerIconSelector())).toBe(true);
+
+    // No self-triggering MutationObserver loop once settled.
+    const frames = vi.spyOn(window, "requestAnimationFrame");
+    await settle();
+    expect(frames).not.toHaveBeenCalled();
+  });
+
+  it("does not rewrite localStorage across repeated plan() passes when seat membership is unchanged", async () => {
+    let clock = 1_000_000;
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任一" }) },
+        { thread: { id: "plain-1", title: "普通会话" } },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const seatWrites = () => setItem.mock.calls.filter(([key]) => key === SEATS_KEY).length;
+
+    webApi({ groups: { now: () => (clock += 1000) } });
+    await settle();
+    expect(seatWrites()).toBe(1);
+
+    // Trigger several plan() passes while time advances (under 1 day) and group membership stays identical.
+    const statusCell = must(page.rowOf("plain-1").querySelector(".time"), "plain status");
+    statusCell.setAttribute("data-session-status", "ongoing");
+    await settle();
+    statusCell.setAttribute("data-session-status", "done");
+    await settle();
+    statusCell.removeAttribute("data-session-status");
+    await settle();
+    expect(seatWrites()).toBe(1);
+  });
+
+  it("stops writing and scheduling across two windows sharing storage and cross-dispatching storage events", async () => {
+    const DAY_MS = SEAT_REFRESH_INTERVAL_MS;
+    webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任一" }) },
+      ],
+      section: [{ ...DEV, count: "1" }],
+    });
+
+    const tabEvents = { a: new EventTarget(), b: new EventTarget() };
+    let writes = 0;
+    let clock = 10_000_000;
+    const MAX_GUARD = 12;
+
+    const makeTabDoc = (tab: "a" | "b"): Document => {
+      const other = tab === "a" ? tabEvents.b : tabEvents.a;
+      const own = tabEvents[tab];
+      const storage = new Proxy(localStorage, {
+        get(target, prop) {
+          if (prop === "setItem") {
+            return (key: string, value: string) => {
+              target.setItem(key, value);
+              if (key === SEATS_KEY) {
+                writes += 1;
+                if (writes < MAX_GUARD) {
+                  queueMicrotask(() => {
+                    other.dispatchEvent(new StorageEvent("storage", { key }));
+                  });
+                }
+              }
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+      const tabView = new Proxy(window, {
+        get(target, prop) {
+          if (prop === "localStorage") return storage;
+          if (prop === "addEventListener" || prop === "removeEventListener" || prop === "dispatchEvent")
+            return Reflect.get(own, prop, own).bind(own);
+          const value: unknown = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+      return new Proxy(document, {
+        get(target, prop) {
+          if (prop === "defaultView") return tabView;
+          const value: unknown = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    };
+
+    const docA = makeTabDoc("a");
+    const docB = makeTabDoc("b");
+    webApi({ groups: { root: docA, now: () => (clock += 1000) } });
+    webApi({ groups: { root: docB, now: () => (clock += 1000) } });
+    await settle();
+    await settle();
+
+    // Must settle after at most 2 initial writes instead of ping-ponging to MAX_GUARD.
+    expect(writes).toBeLessThanOrEqual(2);
+
+    // Receiving a storage event whose threadId -> roomId mapping did not change (only seenAt changed)
+    // must not schedule a redraw.
+    const frames = vi.spyOn(window, "requestAnimationFrame");
+    const current = JSON.parse(localStorage.getItem(SEATS_KEY) ?? "{}") as Record<
+      string,
+      { roomId: string; seenAt: number }
+    >;
+    if (current["m-1"]) current["m-1"].seenAt += DAY_MS;
+    localStorage.setItem(SEATS_KEY, JSON.stringify(current));
+    tabEvents.a.dispatchEvent(new StorageEvent("storage", { key: SEATS_KEY }));
+    tabEvents.b.dispatchEvent(new StorageEvent("storage", { key: SEATS_KEY }));
+    await settle();
+    expect(frames).not.toHaveBeenCalled();
+  });
+
+  it("writes immediately for new threads and room changes, and refreshes seenAt only after the refresh interval", async () => {
+    const DAY_MS = SEAT_REFRESH_INTERVAL_MS;
+    let clock = 5_000_000;
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: memberOf(DEV, "m-1", { role: "排版员", title: "现任一" }) },
+        { thread: { id: "plain-1", title: "普通会话" } },
+      ],
+      section: [
+        { ...DEV, count: "1" },
+        { ...LAB, count: "1" },
+      ],
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const seatWrites = () => setItem.mock.calls.filter(([key]) => key === SEATS_KEY).length;
+    const saved = () =>
+      JSON.parse(localStorage.getItem(SEATS_KEY) ?? "{}") as Record<
+        string,
+        { roomId: string; seenAt: number }
+      >;
+
+    webApi({ groups: { now: () => clock } });
+    await settle();
+    expect(seatWrites()).toBe(1);
+    expect(saved()["m-1"]).toEqual({ roomId: DEV.id, seenAt: 5_000_000 });
+
+    // Within the refresh interval (e.g. +1 hour), unchanged membership does not write or bump seenAt.
+    clock += 3_600_000;
+    const statusCell = must(page.rowOf("plain-1").querySelector(".time"), "plain status");
+    statusCell.setAttribute("data-session-status", "ongoing");
+    await settle();
+    expect(seatWrites()).toBe(1);
+    expect(saved()["m-1"]?.seenAt).toBe(5_000_000);
+
+    // Adding a new member writes immediately while keeping m-1's seenAt unchanged.
+    clock += 1000;
+    const added = threadBranch(memberOf(DEV, "m-2", { role: "配色员", title: "新成员" }));
+    page.list.append(added);
+    await settle();
+    expect(seatWrites()).toBe(2);
+    expect(saved()["m-2"]).toEqual({ roomId: DEV.id, seenAt: clock });
+    expect(saved()["m-1"]?.seenAt).toBe(5_000_000);
+
+    // Moving m-2 to another group writes immediately with the new roomId and timestamp.
+    clock += 1000;
+    const prefix = must(added.querySelector("[data-group-prefix]"), "m-2 prefix");
+    prefix.setAttribute("data-group-room-id", LAB.id);
+    prefix.setAttribute("title", LAB.name);
+    await settle();
+    expect(seatWrites()).toBe(3);
+    expect(saved()["m-2"]).toEqual({ roomId: LAB.id, seenAt: clock });
+
+    // Once past the refresh interval (1 day), seenAt refreshes and persists.
+    clock = 5_000_000 + DAY_MS;
+    statusCell.removeAttribute("data-session-status");
+    await settle();
+    expect(seatWrites()).toBe(4);
+    expect(saved()["m-1"]?.seenAt).toBe(5_000_000 + DAY_MS);
   });
 });

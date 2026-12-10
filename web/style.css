@@ -172,18 +172,18 @@
 }
 
 /*
- * The older Threads stand behind the newest one: the titles of their own rows take Web's tertiary
- * label color and their agent icons fade to 0.45, so the Thread in use reads first, on a dark
- * theme too. A row without an agent icon, as a Role Thread's, fades what handoff-web.ts marks in
- * its place (data-cxh-icon): the first of its icon button, Role avatar, group prefix or Role label
- * that shows. Not while one is running, waiting for the user, unread or open, as Web marks a row it
- * shows and as the extension marks a row it draws, and not under the pointer or keyboard focus on
- * its row, whose summary line is part of it. The state's mark and the time keep their look, and so
- * do the rows of an older Thread's tree. The rules weigh no more than one attribute, so Web's
- * fainter look of an archived row stays.
+ * The older Threads of a handoff group, and a group chat's replaced former-seat Threads, stand
+ * behind active rows: the titles of their own rows take Web's tertiary label color and their agent
+ * icons fade to 0.45, so the Thread in use reads first, on a dark theme too. A row without an agent
+ * icon, as a Role Thread's, fades what the extension marks in its place (data-cxh-icon): the first
+ * of its icon button, Role avatar, group prefix or Role label that shows. Not while one is running,
+ * waiting for the user, unread or open, as Web marks a row it shows and as the extension marks a
+ * row it draws, and not under the pointer or keyboard focus on its row, whose summary line is part
+ * of it. The state's mark and the time keep their look, and so do the rows of an older Thread's
+ * tree. The rules weigh no more than one attribute, so Web's fainter look of an archived row stays.
  */
 :where(
-    [data-cxh-row-key][data-cxh-handed-off]:not(
+    [data-cxh-row-key]:is([data-cxh-handed-off], [data-cxh-former-seat]):not(
         :hover,
         :focus-within,
         [aria-current="page"],
@@ -200,7 +200,7 @@
 }
 
 :where(
-    [data-cxh-row-key][data-cxh-handed-off]:not(
+    [data-cxh-row-key]:is([data-cxh-handed-off], [data-cxh-former-seat]):not(
         :hover,
         :focus-within,
         [aria-current="page"],
@@ -248,6 +248,28 @@
 .cxh-group-fold {
   position: relative;
   min-width: 0;
+}
+
+/*
+ * Group chats in project folders and custom sections (group-web.ts). codexhost draws a group's row
+ * in Recent, Group chats and Pinned only, so a folder lists the group's members one by one. Where
+ * the extension draws a copy of the group's row, it stands in the branch of the list's first member
+ * (the container `.cxh-group-seat`), and that branch shows nothing else: the member's own row and
+ * its tree give way to it, and the member shows under the row as the others do. The copy is a row
+ * of Web's: it takes Web's own hover, selection and wallpaper surfaces, and the summary line in it
+ * is painted with it as one, as in Recent. Web's group row has no use for the indent Web gives a
+ * session row of a folder through the row's own padding, so the copy is set in the same way.
+ */
+[data-cx-ext-sidebar-thread-tree-group-host] > :not([data-cx-web-ext-mount]) {
+  display: none !important;
+}
+
+.cxh-group-seat {
+  min-width: 0;
+}
+
+.cxh-group-seat > [role="treeitem"][data-group-room-id] {
+  padding-inline-start: calc(8px + var(--dsh-workspace-indent, 0px));
 }
 
 [data-cx-ext-sidebar-thread-tree-group]
@@ -532,15 +554,144 @@
 }
 
 /*
- * When the last member's handoff is expanded, extend its single unbroken stem straight through its
- * own elbow down to the top of the last older copy's 8px elbow (--cxh-stem-end).
+ * When the last member's handoff is expanded (and no expanded former seats follow below it), extend
+ * its single unbroken stem straight through its own elbow down to the top of the last older copy's
+ * 8px elbow (--cxh-stem-end).
  */
-.cxh-group-member:last-child:has(> .cxh-handoff[data-cxh-guides] > [data-cxh-sibling="older"])::before {
+.cxh-group-members:not([data-followed="true"])
+  > .cxh-group-member:last-child:has(> .cxh-handoff[data-cxh-guides] > [data-cxh-sibling="older"])::before {
   bottom: calc(100% - var(--cxh-stem-end, 16px));
   mask:
     linear-gradient(transparent var(--cxh-stem-start, 0px), black 0) 0 0 / 1px 100% no-repeat,
     url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
       0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+/* When expanded former seats follow below `.cxh-group-members`, run the stem straight down into them. */
+.cxh-group-members[data-followed="true"] > .cxh-group-member:last-child::before {
+  bottom: 0;
+  mask:
+    linear-gradient(transparent var(--cxh-stem-start, 0px), black 0) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+/*
+ * Replaced former seats of a group chat (group-web.ts): tucked under an expanded group's members
+ * behind a summary line in the look of `.cxh-handoff-summary`, starting under the members' Role
+ * badge or title (--cxh-former-title-x). While collapsed, the group guide ends at the last active
+ * member; once expanded, the vertical stem runs continuously beside the summary line into each
+ * former seat's elbow and ends at the last one.
+ */
+.cxh-group-former {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cxh-group-former-fold {
+  position: relative;
+  min-width: 0;
+}
+
+.cxh-group-former[data-expanded="true"] > .cxh-group-former-fold::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--cxh-group-axis, 14.5px);
+  top: 0;
+  bottom: -2px;
+  width: 1px;
+  pointer-events: none;
+  z-index: 1;
+  background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+}
+
+.cxh-group-former-summary {
+  appearance: none;
+  display: block;
+  box-sizing: border-box;
+  width: calc(100% - var(--cxh-former-title-x, 30px) + 8px);
+  min-width: 0;
+  margin: 0;
+  margin-inline-start: calc(var(--cxh-former-title-x, 30px) - 8px);
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cxh-group-former[data-expanded="false"] .cxh-group-former-summary {
+  margin-bottom: 2px;
+}
+
+.cxh-group-former-summary [data-cxh-activity="running"] {
+  color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-business-primary, #0285ff),
+    var(--dsw-alias-state-success-primary, #00a240)
+  );
+}
+
+.cxh-group-former-summary [data-cxh-activity="pending"] {
+  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #e25507));
+}
+
+.cxh-group-former-summary [data-cxh-activity="unread"] {
+  color: var(--dsw-alias-state-business-primary, #0285ff);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cxh-group-former-summary:hover {
+    background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 4%, transparent);
+  }
+}
+
+.cxh-group-former-summary:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, Highlight));
+  outline-offset: -2px;
+}
+
+.cxh-group-former-row {
+  position: relative;
+  min-width: 0;
+}
+
+.cxh-group-former-row[data-indent="pad"] {
+  padding-inline-start: 24px;
+}
+
+.cxh-group-former-row::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--cxh-group-axis, 14.5px);
+  top: 0;
+  bottom: -2px;
+  width: var(--cxh-elbow-w, 10px);
+  pointer-events: none;
+  z-index: 1;
+  background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  mask:
+    linear-gradient(black, black) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+.cxh-group-former-row:last-child::before {
+  bottom: calc(100% - var(--cxh-icon-cy, 16px));
+  mask:
+    linear-gradient(black, black) 0 0 / 1px calc(100% - 8px) no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 100% / 100% 8px no-repeat;
 }
 
 /*
@@ -990,13 +1141,15 @@
  * session-row stops (6% / 9% / 12% mixed with transparent) while leaving resting rows untouched
  * and excluding extension-mounted buttons (such as the group fold toggle) from the open-menu
  * check. Once codexhost ships the same rules, this block can be removed or kept because both sides
- * resolve to identical values.
+ * resolve to identical values. The extension's copy of a group's row in a project folder
+ * (data-cxh-group-row, whose Web row key is renamed) takes the same rules.
  */
 body[data-codexhost-wallpaper]
   [role="treeitem"]:is(
     [data-row-key^="recent-group:"],
     [data-row-key^="group:"],
-    [data-row-key^="pinned-group:"]
+    [data-row-key^="pinned-group:"],
+    [data-cxh-group-row]
   ):is(
     :focus-visible,
     :has(:focus-visible),
@@ -1009,7 +1162,8 @@ body[data-codexhost-wallpaper]
   [role="treeitem"]:is(
     [data-row-key^="recent-group:"],
     [data-row-key^="group:"],
-    [data-row-key^="pinned-group:"]
+    [data-row-key^="pinned-group:"],
+    [data-cxh-group-row]
   )[aria-selected="true"] {
   --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
 }
@@ -1018,7 +1172,8 @@ body[data-codexhost-wallpaper]
   [role="treeitem"]:is(
     [data-row-key^="recent-group:"],
     [data-row-key^="group:"],
-    [data-row-key^="pinned-group:"]
+    [data-row-key^="pinned-group:"],
+    [data-cxh-group-row]
   )[aria-selected="true"]:is(
     :focus-visible,
     :has(:focus-visible),
@@ -1032,7 +1187,8 @@ body[data-codexhost-wallpaper]
     [role="treeitem"]:is(
       [data-row-key^="recent-group:"],
       [data-row-key^="group:"],
-      [data-row-key^="pinned-group:"]
+      [data-row-key^="pinned-group:"],
+      [data-cxh-group-row]
     ):hover {
     --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
   }
@@ -1041,7 +1197,8 @@ body[data-codexhost-wallpaper]
     [role="treeitem"]:is(
       [data-row-key^="recent-group:"],
       [data-row-key^="group:"],
-      [data-row-key^="pinned-group:"]
+      [data-row-key^="pinned-group:"],
+      [data-cxh-group-row]
     )[aria-selected="true"]:hover {
     --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent);
   }
@@ -1060,7 +1217,8 @@ body[data-codexhost-wallpaper]
   [role="treeitem"]:is(
     [data-row-key^="recent-group:"],
     [data-row-key^="group:"],
-    [data-row-key^="pinned-group:"]
+    [data-row-key^="pinned-group:"],
+    [data-cxh-group-row]
   ) {
   --dsh-group-avatar-ring: var(--dsw-alias-border-l2);
 }

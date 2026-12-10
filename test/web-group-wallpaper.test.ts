@@ -103,6 +103,8 @@ function makeRow(options: {
   menuOpen?: boolean;
   foldExpanded?: boolean;
   group?: boolean;
+  /** The extension's copy of Web's row, drawn in a project folder: Web's row key is renamed. */
+  copy?: boolean;
 }): HTMLElement {
   const {
     rowKey,
@@ -110,11 +112,15 @@ function makeRow(options: {
     menuOpen = false,
     foldExpanded = false,
     group = true,
+    copy = false,
   } = options;
   const row = document.createElement("div");
   row.setAttribute("role", "treeitem");
   row.setAttribute("tabindex", "-1");
-  row.setAttribute("data-row-key", rowKey);
+  if (copy) {
+    row.setAttribute("data-cxh-row-key", rowKey);
+    row.setAttribute("data-cxh-group-row", "");
+  } else row.setAttribute("data-row-key", rowKey);
   if (group) row.setAttribute("data-group-room-id", "room-1");
   row.setAttribute("aria-selected", String(selected));
   row.className = [
@@ -375,6 +381,39 @@ describe("group row wallpaper surface rules in web.css", () => {
       expect(ringOf(selectedMenu), `${prefix} selected + menu open`).toBe(
         "var(--dsw-alias-border-l2)",
       );
+    }
+  });
+
+  it("paints the extension's copy of a group's row in a project folder as Web paints its own rows", () => {
+    useStyles(true);
+    document.body.setAttribute("data-codexhost-wallpaper", "");
+
+    for (const prefix of ["recent-group:", "group:", "pinned-group:"]) {
+      const rest = makeRow({ rowKey: `${prefix}r1`, copy: true });
+      expect(surfaceOf(rest), `${prefix} rest`).toBe("var(--dsw-specific-sidebar-fill)");
+      expect(ringOf(rest), `${prefix} ring`).toBe("var(--dsw-alias-border-l2)");
+
+      const selected = makeRow({ rowKey: `${prefix}r2`, selected: true, copy: true });
+      expect(surfaceOf(selected), `${prefix} selected`).toBe(mixTransparent(9));
+      pointAt(selected);
+      expect(surfaceOf(selected), `${prefix} selected + hover`).toBe(mixTransparent(12));
+      pointAt(document.body, "mouseout");
+
+      const hovered = makeRow({ rowKey: `${prefix}r3`, copy: true });
+      pointAt(hovered);
+      expect(surfaceOf(hovered), `${prefix} hover`).toBe(mixTransparent(6));
+      pointAt(document.body, "mouseout");
+
+      tabTo(hovered);
+      expect(surfaceOf(hovered), `${prefix} focus-visible`).toBe(mixTransparent(6));
+      const trigger = hovered.querySelector<HTMLElement>(".menuTrigger")!;
+      tabTo(trigger);
+      expect(surfaceOf(hovered), `${prefix} descendant focus-visible`).toBe(mixTransparent(6));
+      trigger.blur();
+      document.body.toggleAttribute("data-focus-moved");
+
+      const selectedMenu = makeRow({ rowKey: `${prefix}r4`, selected: true, menuOpen: true, copy: true });
+      expect(surfaceOf(selectedMenu), `${prefix} selected + menu open`).toBe(mixTransparent(12));
     }
   });
 

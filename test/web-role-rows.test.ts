@@ -6,6 +6,7 @@ import {
   HIDE_ROLE_AVATARS_MARK,
   hideRoleAvatarsOf,
 } from "../src/web/role-web.js";
+import { afterFrames as flushFrames } from "./after-frames.js";
 
 const MARK_ATTR = `data-cx-ext-sidebar-thread-tree-${HIDE_ROLE_AVATARS_MARK}`;
 
@@ -218,12 +219,6 @@ function makeFakeApi(
     ...(options.describe ? { harnesses: { describe: options.describe } } : {}),
   } as unknown as WebExtensionApi;
   return { api, controller, tracked };
-}
-
-async function flushFrames(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
-  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 function pointAt(target: Element, type: "mouseover" | "mouseout" = "mouseover"): void {
