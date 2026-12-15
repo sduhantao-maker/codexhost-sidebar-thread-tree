@@ -219,6 +219,8 @@ function createHarness(
       delegations?: Record<string, { createdAtMs: number }>;
       /** codexhost 0.29.0 and later: by target Thread. */
       handoffs?: Record<string, { sourceThreadId: string; createdAtMs: number }>;
+      /** codexhost with hand backs: by target Thread, the latest one. */
+      handoffReturns?: Record<string, { sourceThreadId: string; createdAtMs: number }>;
       nodes: Record<string, ThreadTreeNode>;
     }) {
       onTree?.(threadTreeSnapshotSchema.parse(tree));
@@ -1454,6 +1456,129 @@ describe("context handoffs on Desktop", () => {
     expect(members()).toEqual([
       ["claude", false, ["cxh-tree-row", "cxh-tree-handoff-fold"]],
       ["codex", true, ["cxh-tree-row"]],
+    ]);
+  });
+
+  /** A sidebar with a Pinned section above Recents, as Desktop lists them, each its own list. */
+  function pinnedAndRecents(): { pinned: HTMLElement; recents: HTMLElement } {
+    const scroll = document.createElement("div");
+    scroll.setAttribute("data-app-action-sidebar-scroll", "");
+    const section = (heading: string): HTMLElement => {
+      const element = document.createElement("section");
+      element.setAttribute("data-app-action-sidebar-section", "");
+      element.setAttribute("data-app-action-sidebar-section-heading", heading);
+      const list = document.createElement("div");
+      element.append(list);
+      scroll.append(element);
+      return list;
+    };
+    const pinned = section("Pinned");
+    const recents = section("Recents");
+    document.body.append(scroll);
+    return { pinned, recents };
+  }
+
+  it("shows the whole chain in Pinned where a pinned older Thread stands, the newest Thread first, and the pinned newest one with its line", async () => {
+    document.documentElement.lang = "zh-CN";
+    for (const pinnedId of ["codex", "claude"]) {
+      const harness = createHarness();
+      const { pinned, recents } = pinnedAndRecents();
+      const inPinned = makeListRow(pinned, pinnedId, `Plan ${pinnedId}`, {
+        agentIcon: pinnedId === "claude" ? "claude-code" : "codex",
+      });
+      const claude = makeListRow(recents, "claude", "Plan claude", { agentIcon: "claude-code" });
+      const codex = makeListRow(recents, "codex", "Plan codex", { agentIcon: "codex" });
+      harness.setRows([inPinned.row, claude.row, codex.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: {},
+        handoffs: HANDOFF,
+        nodes: {
+          claude: makeNode(CLAUDE, "idle", "Plan claude"),
+          codex: makeNode(CODEX, "idle", "Plan codex"),
+        },
+      });
+      await afterFrames();
+
+      // The group stands in Pinned too: its line folds the older Thread, the newest one first.
+      const group = must(
+        inPinned.item.querySelector<HTMLElement>(
+          pinnedId === "codex" ? `[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]` : "[data-codexhost-sidebar-tree-handoff]",
+        ),
+        `group in Pinned for ${pinnedId}`,
+      );
+      expect(foldIn(group, "codex").textContent).toBe("1 个已转接会话");
+      expect(inPinned.item.textContent).toContain("Plan claude");
+      // Recents holds it where the newest Thread stands.
+      expect(foldIn(claude.item, "codex").textContent).toBe("1 个已转接会话");
+      expect(codex.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+      harness.dispose();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("makes the Thread handed the progress back the head, the one that carried it folded under its line", async () => {
+    document.documentElement.lang = "zh-CN";
+    // codex handed its context to claude (5); claude handed its progress back to codex (9).
+    const handedBack = {
+      revision: 1,
+      truncated: false,
+      parents: {},
+      handoffs: HANDOFF,
+      handoffReturns: { codex: { sourceThreadId: "claude", createdAtMs: 9 } },
+      nodes: {
+        claude: makeNode(CLAUDE, "idle", "Plan claude"),
+        codex: makeNode(CODEX, "idle", "Plan codex"),
+      },
+    };
+
+    // codex's row first: it keeps its own row and the line folds claude under it.
+    const first = createHarness();
+    const list = sidebar();
+    const codexFirst = makeListRow(list, "codex", "Plan codex", { agentIcon: "codex" });
+    const claudeSecond = makeListRow(list, "claude", "Plan claude", { agentIcon: "claude-code" });
+    first.setRows([codexFirst.row, claudeSecond.row]);
+    first.setTree(handedBack);
+    await afterFrames();
+    const group = must(
+      codexFirst.item.querySelector<HTMLElement>("[data-codexhost-sidebar-tree-handoff]"),
+      "group under codex",
+    );
+    expect(claudeSecond.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    // The chain is named by where it started, as before the hand back; claude is the folded one.
+    expect(foldIn(group, "codex").textContent).toBe("1 个已转接会话");
+    foldIn(group, "codex").click();
+    expect(drawnIn(group)).toEqual(["claude"]);
+    first.dispose();
+    document.body.replaceChildren();
+
+    // claude's row first, as the older one now: the whole group is drawn there, codex first.
+    const second = createHarness();
+    const other = sidebar();
+    const claudeFirst = makeListRow(other, "claude", "Plan claude", { agentIcon: "claude-code" });
+    const codexSecond = makeListRow(other, "codex", "Plan codex", { agentIcon: "codex" });
+    second.setRows([claudeFirst.row, codexSecond.row]);
+    second.setTree(handedBack);
+    await afterFrames();
+    expect(claudeFirst.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
+    expect(codexSecond.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    const drawn = must(
+      claudeFirst.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`),
+      "drawn group",
+    );
+    const members = () =>
+      [...drawn.querySelectorAll<HTMLElement>(":scope > .cxh-tree-branch")].map((branch) => [
+        branch
+          .querySelector(`:scope > [${SIDEBAR_TREE_NODE_ATTRIBUTE}]`)
+          ?.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE),
+        branch.hasAttribute("data-handed-off"),
+      ]);
+    expect(members()).toEqual([["codex", false]]);
+    foldIn(drawn, "codex").click();
+    expect(members()).toEqual([
+      ["codex", false],
+      ["claude", true],
     ]);
   });
 

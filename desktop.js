@@ -154,19 +154,30 @@
   function compareIds2(left, right) {
     return left < right ? -1 : left > right ? 1 : 0;
   }
-  function hostLinksOfTree(tree) {
-    const handoffs = tree?.handoffs;
-    if (!tree || !isRecord(handoffs)) return [];
+  function pairKey(target, source) {
+    return `${target}\0${source}`;
+  }
+  function recordedLinks(edges, kind) {
+    if (!isRecord(edges)) return [];
     const links = [];
-    for (const target of Object.keys(handoffs).sort()) {
-      const entry = handoffs[target];
+    for (const target of Object.keys(edges).sort()) {
+      const entry = edges[target];
       if (!nonEmpty(target, 256) || !isRecord(entry)) continue;
       const source = nonEmpty(entry.sourceThreadId, 256);
       if (!source || source === target) continue;
       const at = entry.createdAtMs;
-      links.push({ target, source, at: typeof at === "number" && Number.isFinite(at) ? at : 0 });
+      links.push({
+        target,
+        source,
+        at: typeof at === "number" && Number.isFinite(at) ? at : 0,
+        ...kind ? { kind } : {}
+      });
     }
     return links;
+  }
+  function hostLinksOfTree(tree) {
+    if (!tree) return [];
+    return [...recordedLinks(tree.handoffs), ...recordedLinks(tree.handoffReturns, "return")];
   }
   function infoOfNode(node) {
     const info = {};
@@ -204,15 +215,6 @@
     const node = nodes[threadId];
     return isRecord(node) && node.archived === true;
   }
-  function reaches(sourceOf, start, goal) {
-    const seen = /* @__PURE__ */ new Set();
-    for (let current = start; current !== void 0; current = sourceOf.get(current)) {
-      if (current === goal) return true;
-      if (seen.has(current)) return false;
-      seen.add(current);
-    }
-    return false;
-  }
   function externalSnapshotsOf(external) {
     if (!external) return [];
     const list = Symbol.iterator in external ? Array.from(external) : [external];
@@ -227,12 +229,12 @@
   }
   function mergeHandoffs(tree, external) {
     const hostTargets = /* @__PURE__ */ new Set();
-    const sourceOf = /* @__PURE__ */ new Map();
+    const hostReturns = /* @__PURE__ */ new Set();
     const links = [];
     for (const link of hostLinksOfTree(tree)) {
-      hostTargets.add(link.target);
+      if (link.kind === void 0) hostTargets.add(link.target);
       if (!sameLevel(tree, link.target, link.source)) continue;
-      sourceOf.set(link.target, link.source);
+      if (link.kind === "return") hostReturns.add(pairKey(link.target, link.source));
       links.push(link);
     }
     const snapshots = externalSnapshotsOf(external);
@@ -275,18 +277,18 @@
       );
       for (const { link, provider, sourceEndpoint, targetEndpoint } of ordered) {
         const { target, source, createdAtMs } = link;
-        if (hostTargets.has(target)) continue;
+        if (hostTargets.has(target) || hostReturns.has(pairKey(target, source))) continue;
         if (!sameLevel(tree, target, source)) continue;
         if (isArchivedInTree(tree, target) || isArchivedInTree(tree, source)) continue;
-        if (reaches(sourceOf, source, target)) continue;
-        sourceOf.set(target, source);
         links.push({ target, source, at: createdAtMs });
         recordEndpoint(source, sourceEndpoint, createdAtMs, provider);
         recordEndpoint(target, targetEndpoint, createdAtMs, provider);
       }
     }
     if (links.length === 0) return EMPTY_MERGED_HANDOFFS;
-    links.sort((left, right) => compareIds2(left.target, right.target));
+    links.sort(
+      (left, right) => compareIds2(left.target, right.target) || Number(left.kind === "return") - Number(right.kind === "return") || compareIds2(left.source, right.source)
+    );
     const threadEntries = [];
     const statusEntries = [];
     const corroborated = [];
@@ -329,6 +331,7 @@
     for (const { target, source } of links) members.add(target).add(source);
     return members;
   }
+  var chainOrigins = /* @__PURE__ */ new WeakMap();
   function handoffChains(links, include, scopeOf) {
     const parent = /* @__PURE__ */ new Map();
     const find = (id) => {
@@ -342,15 +345,20 @@
       }
       return root;
     };
-    const arrival = /* @__PURE__ */ new Map();
-    for (const { target, source, at } of links) {
+    const received = /* @__PURE__ */ new Map();
+    const handed = /* @__PURE__ */ new Set();
+    for (const { target, source, at, kind } of links) {
       if (scopeOf && scopeOf(target) !== scopeOf(source)) continue;
       if (!parent.has(target)) parent.set(target, target);
       if (!parent.has(source)) parent.set(source, source);
       const a = find(target);
       const b = find(source);
       if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
-      arrival.set(target, Math.max(arrival.get(target) ?? Number.NEGATIVE_INFINITY, at));
+      const back = kind === "return";
+      if (!back) handed.add(target);
+      const current = received.get(target);
+      if (!current || at > current.at || at === current.at && back && !current.back)
+        received.set(target, { at, back });
     }
     const groups = /* @__PURE__ */ new Map();
     for (const id of parent.keys()) {
@@ -360,18 +368,31 @@
       if (!members) groups.set(root, members = []);
       members.push(id);
     }
+    const receivedAt = (threadId) => received.get(threadId)?.at ?? Number.NEGATIVE_INFINITY;
+    const gotBack = (threadId) => received.get(threadId)?.back === true;
     const chains = [];
     for (const members of groups.values()) {
       if (members.length < 2) continue;
       members.sort(
-        (left, right) => (arrival.get(right) ?? Number.NEGATIVE_INFINITY) - (arrival.get(left) ?? Number.NEGATIVE_INFINITY) || (left < right ? -1 : left > right ? 1 : 0)
+        (left, right) => (
+          // Newest first; a Thread that never received context sorts last.
+          (receivedAt(left) < receivedAt(right) ? 1 : receivedAt(left) > receivedAt(right) ? -1 : 0) || Number(gotBack(right)) - Number(gotBack(left)) || compareIds2(left, right)
+        )
       );
-      chains.push(members.slice(0, MAX_HANDOFF_CHAIN));
+      const chain = members.slice(0, MAX_HANDOFF_CHAIN);
+      let started;
+      for (let index = chain.length - 1; index >= 0 && started === void 0; index -= 1) {
+        const threadId = chain[index];
+        if (threadId !== void 0 && !handed.has(threadId)) started = threadId;
+      }
+      if (started !== void 0 && started !== chain[chain.length - 1])
+        chainOrigins.set(chain, started);
+      chains.push(chain);
     }
-    return chains;
+    return chains.sort((left, right) => compareIds2(left[0] ?? "", right[0] ?? ""));
   }
   function handoffChainKey(chain) {
-    return chain[chain.length - 1] ?? "";
+    return chainOrigins.get(chain) ?? chain[chain.length - 1] ?? "";
   }
   var HANDED_OFF_SEPARATOR = " \xB7 ";
   function handedOffCount(count, chinese) {

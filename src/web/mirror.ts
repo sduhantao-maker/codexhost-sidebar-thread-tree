@@ -70,6 +70,17 @@ export function counterpart(copy: Element | null, native: Element, target: Eleme
   return path ? follow(native, path) : null;
 }
 
+/**
+ * The element itself when it is an HTML element, else the nearest HTML element around it. A glyph
+ * in one of Web's buttons is an svg, which cannot be clicked: a press on it goes to its button.
+ */
+function clickable(view: View, element: Element | null): HTMLElement | null {
+  for (let current = element; current; current = current.parentElement) {
+    if (current instanceof view.HTMLElement) return current;
+  }
+  return null;
+}
+
 /** Opens Web's own menu of a row at a point, as a secondary press on that row does. */
 export function openMenuAt(view: View, row: Element, x: number, y: number): void {
   row.dispatchEvent(
@@ -86,7 +97,9 @@ export function openMenuAt(view: View, row: Element, x: number, y: number): void
 
 /**
  * Hands a press inside `copy` (within `scope`) to Web's `native`: a press on a menu button opens
- * Web's menu of that row under the button; any other press clicks the same element of Web's row.
+ * Web's menu of that row under the button; any other press clicks the same element of Web's row,
+ * or its button when that is the glyph inside it: a press lands there, on Web's pin and archive
+ * buttons too, as often as on the button's own box.
  */
 export function forwardPress(
   view: View,
@@ -102,8 +115,7 @@ export function forwardPress(
     if (row) openMenuAt(view, row, rect.left, rect.bottom);
     return;
   }
-  const element = counterpart(copy, native, target);
-  if (element instanceof view.HTMLElement) element.click();
+  clickable(view, counterpart(copy, native, target))?.click();
 }
 
 /** Hands a secondary press inside `copy` to the row of Web's `native` at the same place. */

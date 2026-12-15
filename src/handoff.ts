@@ -5,7 +5,12 @@
  * old one. codexhost 0.29.0 and later report those links in the Thread tree that both surfaces
  * already watch (`api.threads.watchTree`), with both Threads of every link among the tree's
  * nodes. Here they become chains of Threads that the sidebar keeps next to each other, at their
- * own level, the older ones folded under a line below the newest one.
+ * own level, the older ones folded under a line below the head of the chain.
+ *
+ * The Thread that carries the work can also hand its progress back to an earlier Thread of the
+ * chain (`handoffReturns` of the Thread tree), which then takes over again. A chain is the set of
+ * Threads its links join, whichever way they point; its head is the Thread that received context
+ * most recently, by a handoff or a hand back, so a link that points back is no cycle to skip.
  */
 import type { ThreadTreeSnapshot, ThreadTreeStatus } from "@codexhost/shared-contracts";
 import {
@@ -25,6 +30,11 @@ export interface HandoffLink {
   source: string;
   /** When the handoff happened, in ms since the epoch; 0 when unknown. */
   at: number;
+  /**
+   * Set on a hand back: `source` handed its progress back to `target`, an earlier Thread of the
+   * chain, which received context again and became its main Thread. A handoff has none.
+   */
+  kind?: "return";
 }
 
 /** What the Thread tree says of a Thread of a handoff, for a row drawn for it. */
@@ -82,19 +92,37 @@ function compareIds(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function hostLinksOfTree(tree: ThreadTreeSnapshot | undefined): HandoffLink[] {
-  const handoffs: unknown = tree?.handoffs;
-  if (!tree || !isRecord(handoffs)) return [];
+function pairKey(target: string, source: string): string {
+  return `${target}\u0000${source}`;
+}
+
+/** The links of one record of the Thread tree, by target, in a fixed order. */
+function recordedLinks(edges: unknown, kind?: "return"): HandoffLink[] {
+  if (!isRecord(edges)) return [];
   const links: HandoffLink[] = [];
-  for (const target of Object.keys(handoffs).sort()) {
-    const entry = handoffs[target];
+  for (const target of Object.keys(edges).sort()) {
+    const entry = edges[target];
     if (!nonEmpty(target, 256) || !isRecord(entry)) continue;
     const source = nonEmpty(entry.sourceThreadId, 256);
     if (!source || source === target) continue;
     const at = entry.createdAtMs;
-    links.push({ target, source, at: typeof at === "number" && Number.isFinite(at) ? at : 0 });
+    links.push({
+      target,
+      source,
+      at: typeof at === "number" && Number.isFinite(at) ? at : 0,
+      ...(kind ? { kind } : {}),
+    });
   }
   return links;
+}
+
+/**
+ * The handoffs of a Thread tree, then its hand backs (codexhost with `handoffReturns`; an older
+ * codexhost has none).
+ */
+function hostLinksOfTree(tree: ThreadTreeSnapshot | undefined): HandoffLink[] {
+  if (!tree) return [];
+  return [...recordedLinks(tree.handoffs), ...recordedLinks(tree.handoffReturns, "return")];
 }
 
 function infoOfNode(node: Record<string, unknown>): HandoffThreadInfo {
@@ -141,21 +169,6 @@ function isArchivedInTree(tree: ThreadTreeSnapshot | undefined, threadId: string
   if (!isRecord(nodes) || !Object.hasOwn(nodes, threadId)) return false;
   const node = nodes[threadId];
   return isRecord(node) && node.archived === true;
-}
-
-/** Whether walking `sourceOf` from `start` reaches `goal` (safe if `sourceOf` already loops). */
-function reaches(sourceOf: ReadonlyMap<string, string>, start: string, goal: string): boolean {
-  const seen = new Set<string>();
-  for (
-    let current: string | undefined = start;
-    current !== undefined;
-    current = sourceOf.get(current)
-  ) {
-    if (current === goal) return true;
-    if (seen.has(current)) return false;
-    seen.add(current);
-  }
-  return false;
 }
 
 /**
@@ -214,31 +227,34 @@ function preferEndpoint(
 }
 
 /**
- * Merges host handoffs from `tree` with validated external handoff snapshots from one or more
- * providers.
+ * Merges host handoffs and hand backs from `tree` with validated external handoff snapshots from
+ * one or more providers.
  *
  * Only links between two Threads at the same level are kept, from either source: two top-level
  * Threads, or two children of one parent in `tree.parents`. A link between a child and a top-level
- * Thread, or between children of two parents, is omitted. Host links win on the same `target`,
+ * Thread, or between children of two parents, is omitted. Host handoffs win on the same `target`,
  * even one that is omitted. When multiple providers report the same `target`, the newer
  * `createdAtMs` wins (breaking ties by lexicographically smaller `source`, then smaller
- * `provider`). External links may connect Threads absent from `tree.nodes`, are omitted when
- * either end is explicitly marked `archived` in `tree.nodes`, and are skipped when adding them
- * would form a cycle. Endpoint metadata and status use host `tree.nodes` when present and fall
- * back to external endpoints for absent Threads.
+ * `provider`). External links may connect Threads absent from `tree.nodes`, and are omitted when
+ * either end is explicitly marked `archived` in `tree.nodes`, or when the host already records the
+ * same pair as a hand back. A link that points back to an earlier Thread of its chain is no cycle
+ * to skip: the chain is the set of Threads its links join, and the Thread that received context
+ * last heads it (`handoffChains`). Endpoint metadata and status use host `tree.nodes` when present
+ * and fall back to external endpoints for absent Threads.
  */
 export function mergeHandoffs(
   tree: ThreadTreeSnapshot | undefined,
   external?: ThreadLinksV1 | Iterable<ThreadLinksV1>,
 ): MergedHandoffSnapshot {
   const hostTargets = new Set<string>();
-  const sourceOf = new Map<string, string>();
+  /** The hand backs codexhost records, by `target` and `source`: another extension's copy is not one more. */
+  const hostReturns = new Set<string>();
   const links: HandoffLink[] = [];
   for (const link of hostLinksOfTree(tree)) {
     // codexhost's own record of where a Thread's context came from stands, shown or not.
-    hostTargets.add(link.target);
+    if (link.kind === undefined) hostTargets.add(link.target);
     if (!sameLevel(tree, link.target, link.source)) continue;
-    sourceOf.set(link.target, link.source);
+    if (link.kind === "return") hostReturns.add(pairKey(link.target, link.source));
     links.push(link);
   }
 
@@ -298,11 +314,9 @@ export function mergeHandoffs(
     );
     for (const { link, provider, sourceEndpoint, targetEndpoint } of ordered) {
       const { target, source, createdAtMs } = link;
-      if (hostTargets.has(target)) continue;
+      if (hostTargets.has(target) || hostReturns.has(pairKey(target, source))) continue;
       if (!sameLevel(tree, target, source)) continue;
       if (isArchivedInTree(tree, target) || isArchivedInTree(tree, source)) continue;
-      if (reaches(sourceOf, source, target)) continue;
-      sourceOf.set(target, source);
       links.push({ target, source, at: createdAtMs });
       recordEndpoint(source, sourceEndpoint, createdAtMs, provider);
       recordEndpoint(target, targetEndpoint, createdAtMs, provider);
@@ -310,7 +324,13 @@ export function mergeHandoffs(
   }
 
   if (links.length === 0) return EMPTY_MERGED_HANDOFFS;
-  links.sort((left, right) => compareIds(left.target, right.target));
+  // A Thread can have a handoff and a hand back: the handoff first, so the order is fixed.
+  links.sort(
+    (left, right) =>
+      compareIds(left.target, right.target) ||
+      Number(left.kind === "return") - Number(right.kind === "return") ||
+      compareIds(left.source, right.source),
+  );
 
   const threadEntries: [string, HandoffThreadInfo][] = [];
   const statusEntries: [string, ThreadTreeStatus][] = [];
@@ -363,10 +383,21 @@ export function handoffMembers(links: readonly HandoffLink[]): Set<string> {
 }
 
 /**
- * Chains of Threads joined by handoffs, each in display order: the Thread that received context
- * most recently first, the Thread the chain started from last. A chain stays joined through
- * Threads `include` leaves out, such as an archived Thread between two shown ones. Chains of
- * fewer than two included Threads are left out.
+ * The name `handoffChains` gave a chain that it does not take from the last Thread of the chain
+ * (`handoffChainKey`), by the array it returned.
+ */
+const chainOrigins = new WeakMap<readonly string[], string>();
+
+/**
+ * Chains of Threads joined by handoffs and hand backs, each in display order: the head first, the
+ * Thread that received context most recently, by a handoff or a hand back; the others after it, by
+ * when each last received context, a Thread that never did (where the chain started) last. A tie
+ * goes to the hand back, which cannot come before the handoff it returns, then to the smaller
+ * Thread ID, so the same links make the same chain whatever order they come in. A chain stays
+ * joined through Threads `include` leaves out, such as an archived Thread between two shown ones,
+ * and a link that points back, as a hand back does, joins no differently from one that points on.
+ * Chains of fewer than two included Threads are left out, and the others are listed by the ID of
+ * their heads.
  *
  * With `scopeOf`, chains are made within each scope, from the links whose ends share it, such as
  * the top level (`undefined`) and the children of each parent: two siblings are never joined
@@ -390,15 +421,22 @@ export function handoffChains(
     }
     return root;
   };
-  const arrival = new Map<string, number>();
-  for (const { target, source, at } of links) {
+  /** When each Thread last received context, and whether that was a hand back. */
+  const received = new Map<string, { at: number; back: boolean }>();
+  /** The Threads that received context by a handoff. */
+  const handed = new Set<string>();
+  for (const { target, source, at, kind } of links) {
     if (scopeOf && scopeOf(target) !== scopeOf(source)) continue;
     if (!parent.has(target)) parent.set(target, target);
     if (!parent.has(source)) parent.set(source, source);
     const a = find(target);
     const b = find(source);
     if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
-    arrival.set(target, Math.max(arrival.get(target) ?? Number.NEGATIVE_INFINITY, at));
+    const back = kind === "return";
+    if (!back) handed.add(target);
+    const current = received.get(target);
+    if (!current || at > current.at || (at === current.at && back && !current.back))
+      received.set(target, { at, back });
   }
   const groups = new Map<string, string[]>();
   for (const id of parent.keys()) {
@@ -408,24 +446,47 @@ export function handoffChains(
     if (!members) groups.set(root, (members = []));
     members.push(id);
   }
+  const receivedAt = (threadId: string): number =>
+    received.get(threadId)?.at ?? Number.NEGATIVE_INFINITY;
+  const gotBack = (threadId: string): boolean => received.get(threadId)?.back === true;
   const chains: string[][] = [];
   for (const members of groups.values()) {
     if (members.length < 2) continue;
-    // A Thread that never received context (where the chain started) sorts last.
     members.sort(
       (left, right) =>
-        (arrival.get(right) ?? Number.NEGATIVE_INFINITY) -
-          (arrival.get(left) ?? Number.NEGATIVE_INFINITY) ||
-        (left < right ? -1 : left > right ? 1 : 0),
+        // Newest first; a Thread that never received context sorts last.
+        (receivedAt(left) < receivedAt(right) ? 1 : receivedAt(left) > receivedAt(right) ? -1 : 0) ||
+        Number(gotBack(right)) - Number(gotBack(left)) ||
+        compareIds(left, right),
     );
-    chains.push(members.slice(0, MAX_HANDOFF_CHAIN));
+    const chain = members.slice(0, MAX_HANDOFF_CHAIN);
+    // The chain is named by where it started: the last Thread that never received context by a
+    // handoff. That is its last Thread, unless a hand back made one that received context later.
+    let started: string | undefined;
+    for (let index = chain.length - 1; index >= 0 && started === undefined; index -= 1) {
+      const threadId = chain[index];
+      if (threadId !== undefined && !handed.has(threadId)) started = threadId;
+    }
+    if (started !== undefined && started !== chain[chain.length - 1])
+      chainOrigins.set(chain, started);
+    chains.push(chain);
   }
-  return chains;
+  // The chains themselves come in one order too, by their heads, whatever order the links had.
+  return chains.sort((left, right) => compareIds(left[0] ?? "", right[0] ?? ""));
 }
 
 /** Stable key for a handoff chain: the Thread where the chain started. */
 export function handoffChainKey(chain: readonly string[]): string {
-  return chain[chain.length - 1] ?? "";
+  return chainOrigins.get(chain) ?? chain[chain.length - 1] ?? "";
+}
+
+/**
+ * The key of `chain` for a view that shows only `kept` of its Threads, in the same order: the
+ * chain's own key while the view shows that Thread, else the last Thread it shows.
+ */
+export function handoffChainKeyAmong(chain: readonly string[], kept: readonly string[]): string {
+  const key = handoffChainKey(chain);
+  return kept.includes(key) ? key : (kept[kept.length - 1] ?? "");
 }
 
 /** What the line under the newest Thread of a handoff chain counts of its older Threads. */
@@ -455,7 +516,7 @@ export interface HandedOffPart {
 /** Between the segments of the line, as between those of a summary line. */
 export const HANDED_OFF_SEPARATOR = " · ";
 
-function handedOffCount(count: number, chinese: boolean): string {
+export function handedOffCount(count: number, chinese: boolean): string {
   return chinese
     ? `${String(count)} 个已转接会话`
     : `${String(count)} handed-off session${count === 1 ? "" : "s"}`;

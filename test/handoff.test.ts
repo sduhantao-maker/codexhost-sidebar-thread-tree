@@ -7,6 +7,7 @@ import {
   handedOffLabel,
   handedOffParts,
   handoffChainKey,
+  handoffChainKeyAmong,
   handoffChains,
   handoffMembers,
   handoffsOfTree,
@@ -17,6 +18,13 @@ import {
 import { createEmptyThreadLinks, type ThreadLinksV1 } from "../src/thread-links.js";
 
 const link = (target: string, source: string, at: number): HandoffLink => ({ target, source, at });
+/** `source` handed its progress back to `target`, which became the main Thread again. */
+const back = (target: string, source: string, at: number): HandoffLink => ({
+  target,
+  source,
+  at,
+  kind: "return",
+});
 
 describe("handoff chains", () => {
   it("orders a chain from the Thread that received context most recently to where it started", () => {
@@ -365,7 +373,7 @@ describe("merging host and external handoffs", () => {
     expect(merged).toBe(EMPTY_MERGED_HANDOFFS);
   });
 
-  it("omits a sibling link from another extension when either end is archived, or it would close a cycle", () => {
+  it("omits a sibling link from another extension when either end is archived, and keeps one that points back", () => {
     const merged = mergeHandoffs(
       tree({
         ...FAMILY,
@@ -375,12 +383,17 @@ describe("merging host and external handoffs", () => {
       external(
         [
           { target: "a3", source: "a2", createdAtMs: 30 },
+          // a1 continues a2 again: it received context last, which makes it the head of the pair.
           { target: "a1", source: "a2", createdAtMs: 20 },
         ],
         ENDPOINTS,
       ),
     );
-    expect(merged.links).toEqual([{ target: "a2", source: "a1", at: 10 }]);
+    expect(merged.links).toEqual([
+      { target: "a1", source: "a2", at: 20 },
+      { target: "a2", source: "a1", at: 10 },
+    ]);
+    expect(handoffChains(merged.links, () => true)).toEqual([["a1", "a2"]]);
   });
 
   it("keeps codexhost's own record of a sibling over another extension's, even one it does not draw", () => {
@@ -404,7 +417,7 @@ describe("merging host and external handoffs", () => {
     expect(merged.links).toEqual([{ target: "a2", source: "a1", at: 10 }]);
   });
 
-  it("skips external links that would form a cycle, alone or with host links, while keeping branching links", () => {
+  it("keeps external links that point back, alone or with host links, as it keeps branching links", () => {
     const hostTree = tree({
       revision: 1,
       parents: {},
@@ -416,13 +429,12 @@ describe("merging host and external handoffs", () => {
       hostTree,
       external(
         [
-          // Would close a 2-cycle with host link h2 -> h1.
+          // Closes a 2-cycle with host link h2 -> h1: h1 received context last.
           { target: "h1", source: "h2", createdAtMs: 500 },
-          // External 3-cycle: c -> b (30) and b -> a (20) are newer, so a -> c (10) is skipped.
+          // An external 3-cycle: a received context last, from c.
           { target: "c", source: "b", createdAtMs: 30 },
           { target: "b", source: "a", createdAtMs: 20 },
           { target: "a", source: "c", createdAtMs: 10 },
-          // Branching from `a` is not a cycle and stays.
           { target: "d", source: "a", createdAtMs: 25 },
         ],
         {
@@ -436,10 +448,17 @@ describe("merging host and external handoffs", () => {
       ),
     );
     expect(merged.links).toEqual([
+      { target: "a", source: "c", at: 10 },
       { target: "b", source: "a", at: 20 },
       { target: "c", source: "b", at: 30 },
       { target: "d", source: "a", at: 25 },
+      { target: "h1", source: "h2", at: 500 },
       { target: "h2", source: "h1", at: 5 },
+    ]);
+    // Each chain is one set of Threads; the Thread that received context last heads it.
+    expect(handoffChains(merged.links, () => true)).toEqual([
+      ["c", "d", "b", "a"],
+      ["h1", "h2"],
     ]);
   });
 
@@ -685,5 +704,303 @@ describe("the line that folds a chain's older Threads", () => {
     expect(handedOffLabel("计划", { ...busy, expanded: true }, true)).toBe(
       "计划，5 个已转接会话，收起",
     );
+  });
+});
+
+describe("handoff chains with hand backs", () => {
+  /** Every order the links can arrive in. */
+  const orders = <T>(items: readonly T[]): T[][] =>
+    items.length <= 1
+      ? [[...items]]
+      : items.flatMap((item, index) =>
+          orders([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
+        );
+
+  it("makes the Thread that got the progress handed back the head again, with the one that carried it behind", () => {
+    // o handed its context to n (10); n handed its progress back to o (20).
+    expect(handoffChains([link("n", "o", 10), back("o", "n", 20)], () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("keeps the whole chain when the progress comes back round to where it started", () => {
+    const links = [link("n", "o", 10), link("n2", "n", 20), back("o", "n2", 30)];
+    expect(handoffChains(links, () => true)).toEqual([["o", "n2", "n"]]);
+  });
+
+  it("makes a Thread in the middle the head when the progress is handed back to it", () => {
+    const links = [link("n", "o", 10), link("n2", "n", 20), back("n", "n2", 30)];
+    // n received context last (30), n2 before (20), and o never did.
+    expect(handoffChains(links, () => true)).toEqual([["n", "n2", "o"]]);
+  });
+
+  it("orders branches by when each Thread last received context, a hand back included", () => {
+    const links = [link("n", "o", 10), link("m", "o", 15), back("o", "n", 20)];
+    expect(handoffChains(links, () => true)).toEqual([["o", "m", "n"]]);
+  });
+
+  it("goes by the latest time a Thread received context, whichever way it came", () => {
+    // n got context at 10 and again, as a hand back, at 40; n2 got it at 30.
+    const links = [link("n", "o", 10), link("n2", "o", 30), back("n", "n2", 40)];
+    expect(handoffChains(links, () => true)).toEqual([["n", "n2", "o"]]);
+  });
+
+  it("joins a chain through a hand back alone", () => {
+    expect(handoffChains([back("o", "n", 20)], () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("makes the same chain whatever order the links come in", () => {
+    const links = [
+      link("n", "o", 10),
+      link("n2", "n", 20),
+      back("o", "n2", 30),
+      link("m", "o", 20),
+      back("n", "m", 30),
+    ];
+    const expected = handoffChains(links, () => true);
+    expect(expected).toHaveLength(1);
+    for (const order of orders(links)) expect(handoffChains(order, () => true)).toEqual(expected);
+  });
+
+  it("breaks a tie in favor of the hand back, then by Thread ID", () => {
+    // The hand back cannot come before the handoff it returns, so o is the head.
+    expect(handoffChains([link("n", "o", 10), back("o", "n", 10)], () => true)).toEqual([["o", "n"]]);
+    expect(handoffChains([back("o", "n", 10), link("n", "o", 10)], () => true)).toEqual([["o", "n"]]);
+    // Two handoffs at once: the smaller Thread ID first, as before.
+    expect(handoffChains([link("c", "a", 10), link("b", "a", 10)], () => true)).toEqual([
+      ["b", "c", "a"],
+    ]);
+  });
+
+  it("names the chain by where it started, before and after the progress comes back to it", () => {
+    const [handed] = handoffChains([link("n", "o", 10)], () => true);
+    const [returned] = handoffChains([link("n", "o", 10), back("o", "n", 20)], () => true);
+    expect(handed).toEqual(["n", "o"]);
+    expect(returned).toEqual(["o", "n"]);
+    expect(handoffChainKey(handed ?? [])).toBe("o");
+    expect(handoffChainKey(returned ?? [])).toBe("o");
+    // A hand back to a Thread in the middle does not change it either.
+    const [middle] = handoffChains(
+      [link("n", "o", 10), link("n2", "n", 20), back("n", "n2", 30)],
+      () => true,
+    );
+    expect(handoffChainKey(middle ?? [])).toBe("o");
+  });
+
+  it("names a chain whose first Thread is left out by the Thread it shows last, as before", () => {
+    const [chain] = handoffChains(
+      [link("n", "o", 10), link("n2", "n", 20), back("o", "n2", 30)],
+      (id) => id !== "o",
+    );
+    expect(chain).toEqual(["n2", "n"]);
+    expect(handoffChainKey(chain ?? [])).toBe("n");
+  });
+
+  it("keeps the chain's own name for the Threads a view still shows of it", () => {
+    const [chain] = handoffChains([link("n", "o", 10), back("o", "n", 20)], () => true);
+    expect(chain).toEqual(["o", "n"]);
+    expect(handoffChainKeyAmong(chain ?? [], ["o", "n"])).toBe("o");
+    expect(handoffChainKeyAmong(chain ?? [], ["n"])).toBe("n");
+    expect(handoffChainKeyAmong(["b", "a"], ["b", "a"])).toBe("a");
+    expect(handoffChainKeyAmong(["c", "b", "a"], ["c", "b"])).toBe("b");
+  });
+
+  it("joins no Threads of different levels through a hand back", () => {
+    const scopeOf = (id: string) => (id.startsWith("a") ? "p1" : "top");
+    expect(handoffChains([back("a1", "t1", 20)], () => true, scopeOf)).toEqual([]);
+    expect(handoffChains([link("a2", "a1", 10), back("a1", "a2", 20)], () => true, scopeOf)).toEqual([
+      ["a1", "a2"],
+    ]);
+  });
+
+  it("makes the same chains from the same links, whatever order they come in, with times that tie", () => {
+    // A fixed seed: the same sets of links on every run.
+    let seed = 20_261_212;
+    const next = (bound: number): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((seed / 2_147_483_648) * bound);
+    };
+    const ids = ["a", "b", "c", "d", "e"];
+    for (let round = 0; round < 300; round += 1) {
+      const links: HandoffLink[] = Array.from({ length: 1 + next(6) }, () => {
+        const target = ids[next(ids.length)] ?? "a";
+        const source = ids[(ids.indexOf(target) + 1 + next(ids.length - 1)) % ids.length] ?? "b";
+        // Few distinct times, so that ties are common.
+        return next(2) === 0 ? link(target, source, next(4)) : back(target, source, next(4));
+      });
+      const expected = handoffChains(links, () => true);
+      for (let shuffle = 0; shuffle < 6; shuffle += 1) {
+        const order = [...links];
+        for (let index = order.length - 1; index > 0; index -= 1) {
+          const other = next(index + 1);
+          [order[index], order[other]] = [order[other] as HandoffLink, order[index] as HandoffLink];
+        }
+        const chains = handoffChains(order, () => true);
+        expect(chains).toEqual(expected);
+        expect(chains.map((chain) => handoffChainKey(chain))).toEqual(
+          expected.map((chain) => handoffChainKey(chain)),
+        );
+      }
+    }
+  });
+
+  it("stays joined through a Thread that is left out when a hand back closes the loop", () => {
+    const links = [link("n", "o", 10), link("n2", "n", 20), back("o", "n2", 30)];
+    expect(handoffChains(links, (id) => id !== "n")).toEqual([["o", "n2"]]);
+  });
+});
+
+describe("hand backs in the Thread tree", () => {
+  /** o handed its context to n (10); n handed its progress back to o (20). */
+  const HANDED_BACK = {
+    revision: 1,
+    parents: {},
+    handoffs: { n: { sourceThreadId: "o", createdAtMs: 10 } },
+    handoffReturns: { o: { sourceThreadId: "n", createdAtMs: 20 } },
+    nodes: {
+      o: node({ title: "Plan", updatedAtMs: 42 }),
+      n: node({ title: "Plan again", harnessId: "claude-code", status: "running" }),
+    },
+    truncated: false,
+  };
+
+  it("reads the hand backs after the handoffs, and what the tree says of the Threads of both", () => {
+    const snapshot = handoffsOfTree(tree(HANDED_BACK));
+    expect(snapshot.links).toEqual([
+      { target: "n", source: "o", at: 10 },
+      { target: "o", source: "n", at: 20, kind: "return" },
+    ]);
+    expect(snapshot.threads).toEqual({
+      n: { title: "Plan again", agent: "claude-code" },
+      o: { title: "Plan", agent: "codex", updatedAt: 42 },
+    });
+    expect(handoffChains(snapshot.links, () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("makes the Thread handed back to the head of the merged chain, with the statuses of both", () => {
+    const merged = mergeHandoffs(tree(HANDED_BACK));
+    expect(merged.links).toEqual([
+      { target: "n", source: "o", at: 10 },
+      { target: "o", source: "n", at: 20, kind: "return" },
+    ]);
+    expect(merged.statuses).toEqual({ n: "running", o: "idle" });
+    expect(handoffChains(merged.links, () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("is the same as before on a tree without hand backs, and on one with none", () => {
+    const { handoffReturns: _none, ...without } = HANDED_BACK;
+    void _none;
+    const before = handoffsOfTree(tree(without));
+    expect(before.links).toEqual([{ target: "n", source: "o", at: 10 }]);
+    expect(handoffsOfTree(tree({ ...without, handoffReturns: {} }))).toEqual(before);
+    expect(mergeHandoffs(tree({ ...without, handoffReturns: {} }))).toEqual(mergeHandoffs(tree(without)));
+  });
+
+  it("finds hand backs on their own, and skips malformed ones", () => {
+    const base = tree({ revision: 1, parents: {}, nodes: { o: node(), n: node() }, truncated: false });
+    const only = handoffsOfTree(
+      tree({
+        revision: 1,
+        parents: {},
+        handoffReturns: { o: { sourceThreadId: "n", createdAtMs: 20 } },
+        nodes: { o: node(), n: node() },
+        truncated: false,
+      }),
+    );
+    expect(only.links).toEqual([{ target: "o", source: "n", at: 20, kind: "return" }]);
+    const odd = {
+      ...base,
+      handoffReturns: {
+        o: { sourceThreadId: "o", createdAtMs: 1 },
+        n: "junk",
+        x: { sourceThreadId: 7 },
+        y: { sourceThreadId: "o", createdAtMs: Number.NaN },
+      },
+    } as unknown as ThreadTreeSnapshot;
+    expect(handoffsOfTree(odd).links).toEqual([{ target: "y", source: "o", at: 0, kind: "return" }]);
+  });
+
+  it("compares equal whatever order the tree lists its hand backs in", () => {
+    const nodes = { a: node(), b: node(), c: node() };
+    const make = (returns: Record<string, { sourceThreadId: string; createdAtMs: number }>) =>
+      handoffsOfTree(tree({ revision: 1, parents: {}, nodes, handoffReturns: returns, truncated: false }));
+    const first = make({
+      a: { sourceThreadId: "b", createdAtMs: 1 },
+      b: { sourceThreadId: "c", createdAtMs: 2 },
+    });
+    const second = make({
+      b: { sourceThreadId: "c", createdAtMs: 2 },
+      a: { sourceThreadId: "b", createdAtMs: 1 },
+    });
+    expect(sameHandoffs(first, second)).toBe(true);
+  });
+
+  it("keeps a link from another extension that points back instead of skipping it as a cycle", () => {
+    const hostTree = tree({
+      revision: 1,
+      parents: {},
+      handoffs: { n: { sourceThreadId: "o", createdAtMs: 10 } },
+      nodes: { o: node(), n: node() },
+      truncated: false,
+    });
+    const merged = mergeHandoffs(
+      hostTree,
+      external([{ target: "o", source: "n", createdAtMs: 20 }], {
+        o: { status: "idle" },
+        n: { status: "idle" },
+      }),
+    );
+    expect(merged.links).toEqual([
+      { target: "n", source: "o", at: 10 },
+      { target: "o", source: "n", at: 20 },
+    ]);
+    expect(handoffChains(merged.links, () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("counts an external link that repeats a host link once", () => {
+    const merged = mergeHandoffs(
+      tree(HANDED_BACK),
+      external(
+        [
+          // The same handoff, and the same hand back as another extension reports it.
+          { target: "n", source: "o", createdAtMs: 10 },
+          { target: "o", source: "n", createdAtMs: 25 },
+        ],
+        { o: { status: "idle" }, n: { status: "idle" } },
+      ),
+    );
+    expect(merged.links).toEqual([
+      { target: "n", source: "o", at: 10 },
+      { target: "o", source: "n", at: 20, kind: "return" },
+    ]);
+    expect(merged.corroborated).toEqual(["n", "o"]);
+    expect(handoffChains(merged.links, () => true)).toEqual([["o", "n"]]);
+  });
+
+  it("goes by the host's hand back over an older external handoff of the same Thread", () => {
+    // o was handed context by n at 5 (an extension's link) and again, as a hand back, at 20.
+    const merged = mergeHandoffs(
+      tree({ ...HANDED_BACK, handoffs: {} }),
+      external([{ target: "o", source: "x", createdAtMs: 5 }], {
+        o: { status: "idle" },
+        x: { status: "idle" },
+      }),
+    );
+    expect(merged.links).toEqual([
+      { target: "o", source: "x", at: 5 },
+      { target: "o", source: "n", at: 20, kind: "return" },
+    ]);
+  });
+
+  it("omits a hand back between Threads at different levels, as it omits a handoff", () => {
+    const merged = mergeHandoffs(
+      tree({
+        revision: 1,
+        parents: { child: "parent" },
+        handoffs: {},
+        handoffReturns: { parent: { sourceThreadId: "child", createdAtMs: 20 } },
+        nodes: { parent: node(), child: node() },
+        truncated: false,
+      }),
+    );
+    expect(merged).toBe(EMPTY_MERGED_HANDOFFS);
   });
 });

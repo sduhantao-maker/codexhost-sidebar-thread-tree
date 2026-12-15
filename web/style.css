@@ -10,8 +10,9 @@
  * Web's elements only respond to Host-managed markers (data-cx-ext-sidebar-thread-tree-*).
  */
 
-/* A Thread shown in a handoff group above it in the same list. */
-[data-cx-ext-sidebar-thread-tree-hidden] {
+/* A Thread shown in a handoff group or seat fold above it in the same list. */
+[data-cx-ext-sidebar-thread-tree-hidden],
+[data-cxh-hidden] {
   display: none !important;
 }
 
@@ -106,10 +107,19 @@
  * Web's guide color; the way to the open Thread (data-cxh-path, from path-web.ts) is drawn on them
  * as on Web's guides.
  */
-[role="group"][data-thread-guide] > [data-thread-branch][data-cx-ext-sidebar-thread-tree-guide-end]::before {
+[role="group"][data-thread-guide]
+  > [data-thread-branch]:is([data-cx-ext-sidebar-thread-tree-guide-end], [data-cxh-guide-end])::before {
   bottom: calc(100% - var(--dsh-thread-icon-center-y, 16px));
   mask-size: 1px calc(100% - 8px), 100% 8px;
   -webkit-mask-size: 1px calc(100% - 8px), 100% 8px;
+}
+
+/* End codexhost 0.47+'s native delegated guide at the last visible delegated branch. */
+[data-group-members-of]
+  [data-delegated-guide]
+  > [data-cx-ext-sidebar-thread-tree-guide-end]::before {
+  --delegated-guide-stem-end: 8px !important;
+  bottom: calc(100% - var(--member-row-center, 15px)) !important;
 }
 
 [data-cxh-level="child"][data-cxh-lead]::before,
@@ -224,12 +234,68 @@
  */
 [data-cxh-time] {
   visibility: inherit !important;
+  opacity: 1 !important;
 }
 
 @media (hover: none), (pointer: coarse) {
   [data-cxh-time] {
     display: block !important;
   }
+}
+
+/* Minimal Web-like row styling when drawing a Thread with zero `[data-thread-branch]` templates. */
+.cxh-drawn-row {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0 8px;
+  padding-inline-start: calc(
+    8px + var(--dsh-workspace-indent, 0px) + var(--dsh-thread-indent, 0px)
+  );
+  border-radius: var(--dsw-radius-md, 10px);
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.cxh-drawn-row:hover {
+  background: var(
+    --dsw-alias-interactive-bg-hover,
+    color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 4%, transparent)
+  );
+}
+
+.cxh-drawn-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.cxh-drawn-identity {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.cxh-drawn-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cxh-drawn-trailing {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
+  font-size: 11px;
 }
 
 /*
@@ -268,8 +334,222 @@
   min-width: 0;
 }
 
+/*
+ * Drawn group row when the page shows no native group row anywhere (e.g. Recent and Group chats
+ * collapsed). Resting surface and color rules use :where() so a sampled Web template class wins
+ * when available, while layout matches GroupSidebar.module.css and overrides .sessionRow's column
+ * flex layout cleanly.
+ */
+:where(.cxh-group-seat > [role="treeitem"][data-cxh-group-drawn]) {
+  --dsh-row-surface: var(--dsw-specific-sidebar-fill, transparent);
+  --dsh-group-avatar-ring: var(--dsh-row-surface);
+  --ch-sidebar-text-primary: #1a1c1f;
+  background: transparent;
+  color: color-mix(in oklab, var(--ch-sidebar-text-primary) 85%, transparent);
+}
+
+:where(body[data-ds-dark-theme] .cxh-group-seat > [role="treeitem"][data-cxh-group-drawn]) {
+  --ch-sidebar-text-primary: #ffffff;
+}
+
+.cxh-group-seat > [data-cxh-group-drawn]:is(:focus-visible, :has(:focus-visible)) {
+  --dsh-row-surface: color-mix(
+    in srgb,
+    var(--dsw-alias-label-primary, currentColor) 4%,
+    var(--dsw-specific-sidebar-fill, transparent)
+  );
+  background: var(--dsh-row-surface);
+}
+
+@media (hover: hover) {
+  :where(.cxh-group-seat > [role="treeitem"][data-cxh-group-drawn]:hover) {
+    --dsh-row-surface: color-mix(
+      in srgb,
+      var(--dsw-alias-label-primary, currentColor) 4%,
+      var(--dsw-specific-sidebar-fill, transparent)
+    );
+    background: var(--dsh-row-surface);
+  }
+}
+
+:where(.cxh-group-seat > [role="treeitem"][data-cxh-group-drawn]:focus-visible) {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, Highlight));
+  outline-offset: -2px;
+}
+
+.cxh-group-seat > [data-cxh-group-drawn] {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-md, 10px);
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 14px;
+  font-weight: 430;
+  line-height: 20px;
+}
+
+.cxh-group-drawn-avatars {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-inline-start: -4px;
+}
+
+.cxh-group-drawn-stack {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  line-height: 1;
+}
+
+.cxh-group-drawn-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 30%;
+  padding: 1px;
+  background: rgb(255 255 255 / 92%);
+  box-shadow:
+    0 0 0 1.5px
+      var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1))),
+    0 3px 10px -4px rgb(15 23 42 / 16%);
+}
+
+body[data-ds-dark-theme] .cxh-group-drawn-avatar {
+  background: rgb(28 32 44 / 92%);
+  box-shadow:
+    0 0 0 1.5px
+      var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1))),
+    0 3px 10px -4px rgb(0 0 0 / 48%);
+}
+
+.cxh-group-drawn-avatar + .cxh-group-drawn-avatar {
+  margin-inline-start: -9px;
+}
+
+[data-cxh-group-drawn] [data-role-avatar] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden;
+  width: 20px;
+  height: 20px;
+  border-radius: 28%;
+  corner-shape: var(--dsw-corner-shape);
+  background: var(--dsw-alias-bg-layer-2, rgb(128 128 128 / 12%));
+}
+
+[data-cxh-group-drawn] [data-role-avatar] img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cxh-group-drawn-harness {
+  --group-accent: #7d95b5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 28%;
+  corner-shape: var(--dsw-corner-shape);
+  flex: none;
+  box-sizing: border-box;
+  background: linear-gradient(
+    148deg,
+    color-mix(in srgb, var(--group-accent) 13%, #ffffff) 0%,
+    color-mix(in srgb, var(--group-accent) 22%, #edf2fa) 100%
+  );
+  color: color-mix(in srgb, var(--group-accent) 36%, #1e293b);
+}
+
+body[data-ds-dark-theme] .cxh-group-drawn-harness {
+  background: linear-gradient(
+    148deg,
+    color-mix(in srgb, var(--group-accent) 26%, #242a3a) 0%,
+    color-mix(in srgb, var(--group-accent) 18%, #161924) 100%
+  );
+  color: rgb(232 238 248);
+}
+
+.cxh-group-drawn-harness > * {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.cxh-group-drawn-harness svg,
+.cxh-group-drawn-harness img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.cxh-group-drawn-empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 30%;
+  flex: none;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, #7d95b5 22%, rgb(15 23 42 / 6%));
+  background: linear-gradient(148deg, rgb(255 255 255 / 90%) 0%, rgb(238 244 252 / 86%) 100%);
+  color: #5b779e;
+  box-shadow:
+    0 4px 12px -5px rgb(15 23 42 / 12%),
+    inset 0 1px 0 rgb(255 255 255 / 92%);
+}
+
+body[data-ds-dark-theme] .cxh-group-drawn-empty {
+  border-color: rgb(146 184 240 / 20%);
+  background: linear-gradient(
+    148deg,
+    rgb(32 40 56 / 84%) 0%,
+    color-mix(in srgb, #141823 90%, transparent) 100%
+  );
+  color: #a6c0e4;
+  box-shadow:
+    0 4px 14px -5px rgb(0 0 0 / 48%),
+    inset 0 1px 0 rgb(255 255 255 / 12%);
+}
+
+.cxh-group-drawn-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cxh-group-seat > [role="treeitem"][data-group-room-id] {
   padding-inline-start: calc(8px + var(--dsh-workspace-indent, 0px));
+}
+
+/* Keep copied codexhost 0.47+ native expand buttons hidden on plugin-hosted folder group rows. */
+[data-cxh-group-row] [data-group-expand] {
+  display: none !important;
 }
 
 [data-cx-ext-sidebar-thread-tree-group]
@@ -350,6 +630,10 @@
 }
 
 @media (hover: none), (pointer: coarse) {
+  .cxh-group-seat > [data-cxh-group-drawn] {
+    min-height: 42px;
+  }
+
   [data-cx-ext-sidebar-thread-tree-group]
     [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
     padding-top: 4px;
@@ -365,6 +649,10 @@
     min-height: 24px;
     padding-block: 3px;
   }
+}
+
+[data-phone-drawer] [role="treeitem"][data-cxh-group-drawn] {
+  min-height: 42px;
 }
 
 [data-phone-drawer]
@@ -523,8 +811,15 @@
   padding-inline-start: 24px;
 }
 
-.cxh-group-member [data-cxh-group-prefix] {
+.cxh-group-member [data-cxh-group-prefix],
+.cxh-group-former-row [data-cxh-group-prefix],
+[data-cxh-level="native-member"] [data-cxh-group-prefix] {
   display: none;
+}
+
+/* Seat history mounted under codexhost 0.47+ native role rows aligns with role names (55px). */
+.cxh-handoff[data-cxh-level="native-member"] {
+  --cxh-title-x: 55px;
 }
 
 .cxh-group-member::before {
@@ -695,10 +990,25 @@
 }
 
 /*
- * Older copies inside an expanded group handoff sit beside `.cxh-group-member::before`'s single
- * vertical stem and draw only their 8px elbow. Where the stem continues past the copy, clipping
- * the leftmost 1px keeps the translucent stem painted once; the last copy of the last member
- * (`data-cxh-guide="end"`) meets the stem's end directly at `icon_cy - 8px`.
+ * When the last former seat's handoff is expanded, extend its single unbroken stem straight through
+ * its own elbow down to the top of the last older copy's 8px elbow (--cxh-stem-end).
+ */
+.cxh-group-former-row:last-child:has(
+  > .cxh-handoff[data-cxh-guides] > [data-cxh-sibling="older"]
+)::before {
+  bottom: calc(100% - var(--cxh-stem-end, 16px));
+  mask:
+    linear-gradient(black, black) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+/*
+ * Older copies inside an expanded group handoff sit beside `.cxh-group-member::before` or
+ * `.cxh-group-former-row::before`'s single vertical stem and draw only their 8px elbow. Where the
+ * stem continues past the copy, clipping the leftmost 1px keeps the translucent stem painted once;
+ * the last copy of the last seat (`data-cxh-guide="end"`) meets the stem's end directly at
+ * `icon_cy - 8px`.
  */
 [data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]::before {
   content: "";
@@ -716,6 +1026,16 @@
 
 [data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]:not([data-cxh-guide="end"])::before {
   clip-path: inset(0 0 0 1px);
+}
+
+/* Native group member lists have no left group guide stem; align footer summary with role names. */
+.cxh-native-group-former .cxh-group-former {
+  --cxh-former-title-x: 55px;
+}
+
+.cxh-native-group-former .cxh-group-former-fold::before,
+.cxh-native-group-former .cxh-group-former-row::before {
+  display: none;
 }
 
 /*
@@ -1153,7 +1473,7 @@ body[data-codexhost-wallpaper]
   ):is(
     :focus-visible,
     :has(:focus-visible),
-    :has(button[aria-expanded="true"]:not([data-cx-web-ext-mount] *))
+    :has(button[aria-expanded="true"]:not([data-group-expand], [data-cx-web-ext-mount] *))
   ) {
   --dsh-row-surface: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
 }

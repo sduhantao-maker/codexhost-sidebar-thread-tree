@@ -502,6 +502,121 @@ describe("handoff groups", () => {
       handoff: [{ threadId: "codex" }],
     });
   });
+
+  it("shows the whole group in a list of pinned Threads that holds only one of them, the newest first", () => {
+    const rows = [
+      { key: "pinned-codex", threadId: "codex", list: "pinned" },
+      { key: "recent-claude", threadId: "claude", list: "recents" },
+      { key: "recent-codex", threadId: "codex", list: "recents" },
+    ];
+    const plans = planSidebarThreadTree({
+      parents: {},
+      threads: new Map([
+        ["claude", thread()],
+        ["codex", thread()],
+      ]),
+      rows,
+      expanded: () => false,
+      handoffs: [{ target: "claude", source: "codex", at: 5 }],
+    });
+    // Pinned has the older Thread only: the group stands in its place, the newest Thread first.
+    expect(plans.get("pinned-codex")).toEqual({
+      kind: "virtual",
+      tree: unit("claude"),
+      handoff: [unit("codex")],
+      handoffFold: fold("codex"),
+    });
+    expect(plans.get("recent-claude")).toMatchObject({ kind: "root", handoff: [{ threadId: "codex" }] });
+    expect(plans.get("recent-codex")).toEqual({ kind: "hidden", rootId: "claude" });
+    // A pinned newest Thread keeps its own row, the older one folded under its line.
+    const newest = planSidebarThreadTree({
+      parents: {},
+      threads: new Map([
+        ["claude", thread()],
+        ["codex", thread()],
+      ]),
+      rows: [{ key: "pinned-claude", threadId: "claude", list: "pinned" }],
+      expanded: () => false,
+      handoffs: [{ target: "claude", source: "codex", at: 5 }],
+    });
+    expect(newest.get("pinned-claude")).toMatchObject({ kind: "root", handoff: [{ threadId: "codex" }] });
+  });
+
+  it("makes the Thread handed the progress back the head of its group, the one that carried it folded under it", () => {
+    const threads = new Map([
+      ["codex", thread()],
+      ["claude", thread()],
+    ]);
+    // codex handed its context to claude (5); claude handed its progress back to codex (9).
+    const handoffs = [
+      { target: "claude", source: "codex", at: 5 },
+      { target: "codex", source: "claude", at: 9, kind: "return" as const },
+    ];
+    const plans = planSidebarThreadTree({
+      parents: {},
+      threads,
+      rows: [
+        { key: "codex", threadId: "codex", list: "recents" },
+        { key: "claude", threadId: "claude", list: "recents" },
+        { key: "pinned-claude", threadId: "claude", list: "pinned" },
+      ],
+      expanded: () => false,
+      handoffs,
+    });
+    // The chain is still named by where it started, so what the user expanded stays expanded.
+    expect(plans.get("codex")).toEqual({
+      kind: "root",
+      tree: unit("codex"),
+      handoff: [unit("claude")],
+      handoffFold: fold("codex"),
+    });
+    expect(plans.get("claude")).toEqual({ kind: "hidden", rootId: "codex" });
+    // A pinned claude is the older Thread now: its list shows codex first, in its place.
+    expect(plans.get("pinned-claude")).toEqual({
+      kind: "virtual",
+      tree: unit("codex"),
+      handoff: [unit("claude")],
+      handoffFold: fold("codex"),
+    });
+    const expanded = planSidebarThreadTree({
+      parents: {},
+      threads,
+      rows: [{ key: "codex", threadId: "codex", list: "recents" }],
+      expanded: () => false,
+      handoffs,
+      handoffExpanded: (chainKey) => chainKey === "codex",
+    });
+    expect(expanded.get("codex")).toMatchObject({ handoffFold: { chainKey: "codex", expanded: true } });
+  });
+
+  it("keeps every Thread of a loop of handoffs and hand backs in one group, headed by the one that received context last", () => {
+    const plans = planSidebarThreadTree({
+      parents: {},
+      threads: new Map([
+        ["a", thread()],
+        ["b", thread()],
+        ["c", thread()],
+      ]),
+      rows: [
+        { key: "a", threadId: "a", list: "recents" },
+        { key: "b", threadId: "b", list: "recents" },
+        { key: "c", threadId: "c", list: "recents" },
+      ],
+      expanded: () => false,
+      handoffs: [
+        { target: "b", source: "a", at: 10 },
+        { target: "c", source: "b", at: 20 },
+        { target: "a", source: "c", at: 30, kind: "return" },
+      ],
+    });
+    expect(plans.get("a")).toMatchObject({
+      kind: "root",
+      handoff: [{ threadId: "c" }, { threadId: "b" }],
+      handoffFold: { chainKey: "a", count: 2 },
+    });
+    expect(plans.get("b")).toEqual({ kind: "hidden", rootId: "a" });
+    expect(plans.get("c")).toEqual({ kind: "hidden", rootId: "a" });
+  });
 });
 
 describe("handoffs between children of one parent", () => {

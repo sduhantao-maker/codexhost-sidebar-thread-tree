@@ -52,6 +52,12 @@ export const threadTreeSnapshotSchema = z
     delegations: z.record(hostThreadIdSchema, threadTreeDelegationSchema).optional(),
     /** By target Thread. Both ends of every handoff are in `nodes`. */
     handoffs: z.record(hostThreadIdSchema, threadTreeHandoffSchema).optional(),
+    /**
+     * By target Thread: the latest time a Thread of its chain handed its progress back to it, which
+     * made it the chain's main Thread again. Both ends are in `nodes`, as for `handoffs`, which a
+     * hand back never replaces. A codexhost without hand backs sends none.
+     */
+    handoffReturns: z.record(hostThreadIdSchema, threadTreeHandoffSchema).optional(),
     nodes: z.record(hostThreadIdSchema, threadTreeNodeSchema),
     truncated: z.boolean(),
   })
@@ -60,13 +66,15 @@ export const threadTreeSnapshotSchema = z
     "Too many Thread tree nodes",
   )
   .refine(
-    ({ parents, handoffs, nodes }) =>
+    ({ parents, handoffs, handoffReturns, nodes }) =>
       Object.entries(parents).every(
         ([child, parent]) => Object.hasOwn(nodes, child) && Object.hasOwn(nodes, parent),
       ) &&
-      Object.entries(handoffs ?? {}).every(
-        ([target, { sourceThreadId }]) =>
-          Object.hasOwn(nodes, target) && Object.hasOwn(nodes, sourceThreadId),
+      [handoffs, handoffReturns].every((edges) =>
+        Object.entries(edges ?? {}).every(
+          ([target, { sourceThreadId }]) =>
+            Object.hasOwn(nodes, target) && Object.hasOwn(nodes, sourceThreadId),
+        ),
       ),
     "Missing Thread tree node",
   )
@@ -76,6 +84,41 @@ export const threadTreeSnapshotSchema = z
     "Delegation metadata requires a matching parent edge",
   );
 export type ThreadTreeSnapshot = z.infer<typeof threadTreeSnapshotSchema>;
+
+/** `packages/shared-contracts/src/thread-groups-watch.ts` (codexhost 0.47.0 and later). */
+export const threadGroupSummarySchema = z.strictObject({
+  roomId: opaqueIdSchema,
+  title: z.string(),
+  updatedAtMs: z.number().int().nonnegative().optional(),
+});
+export type ThreadGroupSummary = z.infer<typeof threadGroupSummarySchema>;
+
+export const threadGroupMembershipStatusSchema = z.enum(["active", "muted", "removed"]);
+export type ThreadGroupMembershipStatus = z.infer<typeof threadGroupMembershipStatusSchema>;
+
+export const threadGroupMembershipSchema = z.strictObject({
+  roomId: opaqueIdSchema,
+  memberId: opaqueIdSchema,
+  displayName: z.string(),
+  status: threadGroupMembershipStatusSchema,
+  showInSidebar: z.boolean().optional(),
+  isLeader: z.boolean().optional(),
+});
+export type ThreadGroupMembership = z.infer<typeof threadGroupMembershipSchema>;
+
+export const threadGroupFormerMembershipSchema = z.strictObject({
+  roomId: opaqueIdSchema,
+  memberId: opaqueIdSchema,
+  displayName: z.string(),
+});
+export type ThreadGroupFormerMembership = z.infer<typeof threadGroupFormerMembershipSchema>;
+
+export const threadGroupsSnapshotSchema = z.strictObject({
+  groups: z.record(opaqueIdSchema, threadGroupSummarySchema),
+  memberships: z.record(opaqueIdSchema, z.array(threadGroupMembershipSchema)),
+  formerMemberships: z.record(opaqueIdSchema, z.array(threadGroupFormerMembershipSchema)).optional(),
+});
+export type ThreadGroupsSnapshot = z.infer<typeof threadGroupsSnapshotSchema>;
 
 export interface DesktopSidebarRow {
   readonly element: HTMLElement;
@@ -236,6 +279,8 @@ export interface WebExtensionApi {
   threads?: {
     /** Subscribe to read-only delegation and context handoff relationships across local Threads. */
     watchTree(callback: (tree: ThreadTreeSnapshot) => void): () => void;
+    /** Subscribe to read-only group chat memberships across local Threads (codexhost 0.47.0+). */
+    watchGroups?(callback: (groups: ThreadGroupsSnapshot) => void): () => void;
   };
   navigate?: {
     /** Navigate CH Web to a local or known Thread, loading its summary if needed. */

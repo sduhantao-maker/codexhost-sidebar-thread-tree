@@ -48,6 +48,12 @@ function counterpart(copy, native, target) {
   const path = pathFrom(copy, target);
   return path ? follow(native, path) : null;
 }
+function clickable(view, element) {
+  for (let current = element; current; current = current.parentElement) {
+    if (current instanceof view.HTMLElement) return current;
+  }
+  return null;
+}
 function openMenuAt(view, row, x, y) {
   row.dispatchEvent(
     new view.MouseEvent("contextmenu", {
@@ -68,8 +74,7 @@ function forwardPress(view, scope, copy, native, target) {
     if (row) openMenuAt(view, row, rect.left, rect.bottom);
     return;
   }
-  const element = counterpart(copy, native, target);
-  if (element instanceof view.HTMLElement) element.click();
+  clickable(view, counterpart(copy, native, target))?.click();
 }
 function forwardMenu(view, copy, native, target, x, y) {
   const row = counterpart(copy, native, target)?.closest(ROW_SELECTOR);
@@ -236,6 +241,230 @@ function formerGroupOf(threadId, seats, context) {
   return seats.roomOf(threadId);
 }
 
+// src/web/drawn-row.ts
+var BRANCH_SELECTOR = "[data-thread-branch]";
+var ROW_SELECTOR2 = "[data-row-key]";
+var ICON_SELECTOR = "[data-harness-id]";
+var TITLE_SELECTOR = "[data-session-title]";
+var SUMMARY_SELECTOR = "[data-thread-summary]";
+var IDENTITY_SLOT_SELECTOR = '[data-slot="sidebar.session.row.identity"]';
+var LEADING_SLOT_SELECTOR = '[data-slot="sidebar.session.row.leading"]';
+var TITLE_PREFIX_SLOT_SELECTOR = '[data-slot="sidebar.session.row.titlePrefix"]';
+var NON_PLAIN_ROW_SELECTOR = "[data-group-prefix], [data-role-badge], [data-role-avatar]";
+var GROUP_ROOM_ATTRIBUTE = "data-group-room-id";
+var ROW_ACTIONS_SELECTOR = "[data-row-actions]";
+var PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
+var DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
+var THREAD_INDENT_PROPERTY = "--dsh-thread-indent";
+var ICON_PX = 14;
+function webTimeLabel(at, now, chinese) {
+  const MIN = 6e4;
+  const HOUR = 36e5;
+  const DAY = 864e5;
+  const diff = Math.max(0, now - at);
+  const unit = (n, zh, en) => chinese ? `${String(n)}${zh}` : `${String(n)}${en}`;
+  if (diff < MIN) return chinese ? "\u521A\u521A" : "now";
+  if (diff < HOUR) return unit(Math.floor(diff / MIN), "\u5206\u949F", "min");
+  if (diff < DAY) return unit(Math.floor(diff / HOUR), "\u5C0F\u65F6", "h");
+  if (diff < 30 * DAY) return unit(Math.floor(diff / DAY), "\u5929", "d");
+  if (diff < 365 * DAY) return unit(Math.floor(diff / (30 * DAY)), "\u4E2A\u6708", "mo");
+  return unit(Math.floor(diff / (365 * DAY)), "\u5E74", "y");
+}
+function sampledIcon(root, agent) {
+  if (!agent) return null;
+  for (const icon of root.querySelectorAll(ICON_SELECTOR)) {
+    if (icon.getAttribute("data-harness-id") === agent && !icon.closest(MOUNT_SELECTOR))
+      return icon;
+  }
+  return null;
+}
+function isCleanTemplate(row) {
+  return row.querySelector(ICON_SELECTOR) !== null && !row.hasAttribute(GROUP_ROOM_ATTRIBUTE) && row.querySelector(NON_PLAIN_ROW_SELECTOR) === null;
+}
+function templateRow(root) {
+  let pinned = null;
+  let other = null;
+  let fallbackClean = null;
+  let fallback = null;
+  for (const row of root.querySelectorAll(
+    `${ROW_SELECTOR2}[data-thread-depth="0"]`
+  )) {
+    if (row.closest(MOUNT_SELECTOR) || !row.closest(BRANCH_SELECTOR)) continue;
+    const clean = isCleanTemplate(row);
+    if (clean) fallbackClean ??= row;
+    fallback ??= row;
+    if (row.getAttribute("aria-selected") === "true" || row.hasAttribute("aria-expanded")) continue;
+    if (clean) {
+      if (row.getAttribute(PINNED_ROW_ATTRIBUTE) !== "true") return row;
+      pinned ??= row;
+    } else {
+      other ??= row;
+    }
+  }
+  return pinned ?? other ?? fallbackClean ?? fallback;
+}
+function synthesizeTemplateBranch(root) {
+  const branch = root.createElement("div");
+  branch.setAttribute("data-thread-branch", "");
+  const row = root.createElement("div");
+  row.className = "cxh-drawn-row";
+  row.setAttribute("role", "treeitem");
+  row.setAttribute("tabindex", "-1");
+  row.setAttribute("data-row-key", "handoff:template");
+  row.setAttribute("data-thread-depth", "0");
+  row.setAttribute("aria-selected", "false");
+  const main = root.createElement("div");
+  main.className = "cxh-drawn-main";
+  const identity = root.createElement("span");
+  identity.className = "cxh-drawn-identity";
+  identity.setAttribute("data-slot", "sidebar.session.row.identity");
+  const title = root.createElement("span");
+  title.setAttribute("data-session-title", "true");
+  title.className = "cxh-drawn-title";
+  const titleText = root.createElement("span");
+  titleText.className = "titleText";
+  title.append(titleText);
+  const trailing = root.createElement("span");
+  trailing.className = "cxh-drawn-trailing";
+  const time = root.createElement("span");
+  time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
+  trailing.append(time);
+  main.append(identity, title, trailing);
+  row.append(main);
+  branch.append(row);
+  return { branch, row };
+}
+function drawThreadBranch(root, api, nowMs, chinese, threadId, info) {
+  const template = templateRow(root);
+  const templateBranch = template?.closest(BRANCH_SELECTOR);
+  let branch;
+  if (template && templateBranch) {
+    branch = templateBranch.cloneNode(false);
+    let holder = branch;
+    const chain = [];
+    for (let node = template.parentElement; node && node !== templateBranch; node = node.parentElement)
+      chain.unshift(node);
+    for (const wrapper of chain) {
+      const copy = wrapper.cloneNode(false);
+      holder.append(copy);
+      holder = copy;
+    }
+    holder.append(template.cloneNode(true));
+  } else {
+    branch = synthesizeTemplateBranch(root).branch;
+  }
+  for (const element of [branch, ...branch.querySelectorAll("*")]) {
+    for (const name of [...element.getAttributeNames()]) {
+      if (name.startsWith("data-cxh-") || name === GROUP_ROOM_ATTRIBUTE) {
+        element.removeAttribute(name);
+      }
+    }
+  }
+  const mirror = mirrorOf(branch);
+  const row = mirror.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+  if (!row) return null;
+  mirror.setAttribute("data-thread-branch", threadId);
+  row.setAttribute(MIRROR_KEY_ATTRIBUTE, `handoff:${threadId}`);
+  row.setAttribute("aria-selected", "false");
+  row.removeAttribute("aria-current");
+  row.removeAttribute("aria-expanded");
+  for (const element of row.querySelectorAll(SUMMARY_SELECTOR)) element.remove();
+  for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
+  for (const element of row.querySelectorAll(TITLE_PREFIX_SLOT_SELECTOR))
+    element.replaceChildren();
+  for (const element of mirror.querySelectorAll(NON_PLAIN_ROW_SELECTOR))
+    if (element !== row) element.remove();
+  const icon = row.querySelector(ICON_SELECTOR);
+  const agent = info.agent ?? "codex";
+  const sample = sampledIcon(root, agent);
+  let describedHarness;
+  const describeAgent = () => describedHarness ??= api.harnesses?.describe(agent);
+  const fillFallbackIcon = (target) => {
+    const described = describeAgent();
+    const name = described?.name ?? agent;
+    target.setAttribute("data-harness-id", agent);
+    target.setAttribute("role", "img");
+    target.setAttribute("aria-label", name);
+    target.setAttribute("title", name);
+    const image = root.createElement("img");
+    image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
+    image.width = ICON_PX;
+    image.height = ICON_PX;
+    image.alt = "";
+    image.draggable = false;
+    target.replaceChildren(image);
+  };
+  if (icon) {
+    if (sample) icon.replaceWith(sample.cloneNode(true));
+    else fillFallbackIcon(icon);
+  } else {
+    const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
+    if (identity) {
+      if (sample) identity.replaceChildren(sample.cloneNode(true));
+      else {
+        const badge = root.createElement("span");
+        badge.style.display = "inline-flex";
+        badge.style.alignItems = "center";
+        badge.style.justifyContent = "center";
+        badge.style.width = `${String(ICON_PX)}px`;
+        badge.style.height = `${String(ICON_PX)}px`;
+        badge.style.flexShrink = "0";
+        badge.style.color = "inherit";
+        fillFallbackIcon(badge);
+        identity.replaceChildren(badge);
+      }
+    }
+  }
+  const title = row.querySelector(TITLE_SELECTOR);
+  const titleText = title?.firstElementChild ?? title;
+  if (titleText) {
+    const fallbackTitle = info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
+    titleText.textContent = fallbackTitle;
+  }
+  const actions = row.querySelector(ROW_ACTIONS_SELECTOR);
+  const lead = actions?.parentElement?.firstElementChild;
+  let time = lead && lead !== actions ? lead : null;
+  if (!time) {
+    const trailing = title?.nextElementSibling;
+    time = trailing?.firstElementChild ?? null;
+    if (trailing && time) {
+      for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
+    }
+  }
+  for (const element of row.querySelectorAll(ROW_ACTIONS_SELECTOR)) element.remove();
+  if (time) {
+    time.removeAttribute("data-session-status");
+    time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
+    time.textContent = info.updatedAt === void 0 ? "" : webTimeLabel(info.updatedAt, nowMs, chinese);
+  }
+  row.removeAttribute(PINNED_ROW_ATTRIBUTE);
+  row.removeAttribute("data-thread-sortable");
+  row.setAttribute("draggable", "false");
+  return mirror;
+}
+function parsePx(value) {
+  const match = /^(-?\d+(?:\.\d+)?)px$/u.exec(value.trim());
+  return match ? Number(match[1]) : null;
+}
+function alignBranchThreadIndent(branch, targetIndent) {
+  if (!targetIndent) return;
+  const targetPx = parsePx(targetIndent);
+  if (targetPx === null) return;
+  const rows = [...branch.querySelectorAll(`[${MIRROR_KEY_ATTRIBUTE}]`)];
+  const ownRow = rows[0];
+  if (!ownRow) return;
+  const ownRaw = ownRow.style.getPropertyValue(THREAD_INDENT_PROPERTY).trim();
+  const ownPx = ownRaw ? parsePx(ownRaw) : 0;
+  if (ownPx === null || ownPx === targetPx) return;
+  const delta = targetPx - ownPx;
+  for (const row of rows) {
+    const currentRaw = row.style.getPropertyValue(THREAD_INDENT_PROPERTY).trim();
+    const currentPx = currentRaw ? parsePx(currentRaw) : ownPx;
+    if (currentPx === null) continue;
+    row.style.setProperty(THREAD_INDENT_PROPERTY, `${String(Math.max(0, currentPx + delta))}px`);
+  }
+}
+
 // src/thread-links.ts
 var THREAD_LINKS_EVENT = "codexhost:thread-links";
 var THREAD_LINKS_REQUEST_EVENT = "codexhost:thread-links:request";
@@ -391,19 +620,30 @@ function treeStatus(value) {
 function compareIds2(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
-function hostLinksOfTree(tree) {
-  const handoffs = tree?.handoffs;
-  if (!tree || !isRecord(handoffs)) return [];
+function pairKey(target, source) {
+  return `${target}\0${source}`;
+}
+function recordedLinks(edges, kind) {
+  if (!isRecord(edges)) return [];
   const links = [];
-  for (const target of Object.keys(handoffs).sort()) {
-    const entry = handoffs[target];
+  for (const target of Object.keys(edges).sort()) {
+    const entry = edges[target];
     if (!nonEmpty(target, 256) || !isRecord(entry)) continue;
     const source = nonEmpty(entry.sourceThreadId, 256);
     if (!source || source === target) continue;
     const at = entry.createdAtMs;
-    links.push({ target, source, at: typeof at === "number" && Number.isFinite(at) ? at : 0 });
+    links.push({
+      target,
+      source,
+      at: typeof at === "number" && Number.isFinite(at) ? at : 0,
+      ...kind ? { kind } : {}
+    });
   }
   return links;
+}
+function hostLinksOfTree(tree) {
+  if (!tree) return [];
+  return [...recordedLinks(tree.handoffs), ...recordedLinks(tree.handoffReturns, "return")];
 }
 function infoOfNode(node) {
   const info = {};
@@ -441,15 +681,6 @@ function isArchivedInTree(tree, threadId) {
   const node = nodes[threadId];
   return isRecord(node) && node.archived === true;
 }
-function reaches(sourceOf, start, goal) {
-  const seen = /* @__PURE__ */ new Set();
-  for (let current = start; current !== void 0; current = sourceOf.get(current)) {
-    if (current === goal) return true;
-    if (seen.has(current)) return false;
-    seen.add(current);
-  }
-  return false;
-}
 function externalSnapshotsOf(external) {
   if (!external) return [];
   const list = Symbol.iterator in external ? Array.from(external) : [external];
@@ -464,12 +695,12 @@ function preferEndpoint(candidate, current) {
 }
 function mergeHandoffs(tree, external) {
   const hostTargets = /* @__PURE__ */ new Set();
-  const sourceOf = /* @__PURE__ */ new Map();
+  const hostReturns = /* @__PURE__ */ new Set();
   const links = [];
   for (const link of hostLinksOfTree(tree)) {
-    hostTargets.add(link.target);
+    if (link.kind === void 0) hostTargets.add(link.target);
     if (!sameLevel(tree, link.target, link.source)) continue;
-    sourceOf.set(link.target, link.source);
+    if (link.kind === "return") hostReturns.add(pairKey(link.target, link.source));
     links.push(link);
   }
   const snapshots = externalSnapshotsOf(external);
@@ -512,18 +743,18 @@ function mergeHandoffs(tree, external) {
     );
     for (const { link, provider, sourceEndpoint, targetEndpoint } of ordered) {
       const { target, source, createdAtMs } = link;
-      if (hostTargets.has(target)) continue;
+      if (hostTargets.has(target) || hostReturns.has(pairKey(target, source))) continue;
       if (!sameLevel(tree, target, source)) continue;
       if (isArchivedInTree(tree, target) || isArchivedInTree(tree, source)) continue;
-      if (reaches(sourceOf, source, target)) continue;
-      sourceOf.set(target, source);
       links.push({ target, source, at: createdAtMs });
       recordEndpoint(source, sourceEndpoint, createdAtMs, provider);
       recordEndpoint(target, targetEndpoint, createdAtMs, provider);
     }
   }
   if (links.length === 0) return EMPTY_MERGED_HANDOFFS;
-  links.sort((left, right) => compareIds2(left.target, right.target));
+  links.sort(
+    (left, right) => compareIds2(left.target, right.target) || Number(left.kind === "return") - Number(right.kind === "return") || compareIds2(left.source, right.source)
+  );
   const threadEntries = [];
   const statusEntries = [];
   const corroborated = [];
@@ -566,6 +797,7 @@ function handoffMembers(links) {
   for (const { target, source } of links) members.add(target).add(source);
   return members;
 }
+var chainOrigins = /* @__PURE__ */ new WeakMap();
 function handoffChains(links, include, scopeOf) {
   const parent = /* @__PURE__ */ new Map();
   const find = (id) => {
@@ -579,15 +811,20 @@ function handoffChains(links, include, scopeOf) {
     }
     return root;
   };
-  const arrival = /* @__PURE__ */ new Map();
-  for (const { target, source, at } of links) {
+  const received = /* @__PURE__ */ new Map();
+  const handed = /* @__PURE__ */ new Set();
+  for (const { target, source, at, kind } of links) {
     if (scopeOf && scopeOf(target) !== scopeOf(source)) continue;
     if (!parent.has(target)) parent.set(target, target);
     if (!parent.has(source)) parent.set(source, source);
     const a = find(target);
     const b = find(source);
     if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
-    arrival.set(target, Math.max(arrival.get(target) ?? Number.NEGATIVE_INFINITY, at));
+    const back = kind === "return";
+    if (!back) handed.add(target);
+    const current = received.get(target);
+    if (!current || at > current.at || at === current.at && back && !current.back)
+      received.set(target, { at, back });
   }
   const groups = /* @__PURE__ */ new Map();
   for (const id of parent.keys()) {
@@ -597,18 +834,35 @@ function handoffChains(links, include, scopeOf) {
     if (!members) groups.set(root, members = []);
     members.push(id);
   }
+  const receivedAt = (threadId) => received.get(threadId)?.at ?? Number.NEGATIVE_INFINITY;
+  const gotBack = (threadId) => received.get(threadId)?.back === true;
   const chains = [];
   for (const members of groups.values()) {
     if (members.length < 2) continue;
     members.sort(
-      (left, right) => (arrival.get(right) ?? Number.NEGATIVE_INFINITY) - (arrival.get(left) ?? Number.NEGATIVE_INFINITY) || (left < right ? -1 : left > right ? 1 : 0)
+      (left, right) => (
+        // Newest first; a Thread that never received context sorts last.
+        (receivedAt(left) < receivedAt(right) ? 1 : receivedAt(left) > receivedAt(right) ? -1 : 0) || Number(gotBack(right)) - Number(gotBack(left)) || compareIds2(left, right)
+      )
     );
-    chains.push(members.slice(0, MAX_HANDOFF_CHAIN));
+    const chain = members.slice(0, MAX_HANDOFF_CHAIN);
+    let started;
+    for (let index = chain.length - 1; index >= 0 && started === void 0; index -= 1) {
+      const threadId = chain[index];
+      if (threadId !== void 0 && !handed.has(threadId)) started = threadId;
+    }
+    if (started !== void 0 && started !== chain[chain.length - 1])
+      chainOrigins.set(chain, started);
+    chains.push(chain);
   }
-  return chains;
+  return chains.sort((left, right) => compareIds2(left[0] ?? "", right[0] ?? ""));
 }
 function handoffChainKey(chain) {
-  return chain[chain.length - 1] ?? "";
+  return chainOrigins.get(chain) ?? chain[chain.length - 1] ?? "";
+}
+function handoffChainKeyAmong(chain, kept) {
+  const key = handoffChainKey(chain);
+  return kept.includes(key) ? key : kept[kept.length - 1] ?? "";
 }
 var HANDED_OFF_SEPARATOR = " \xB7 ";
 function handedOffCount(count, chinese) {
@@ -953,7 +1207,7 @@ function activateWebPath(api, options = {}) {
     const toned = /* @__PURE__ */ new Map();
     if (openThreadId !== null && palette) {
       const scope = root.querySelector(SIDEBAR_REGION_SELECTOR2) ?? root;
-      const hidden = `[data-cx-ext-${api.id}-hidden]`;
+      const hidden = `[data-cx-ext-${api.id}-hidden], [data-cxh-hidden]`;
       const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
         const mount = branch.closest(MOUNT_SELECTOR2);
         if (mount && mount.getAttribute(MOUNT_ATTRIBUTE2) !== api.id) return false;
@@ -995,7 +1249,7 @@ function activateWebPath(api, options = {}) {
     );
   };
   const sidebarObserver = createSidebarObserver(root, view, {
-    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE],
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden"],
     onMutations(mutations, attached) {
       if (disposed) return;
       if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
@@ -1094,10 +1348,150 @@ function activateWebPath(api, options = {}) {
   return dispose;
 }
 
+// src/web/seat-history.ts
+function isPlainRecord3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function nonEmptyId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+function seatKeyOf(roomId, memberId) {
+  return `${roomId}\0${memberId}`;
+}
+function seatFoldKey(roomId, memberId) {
+  return `group-seat:${roomId}:${memberId}`;
+}
+function parseGroupSeats(snapshot) {
+  const activeMemberThreads = /* @__PURE__ */ new Set();
+  const incumbentsBySeat = /* @__PURE__ */ new Map();
+  const seatsOfIncumbent = /* @__PURE__ */ new Map();
+  const memberships = snapshot.memberships;
+  if (isPlainRecord3(memberships)) {
+    for (const [rawThreadId, list] of Object.entries(memberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry)) continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        const status = entry.status;
+        if (!roomId || !memberId) continue;
+        if (status !== "active" && status !== "muted") continue;
+        activeMemberThreads.add(threadId);
+        const key = seatKeyOf(roomId, memberId);
+        let incumbents = incumbentsBySeat.get(key);
+        if (!incumbents) incumbentsBySeat.set(key, incumbents = []);
+        if (!incumbents.includes(threadId)) incumbents.push(threadId);
+        let seats = seatsOfIncumbent.get(threadId);
+        if (!seats) seatsOfIncumbent.set(threadId, seats = []);
+        if (!seats.some((seat) => seat.roomId === roomId && seat.memberId === memberId)) {
+          seats.push({ roomId, memberId });
+        }
+      }
+    }
+  }
+  const formerRefsByThread = /* @__PURE__ */ new Map();
+  const addFormer = (threadId, roomId, memberId, historyOrder) => {
+    let refs = formerRefsByThread.get(threadId);
+    if (!refs) formerRefsByThread.set(threadId, refs = []);
+    if (refs.some((ref) => ref.roomId === roomId && ref.memberId === memberId)) return;
+    refs.push({ roomId, memberId, historyOrder });
+  };
+  let order = 0;
+  const formerMemberships = snapshot.formerMemberships;
+  if (isPlainRecord3(formerMemberships)) {
+    for (const [rawThreadId, list] of Object.entries(formerMemberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      order += 1;
+      if (activeMemberThreads.has(threadId)) continue;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry)) continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        if (!roomId || !memberId) continue;
+        addFormer(threadId, roomId, memberId, order);
+      }
+    }
+  }
+  if (isPlainRecord3(memberships)) {
+    for (const [rawThreadId, list] of Object.entries(memberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      let hadRemoved = false;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry) || entry.status !== "removed") continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        if (!roomId || !memberId) continue;
+        if (!hadRemoved) {
+          order += 1;
+          hadRemoved = true;
+        }
+        if (activeMemberThreads.has(threadId)) continue;
+        addFormer(threadId, roomId, memberId, order);
+      }
+    }
+  }
+  return {
+    activeMemberThreads,
+    incumbentsBySeat,
+    seatsOfIncumbent,
+    formerRefsByThread,
+    maxHistoryOrder: order
+  };
+}
+function resolveFormerSeatForList(refs, foldingRoomIds, hasVisibleIncumbent, rememberedRoomId) {
+  if (refs.length === 0) return null;
+  const inFolding = refs.filter((ref) => foldingRoomIds.has(ref.roomId));
+  const candidates = inFolding.length > 0 ? inFolding : refs.filter((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId));
+  if (candidates.length === 0) return null;
+  const roomIds = [];
+  for (const ref of candidates) {
+    if (!roomIds.includes(ref.roomId)) roomIds.push(ref.roomId);
+  }
+  const winningRoomId = roomIds.length > 1 && rememberedRoomId !== null && roomIds.includes(rememberedRoomId) ? rememberedRoomId : roomIds[0];
+  if (!winningRoomId) return null;
+  const inRoom = candidates.filter((ref) => ref.roomId === winningRoomId);
+  return inRoom.find((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId)) ?? inRoom[0] ?? null;
+}
+function compareSeatOlder(left, right) {
+  if (left.updatedAtMs !== right.updatedAtMs) {
+    if (left.updatedAtMs === void 0) return 1;
+    if (right.updatedAtMs === void 0) return -1;
+    return right.updatedAtMs - left.updatedAtMs;
+  }
+  if (left.historyOrder !== right.historyOrder) return right.historyOrder - left.historyOrder;
+  if (left.chainOrder !== right.chainOrder) return left.chainOrder - right.chainOrder;
+  return left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0;
+}
+function referencedSeatThreads(snapshot) {
+  if (!snapshot) return [];
+  const ids = /* @__PURE__ */ new Set();
+  const former = snapshot.formerMemberships;
+  if (isPlainRecord3(former)) {
+    for (const rawId of Object.keys(former)) {
+      const id = nonEmptyId(rawId);
+      if (id) ids.add(id);
+    }
+  }
+  const memberships = snapshot.memberships;
+  if (isPlainRecord3(memberships)) {
+    for (const [rawId, list] of Object.entries(memberships)) {
+      const id = nonEmptyId(rawId);
+      if (!id || !Array.isArray(list)) continue;
+      if (list.some((entry) => isPlainRecord3(entry) && entry.status === "removed")) ids.add(id);
+    }
+  }
+  return [...ids].sort();
+}
+
 // src/web/handoff-web.ts
-var BRANCH_SELECTOR = "[data-thread-branch]";
-var ROW_SELECTOR2 = "[data-row-key]";
-var ICON_SELECTOR = "[data-harness-id]";
+var BRANCH_SELECTOR2 = "[data-thread-branch]";
+var ROW_SELECTOR3 = "[data-row-key]";
+var ICON_SELECTOR2 = "[data-harness-id]";
 var ICON_STAND_INS = [
   "[data-thread-icon-toggle]",
   "[data-role-avatar]",
@@ -1106,16 +1500,12 @@ var ICON_STAND_INS = [
 ];
 var ICON_MARK_ATTRIBUTE = "data-cxh-icon";
 var TITLE_PREFIXES = ["[data-group-prefix]", "[data-role-badge]"];
-var TITLE_SELECTOR = "[data-session-title]";
-var SUMMARY_SELECTOR = "[data-thread-summary]";
-var IDENTITY_SLOT_SELECTOR = '[data-slot="sidebar.session.row.identity"]';
-var LEADING_SLOT_SELECTOR = '[data-slot="sidebar.session.row.leading"]';
-var TITLE_PREFIX_SLOT_SELECTOR = '[data-slot="sidebar.session.row.titlePrefix"]';
-var NON_PLAIN_ROW_SELECTOR = "[data-group-prefix], [data-role-badge], [data-role-avatar]";
-var GROUP_ROOM_ATTRIBUTE = "data-group-room-id";
-var ROW_ACTIONS_SELECTOR = "[data-row-actions]";
-var DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
-var PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
+var TITLE_SELECTOR2 = "[data-session-title]";
+var SUMMARY_SELECTOR2 = "[data-thread-summary]";
+var PREFIX_ATTRIBUTE = "data-group-prefix";
+var PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
+var MIRROR_PREFIX_ATTRIBUTE = "data-cxh-group-prefix";
+var PINNED_ROW_ATTRIBUTE2 = "data-thread-pinned";
 var PINNED_LIST_SELECTOR = '[data-sidebar-pinned="true"]';
 var PINNED_MARK_SELECTOR = "[data-sidebar-pinned]";
 var SIDEBAR_REGION_SELECTOR3 = '[data-cx-region="sidebar"]';
@@ -1125,8 +1515,16 @@ var FOLD_CLASS = "cxh-handoff-fold";
 var SUMMARY_CLASS = "cxh-handoff-summary";
 var FOLD_ATTRIBUTE = "data-handoff-fold";
 var HANDED_OFF_ATTRIBUTE = "data-cxh-handed-off";
+var MIRROR_HIDDEN_ATTRIBUTE = "data-cxh-hidden";
+var MIRROR_GUIDE_END_ATTRIBUTE = "data-cxh-guide-end";
 var WORKSPACE_INDENT_PROPERTY = "--dsh-workspace-indent";
+var THREAD_INDENT_PROPERTY2 = "--dsh-thread-indent";
 var GROUP_AXIS_PROPERTY = "--cxh-group-axis";
+var NATIVE_MEMBERS_ATTRIBUTE = "data-group-members-of";
+var NATIVE_MEMBER_ID_ATTRIBUTE = "data-group-member-id";
+var NATIVE_DELEGATED_ATTRIBUTE = "data-group-delegated-thread-id";
+var NATIVE_DELEGATED_GUIDE_ATTRIBUTE = "data-delegated-guide";
+var NATIVE_MEMBER_INDENT = "48px";
 var LEVEL_ATTRIBUTE = "data-cxh-level";
 var SIBLING_ATTRIBUTE2 = "data-cxh-sibling";
 var GUIDES_ATTRIBUTE = "data-cxh-guides";
@@ -1136,7 +1534,7 @@ var GUIDE_SELECTOR = '[role="group"][data-thread-guide]';
 var ELBOW_LEAVES_PX = 5;
 var DRAWN_STATE_ATTRIBUTE = "data-cxh-thread-status";
 var ROW_GAP_PX = 2;
-var ICON_PX = 14;
+var ICON_PX2 = 14;
 var MAX_ANCESTRY2 = 64;
 var WEB_HANDOFF_FOLDS_KEY = "codexhost.sidebar-thread-tree.web-handoff-folds.v1";
 var MAX_REMEMBERED_FOLDS = 200;
@@ -1167,25 +1565,12 @@ function threadIdOfRow(row, branch) {
   const parsed = threadIdOfRowKey(key);
   if (key !== null && parsed === null) return null;
   const owner = branch ?? (row ? (() => {
-    const closest = row.closest(`[role="group"], ${BRANCH_SELECTOR}`);
+    const closest = row.closest(`[role="group"], ${BRANCH_SELECTOR2}`);
     return closest?.hasAttribute("data-thread-branch") ? closest : null;
   })() : null);
   const branchId = owner?.getAttribute("data-thread-branch")?.trim() ?? "";
   if (branchId && branchId !== "true") return branchId;
   return parsed;
-}
-function webTimeLabel(at, now, chinese) {
-  const MIN = 6e4;
-  const HOUR = 36e5;
-  const DAY = 864e5;
-  const diff = Math.max(0, now - at);
-  const unit = (n, zh, en) => chinese ? `${String(n)}${zh}` : `${String(n)}${en}`;
-  if (diff < MIN) return chinese ? "\u521A\u521A" : "now";
-  if (diff < HOUR) return unit(Math.floor(diff / MIN), "\u5206\u949F", "min");
-  if (diff < DAY) return unit(Math.floor(diff / HOUR), "\u5C0F\u65F6", "h");
-  if (diff < 30 * DAY) return unit(Math.floor(diff / DAY), "\u5929", "d");
-  if (diff < 365 * DAY) return unit(Math.floor(diff / (30 * DAY)), "\u4E2A\u6708", "mo");
-  return unit(Math.floor(diff / (365 * DAY)), "\u5E74", "y");
 }
 function layoutOffset(element) {
   let x = 0;
@@ -1239,6 +1624,32 @@ function activateWebHandoffs(api, options = {}) {
       if (guideEnds.has(element)) continue;
       api.dom.mark(element, "guide-end");
       guideEnds.add(element);
+    }
+  };
+  const mirrorHidden = /* @__PURE__ */ new Set();
+  const setMirrorHidden = (next) => {
+    for (const element of [...mirrorHidden]) {
+      if (next.has(element)) continue;
+      element.removeAttribute(MIRROR_HIDDEN_ATTRIBUTE);
+      mirrorHidden.delete(element);
+    }
+    for (const element of next) {
+      if (mirrorHidden.has(element)) continue;
+      element.setAttribute(MIRROR_HIDDEN_ATTRIBUTE, "");
+      mirrorHidden.add(element);
+    }
+  };
+  const mirrorGuideEnds = /* @__PURE__ */ new Set();
+  const setMirrorGuideEnds = (next) => {
+    for (const element of [...mirrorGuideEnds]) {
+      if (next.has(element)) continue;
+      element.removeAttribute(MIRROR_GUIDE_END_ATTRIBUTE);
+      mirrorGuideEnds.delete(element);
+    }
+    for (const element of next) {
+      if (mirrorGuideEnds.has(element)) continue;
+      element.setAttribute(MIRROR_GUIDE_END_ATTRIBUTE, "");
+      mirrorGuideEnds.add(element);
     }
   };
   const setMark = (element, mark) => {
@@ -1339,9 +1750,18 @@ function activateWebHandoffs(api, options = {}) {
     });
   };
   const ownRowOfBranch = (branch) => {
-    for (const row of branch.querySelectorAll(ROW_SELECTOR2)) {
+    for (const row of branch.querySelectorAll(ROW_SELECTOR3)) {
       if (row.closest(MOUNT_SELECTOR)) continue;
-      if (row.closest(`[role="group"], ${BRANCH_SELECTOR}`) === branch) return row;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR2}`) === branch) return row;
+    }
+    return null;
+  };
+  const ownRowOfAnyBranch = (branch) => {
+    for (const row of branch.querySelectorAll(
+      `${ROW_SELECTOR3}, [${MIRROR_KEY_ATTRIBUTE}]`
+    )) {
+      if (row.closest(`.${GROUP_CLASS}`)) continue;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR2}`) === branch) return row;
     }
     return null;
   };
@@ -1349,10 +1769,10 @@ function activateWebHandoffs(api, options = {}) {
   const nativeBranches = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
     const lists = /* @__PURE__ */ new Map();
-    for (const branch of scope.querySelectorAll(BRANCH_SELECTOR)) {
+    for (const branch of scope.querySelectorAll(BRANCH_SELECTOR2)) {
       if (branch.closest(MOUNT_SELECTOR)) continue;
       const list = branch.parentElement;
-      if (!list || list.closest(BRANCH_SELECTOR)) continue;
+      if (!list || list.closest(BRANCH_SELECTOR2)) continue;
       const row = ownRowOfBranch(branch);
       const threadId = row ? threadIdOfRow(row, branch) : null;
       if (!row || !threadId) continue;
@@ -1367,149 +1787,16 @@ function activateWebHandoffs(api, options = {}) {
     const marked = scope.querySelector(PINNED_MARK_SELECTOR) !== null;
     const pinned = /* @__PURE__ */ new Set();
     for (const [list, entries] of lists) {
+      if (list.getAttribute("role") === "tree") continue;
       if (marked ? list.closest(PINNED_LIST_SELECTOR) !== null : entries.every(
-        ({ branch }) => branch.querySelector(ROW_SELECTOR2)?.getAttribute(PINNED_ROW_ATTRIBUTE) === "true"
+        ({ branch }) => branch.querySelector(ROW_SELECTOR3)?.getAttribute(PINNED_ROW_ATTRIBUTE2) === "true"
       ))
         pinned.add(list);
     }
     return pinned;
   };
   const chineseLocale = () => /^zh\b/iu.test(root.documentElement.lang || view.navigator.language || "");
-  const sampledIcon = (agent) => {
-    if (!agent) return null;
-    for (const icon of root.querySelectorAll(ICON_SELECTOR)) {
-      if (icon.getAttribute("data-harness-id") === agent && !icon.closest(MOUNT_SELECTOR))
-        return icon;
-    }
-    return null;
-  };
-  const isCleanTemplate = (row) => row.querySelector(ICON_SELECTOR) !== null && !row.hasAttribute(GROUP_ROOM_ATTRIBUTE) && row.querySelector(NON_PLAIN_ROW_SELECTOR) === null;
-  const templateRow = () => {
-    let pinned = null;
-    let other = null;
-    let fallbackClean = null;
-    let fallback = null;
-    for (const row of root.querySelectorAll(
-      `${ROW_SELECTOR2}[data-thread-depth="0"]`
-    )) {
-      if (row.closest(MOUNT_SELECTOR) || !row.closest(BRANCH_SELECTOR)) continue;
-      const clean = isCleanTemplate(row);
-      if (clean) fallbackClean ??= row;
-      fallback ??= row;
-      if (row.getAttribute("aria-selected") === "true" || row.hasAttribute("aria-expanded")) continue;
-      if (clean) {
-        if (row.getAttribute(PINNED_ROW_ATTRIBUTE) !== "true") return row;
-        pinned ??= row;
-      } else {
-        other ??= row;
-      }
-    }
-    return pinned ?? other ?? fallbackClean ?? fallback;
-  };
-  const drawnBranch = (threadId, info) => {
-    const template = templateRow();
-    const templateBranch = template?.closest(BRANCH_SELECTOR);
-    if (!template || !templateBranch) return null;
-    const branch = templateBranch.cloneNode(false);
-    let holder = branch;
-    const chain = [];
-    for (let node = template.parentElement; node && node !== templateBranch; node = node.parentElement)
-      chain.unshift(node);
-    for (const wrapper of chain) {
-      const copy = wrapper.cloneNode(false);
-      holder.append(copy);
-      holder = copy;
-    }
-    holder.append(template.cloneNode(true));
-    for (const element of [branch, ...branch.querySelectorAll("*")]) {
-      for (const name of [...element.getAttributeNames()]) {
-        if (name.startsWith("data-cxh-") || name === GROUP_ROOM_ATTRIBUTE) {
-          element.removeAttribute(name);
-        }
-      }
-    }
-    const mirror = mirrorOf(branch);
-    const row = mirror.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
-    if (!row) return null;
-    mirror.setAttribute("data-thread-branch", threadId);
-    row.setAttribute(MIRROR_KEY_ATTRIBUTE, `handoff:${threadId}`);
-    row.setAttribute("aria-selected", "false");
-    row.removeAttribute("aria-current");
-    row.removeAttribute("aria-expanded");
-    for (const element of row.querySelectorAll(SUMMARY_SELECTOR)) element.remove();
-    for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
-    for (const element of row.querySelectorAll(TITLE_PREFIX_SLOT_SELECTOR))
-      element.replaceChildren();
-    for (const element of mirror.querySelectorAll(NON_PLAIN_ROW_SELECTOR))
-      if (element !== row) element.remove();
-    const icon = row.querySelector(ICON_SELECTOR);
-    const agent = info.agent ?? "codex";
-    const sample = sampledIcon(agent);
-    let describedHarness;
-    const describeAgent = () => describedHarness ??= api.harnesses?.describe(agent);
-    const fillFallbackIcon = (target) => {
-      const described = describeAgent();
-      const name = described?.name ?? agent;
-      target.setAttribute("data-harness-id", agent);
-      target.setAttribute("role", "img");
-      target.setAttribute("aria-label", name);
-      target.setAttribute("title", name);
-      const image = root.createElement("img");
-      image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
-      image.width = ICON_PX;
-      image.height = ICON_PX;
-      image.alt = "";
-      image.draggable = false;
-      target.replaceChildren(image);
-    };
-    if (icon) {
-      if (sample) icon.replaceWith(sample.cloneNode(true));
-      else fillFallbackIcon(icon);
-    } else {
-      const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
-      if (identity) {
-        if (sample) identity.replaceChildren(sample.cloneNode(true));
-        else {
-          const badge = root.createElement("span");
-          badge.style.display = "inline-flex";
-          badge.style.alignItems = "center";
-          badge.style.justifyContent = "center";
-          badge.style.width = `${String(ICON_PX)}px`;
-          badge.style.height = `${String(ICON_PX)}px`;
-          badge.style.flexShrink = "0";
-          badge.style.color = "inherit";
-          fillFallbackIcon(badge);
-          identity.replaceChildren(badge);
-        }
-      }
-    }
-    const title = row.querySelector(TITLE_SELECTOR);
-    const titleText = title?.firstElementChild ?? title;
-    if (titleText) {
-      const fallbackTitle = info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
-      titleText.textContent = fallbackTitle;
-    }
-    const actions = row.querySelector(ROW_ACTIONS_SELECTOR);
-    const lead = actions?.parentElement?.firstElementChild;
-    let time = lead && lead !== actions ? lead : null;
-    if (!time) {
-      const trailing = title?.nextElementSibling;
-      time = trailing?.firstElementChild ?? null;
-      if (trailing && time) {
-        for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
-      }
-    }
-    for (const element of row.querySelectorAll(ROW_ACTIONS_SELECTOR)) element.remove();
-    if (time) {
-      time.removeAttribute("data-session-status");
-      time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
-      time.textContent = info.updatedAt === void 0 ? "" : webTimeLabel(info.updatedAt, now(), chineseLocale());
-    }
-    row.removeAttribute(PINNED_ROW_ATTRIBUTE);
-    row.removeAttribute("data-thread-sortable");
-    row.setAttribute("draggable", "false");
-    return mirror;
-  };
+  const drawnBranch = (threadId, info) => drawThreadBranch(root, api, now(), chineseLocale(), threadId, info);
   const unitOf = (group, wrapper) => group.units.find((unit) => group.wrappers.get(unit.threadId) === wrapper);
   const groupOf = (container) => {
     for (const group of groups.values()) if (group.mount.container === container) return group;
@@ -1527,7 +1814,9 @@ function activateWebHandoffs(api, options = {}) {
     saveFolds();
     apply();
     if (focused) {
-      const button = container.querySelector(`[${FOLD_ATTRIBUTE}="${chainKey}"]`);
+      const button = [...container.querySelectorAll(`[${FOLD_ATTRIBUTE}]`)].find(
+        (element) => element.getAttribute(FOLD_ATTRIBUTE) === chainKey
+      );
       button?.focus({ preventScroll: true });
     }
   };
@@ -1612,7 +1901,7 @@ function activateWebHandoffs(api, options = {}) {
   };
   const shows = (element) => element.offsetWidth > 0 && element.offsetHeight > 0 && view.getComputedStyle(element).visibility !== "hidden";
   const agentIconOf = (row) => {
-    const icon = row.querySelector(ICON_SELECTOR);
+    const icon = row.querySelector(ICON_SELECTOR2);
     if (icon) return icon;
     for (const selector of ICON_STAND_INS)
       for (const candidate of row.querySelectorAll(selector))
@@ -1620,7 +1909,7 @@ function activateWebHandoffs(api, options = {}) {
     return null;
   };
   const summaryStartOf = (row) => {
-    const summary = row.querySelector(SUMMARY_SELECTOR);
+    const summary = row.querySelector(SUMMARY_SELECTOR2);
     if (summary && shows(summary)) {
       const padding = Number.parseFloat(view.getComputedStyle(summary).paddingLeft);
       return layoutOffset(summary).x + (Number.isFinite(padding) ? padding : 0);
@@ -1628,14 +1917,14 @@ function activateWebHandoffs(api, options = {}) {
     for (const selector of TITLE_PREFIXES)
       for (const prefix of row.querySelectorAll(selector))
         if (shows(prefix)) return layoutOffset(prefix).x;
-    const title = row.querySelector(TITLE_SELECTOR);
+    const title = row.querySelector(TITLE_SELECTOR2);
     return title ? layoutOffset(title).x : null;
   };
   const markStandIns = (group) => {
     for (const wrapper of group.wrappers.values()) {
       const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
       if (!row) continue;
-      const standIn = row.hasAttribute(HANDED_OFF_ATTRIBUTE) && !row.querySelector(ICON_SELECTOR) ? agentIconOf(row) : null;
+      const standIn = row.hasAttribute(HANDED_OFF_ATTRIBUTE) && !row.querySelector(ICON_SELECTOR2) ? agentIconOf(row) : null;
       for (const marked of row.querySelectorAll(`[${ICON_MARK_ATTRIBUTE}]`))
         if (marked !== standIn) marked.removeAttribute(ICON_MARK_ATTRIBUTE);
       if (standIn && !standIn.hasAttribute(ICON_MARK_ATTRIBUTE))
@@ -1653,11 +1942,19 @@ function activateWebHandoffs(api, options = {}) {
       else if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
     };
     const box = layoutOffset(container);
-    const headRow = group.mode === "root" ? group.level === "group" ? group.host.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`) ?? null : group.host.querySelector(ROW_SELECTOR2) : container.querySelector(`.${UNIT_CLASS} [${MIRROR_KEY_ATTRIBUTE}]`);
+    if (group.level === "native-member") {
+      const roleName = group.memberRow?.querySelector(":scope > span:nth-of-type(2)");
+      if (roleName && shows(roleName))
+        set(container, "--cxh-title-x", px(layoutOffset(roleName).x - box.x));
+      setAttribute(container, GUIDES_ATTRIBUTE, null);
+      setAttribute(container, LEAD_ATTRIBUTE, null);
+      return;
+    }
+    const headRow = group.mode === "root" ? group.level === "group" ? group.host.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`) ?? null : ownRowOfAnyBranch(group.host) : container.querySelector(`.${UNIT_CLASS} [${MIRROR_KEY_ATTRIBUTE}]`);
     const start = headRow ? summaryStartOf(headRow) : null;
     if (start !== null) set(container, "--cxh-title-x", px(start - box.x));
     const headIcon = headRow ? iconOrRow(headRow) : null;
-    const iconMiddle = (icon) => layoutOffset(icon).y + (icon.offsetHeight || ICON_PX) / 2;
+    const iconMiddle = (icon) => layoutOffset(icon).y + (icon.offsetHeight || ICON_PX2) / 2;
     const olderUnits = [...container.children].filter(
       (child) => child instanceof view.HTMLElement && child.getAttribute(SIBLING_ATTRIBUTE2) === "older"
     );
@@ -1700,11 +1997,13 @@ function activateWebHandoffs(api, options = {}) {
     let elbow = Number.parseFloat(drawn.getPropertyValue("width"));
     if (Number.isFinite(guideX)) guideX += layoutOffset(group.host).x - box.x;
     if (!Number.isFinite(guideX) || !Number.isFinite(elbow) || elbow <= 0) {
-      const parentRow = group.host.parentElement?.parentElement?.querySelector(ROW_SELECTOR2);
+      const parentRow = group.host.parentElement?.parentElement?.querySelector(
+        `${ROW_SELECTOR3}, [${MIRROR_KEY_ATTRIBUTE}]`
+      );
       const parentIcon = parentRow ? agentIconOf(parentRow) : null;
       const ownIcon = agentIconOf(headRow);
       if (!parentIcon || !ownIcon) return;
-      guideX = layoutOffset(parentIcon).x + (parentIcon.offsetWidth || ICON_PX) / 2 + 0.5 - box.x;
+      guideX = layoutOffset(parentIcon).x + (parentIcon.offsetWidth || ICON_PX2) / 2 + 0.5 - box.x;
       elbow = layoutOffset(ownIcon).x - box.x - guideX - 6;
     }
     set(container, "--cxh-guide-x", px(guideX));
@@ -1773,20 +2072,31 @@ function activateWebHandoffs(api, options = {}) {
         wrapper.className = UNIT_CLASS;
       }
       let signature;
+      const indentTag = group.threadIndent ?? "";
       if (unit.native) {
         mirrored.add(unit.native);
-        signature = `mirror:${mirrors.signature(unit.native)}`;
+        signature = `mirror:${mirrors.signature(unit.native)}:${indentTag}`;
         if (wrapper.dataset.signature !== signature || wrapper.dataset.native !== "1") {
-          wrapper.replaceChildren(mirrorOf(unit.native));
+          const copy = mirrorOf(unit.native);
+          if (group.level === "group" || group.level === "native-member") {
+            const copyRow = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+            for (const prefix of copyRow?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
+              prefix.removeAttribute(PREFIX_ATTRIBUTE);
+              prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE, "");
+            }
+          }
+          alignBranchThreadIndent(copy, group.threadIndent);
+          wrapper.replaceChildren(copy);
           wrapper.dataset.native = "1";
         }
       } else {
         const described = info(unit.threadId) ?? {};
         signature = `drawn:${JSON.stringify(described)}:${chineseLocale() ? "zh" : "en"}:${String(
           Math.floor(now() / 6e4)
-        )}`;
+        )}:${indentTag}`;
         if (wrapper.dataset.signature !== signature || wrapper.dataset.native !== "0") {
           const drawn = drawnBranch(unit.threadId, described);
+          if (drawn) alignBranchThreadIndent(drawn, group.threadIndent);
           wrapper.replaceChildren(...drawn ? [drawn] : []);
           wrapper.dataset.native = "0";
         }
@@ -1795,11 +2105,11 @@ function activateWebHandoffs(api, options = {}) {
           const open = unit.threadId === activeThreadId;
           setAttribute(row2, "aria-selected", String(open));
           setAttribute(row2, "aria-current", open ? "page" : null);
-          setAttribute(row2, DRAWN_STATE_ATTRIBUTE, busy.get(unit.threadId) ?? null);
+          setAttribute(row2, DRAWN_STATE_ATTRIBUTE, busyStateOf(unit.threadId) ?? null);
         }
       }
       wrapper.dataset.signature = signature;
-      if (group.level === "group") {
+      if (group.level === "group" || group.level === "native-member") {
         const branch = wrapper.firstElementChild;
         if (branch instanceof view.HTMLElement) {
           if (group.indent) branch.style.setProperty(WORKSPACE_INDENT_PROPERTY, group.indent);
@@ -1827,19 +2137,49 @@ function activateWebHandoffs(api, options = {}) {
     if (container.style.getPropertyValue("--cxh-gap") !== gap)
       container.style.setProperty("--cxh-gap", gap);
   };
+  const busyStateOf = (threadId) => {
+    const fromHandoffs = busy.get(threadId);
+    if (fromHandoffs) return fromHandoffs;
+    const nodes = latestTree?.nodes;
+    const node = isRecord2(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+    const status = isRecord2(node) ? node.status : void 0;
+    return status === "running" || status === "waiting" ? status : void 0;
+  };
   const stateOf = (threadId, native) => {
-    const state = busy.get(threadId);
+    const state = busyStateOf(threadId);
     if (state === "running") return "running";
     if (state === "waiting") return "pending";
-    const status = native?.querySelector(ROW_SELECTOR2)?.querySelector("[data-session-status]")?.getAttribute("data-session-status");
+    const status = native?.querySelector(ROW_SELECTOR3)?.querySelector("[data-session-status]")?.getAttribute("data-session-status");
     if (status === "ongoing") return "running";
     if (status === "warning") return "pending";
     return status === "done" ? "unread" : null;
   };
+  const treeNodeInfo = (threadId) => {
+    if (Object.hasOwn(handoffs.threads, threadId)) return handoffs.threads[threadId];
+    const nodes = latestTree?.nodes;
+    const node = isRecord2(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+    if (!isRecord2(node)) return void 0;
+    const result = {};
+    if (typeof node.title === "string" && node.title.trim().length > 0) result.title = node.title;
+    if (typeof node.harnessId === "string" && node.harnessId.trim().length > 0)
+      result.agent = node.harnessId;
+    if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+      result.updatedAt = node.updatedAtMs;
+    if (node.archived === true) result.archived = true;
+    return result;
+  };
+  const updatedAtOf = (threadId) => {
+    const nodes = latestTree?.nodes;
+    const node = isRecord2(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+    if (isRecord2(node) && typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+      return node.updatedAtMs;
+    const fromHandoffs = Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId]?.updatedAt : void 0;
+    return typeof fromHandoffs === "number" && Number.isFinite(fromHandoffs) ? fromHandoffs : void 0;
+  };
   const titleOf = (threadId, native, info) => {
     const described = info(threadId);
-    const agentId = native?.querySelector(ICON_SELECTOR)?.getAttribute("data-harness-id")?.trim() || described?.agent || "codex";
-    return native?.querySelector(ROW_SELECTOR2)?.querySelector(TITLE_SELECTOR)?.textContent?.trim() || described?.title?.trim() || api.harnesses?.describe(agentId)?.name || (agentId === "codex" ? "Codex" : agentId);
+    const agentId = native?.querySelector(ICON_SELECTOR2)?.getAttribute("data-harness-id")?.trim() || described?.agent || "codex";
+    return native?.querySelector(ROW_SELECTOR3)?.querySelector(TITLE_SELECTOR2)?.textContent?.trim() || described?.title?.trim() || api.harnesses?.describe(agentId)?.name || (agentId === "codex" ? "Codex" : agentId);
   };
   const wayUpFrom = (threadId) => {
     const way = /* @__PURE__ */ new Set();
@@ -1853,6 +2193,11 @@ function activateWebHandoffs(api, options = {}) {
       const threadId = threadIdOfRow(row);
       if (threadId) return threadId;
     }
+    for (const row of root.querySelectorAll(`[${NATIVE_DELEGATED_ATTRIBUTE}][aria-selected="true"]`)) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const threadId = row.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
+      if (threadId) return threadId;
+    }
     return null;
   };
   const apply = () => {
@@ -1863,7 +2208,11 @@ function activateWebHandoffs(api, options = {}) {
     }
     if (disposed || api.signal.aborted) return;
     const lists = nativeBranches();
-    const info = (threadId) => Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
+    const groupContext = options.groupHandoffs?.groupContext();
+    const seatHistoryActive = Boolean(
+      groupContext?.hasWatchGroups && groupContext.enabled && groupContext.snapshot !== null
+    );
+    const info = (threadId) => seatHistoryActive ? treeNodeInfo(threadId) : Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
     const corroborated = new Set(handoffs.corroborated);
     const describable = (threadId) => {
       const described = info(threadId);
@@ -1886,17 +2235,27 @@ function activateWebHandoffs(api, options = {}) {
       ([newest]) => newest !== void 0 && parentOf(newest) !== void 0
     );
     const nextMarks = /* @__PURE__ */ new Map();
+    const nextMirrorHidden = /* @__PURE__ */ new Set();
+    const nextGuideEnds = /* @__PURE__ */ new Set();
+    const nextMirrorGuideEnds = /* @__PURE__ */ new Set();
     const liveGroups = /* @__PURE__ */ new Set();
     const mirrored = /* @__PURE__ */ new Set();
     const hosts = /* @__PURE__ */ new Set();
     const holding = /* @__PURE__ */ new Set();
     const groupHostedHeads = /* @__PURE__ */ new Set();
-    const openInRooms = /* @__PURE__ */ new Map();
-    const placeChain = (key, level, drawable, branchOf, position) => {
+    const openInFolds = /* @__PURE__ */ new Map();
+    const nextOrphanFormer = /* @__PURE__ */ new Map();
+    const childGroups = /* @__PURE__ */ new Map();
+    const touchChildGroup = (children, group) => {
+      let placed = childGroups.get(children);
+      if (!placed) childGroups.set(children, placed = []);
+      if (group && !placed.includes(group)) placed.push(group);
+    };
+    const placeChain = (key, level, chain, drawable, branchOf, position, copyOf = (threadId) => branchOf.get(threadId) ?? null, atHead = false) => {
       const present = drawable.filter((threadId) => branchOf.has(threadId));
       const [head] = drawable;
       if (present.length === 0 || drawable.length < 2 || head === void 0) return void 0;
-      const topmost = present.reduce(
+      const topmost = atHead && branchOf.has(head) ? head : present.reduce(
         (best, threadId) => (position.get(threadId) ?? 0) < (position.get(best) ?? 0) ? threadId : best
       );
       const mode = topmost === head ? "root" : "virtual";
@@ -1905,12 +2264,12 @@ function activateWebHandoffs(api, options = {}) {
       const groupKey = `${key}\0${head}`;
       liveGroups.add(groupKey);
       hosts.add(host);
-      const chainKey = handoffChainKey(drawable);
+      const chainKey = handoffChainKeyAmong(chain, drawable);
       const older = drawable.slice(1);
       reveal(chainKey, older);
       const counts = { running: 0, pending: 0, unread: 0 };
       for (const threadId of older) {
-        const state = stateOf(threadId, branchOf.get(threadId) ?? null);
+        const state = stateOf(threadId, copyOf(threadId));
         if (state) counts[state] += 1;
       }
       const fold = {
@@ -1919,14 +2278,14 @@ function activateWebHandoffs(api, options = {}) {
         count: older.length,
         ...counts,
         children: busyBelow(older),
-        title: titleOf(head, branchOf.get(head) ?? null, info)
+        title: titleOf(head, copyOf(head), info)
       };
       const units = [
         ...mode === "virtual" ? [head] : [],
         ...fold.expanded ? older : []
       ].map((threadId) => ({
         threadId,
-        native: branchOf.get(threadId) ?? null,
+        native: copyOf(threadId),
         older: threadId !== head
       }));
       for (const threadId of present) {
@@ -1956,10 +2315,13 @@ function activateWebHandoffs(api, options = {}) {
           host,
           mode,
           level,
+          anchor: null,
+          memberRow: null,
           guides: false,
           followed: false,
           foldContainer: null,
           indent: null,
+          threadIndent: null,
           mount,
           wrappers: /* @__PURE__ */ new Map(),
           units,
@@ -1975,7 +2337,7 @@ function activateWebHandoffs(api, options = {}) {
       if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
       return group;
     };
-    const placeGroupChain = (list, slot, drawable, branchOf) => {
+    const placeGroupChain = (list, slot, chain, drawable, branchOf, copyOf = (threadId) => branchOf.get(threadId) ?? null) => {
       const [head, ...older] = drawable;
       if (head === void 0 || older.length === 0) return;
       groupHostedHeads.add(head);
@@ -1984,10 +2346,11 @@ function activateWebHandoffs(api, options = {}) {
         if (branch) nextMarks.set(branch, "hidden");
         holding.add(threadId);
       }
-      const chainKey = handoffChainKey(drawable);
+      const chainKey = handoffChainKeyAmong(chain, drawable);
       reveal(chainKey, older);
-      if (opened !== null && older.some((threadId) => openWay.has(threadId))) {
-        if (!openInRooms.has(slot.roomId)) openInRooms.set(slot.roomId, opened);
+      if (opened !== null && drawable.some((threadId) => openWay.has(threadId))) {
+        if (!openInFolds.has(slot.foldKey))
+          openInFolds.set(slot.foldKey, { threadId: opened, former: slot.kind === "former" });
       }
       const host = slot.wrapper;
       if (!host || !host.isConnected) return;
@@ -1996,7 +2359,7 @@ function activateWebHandoffs(api, options = {}) {
       hosts.add(host);
       const counts = { running: 0, pending: 0, unread: 0 };
       for (const threadId of older) {
-        const state = stateOf(threadId, branchOf.get(threadId) ?? null);
+        const state = stateOf(threadId, copyOf(threadId));
         if (state) counts[state] += 1;
       }
       const fold = {
@@ -2005,11 +2368,11 @@ function activateWebHandoffs(api, options = {}) {
         count: older.length,
         ...counts,
         children: busyBelow(older),
-        title: titleOf(head, branchOf.get(head) ?? null, info)
+        title: titleOf(head, copyOf(head), info)
       };
       const units = (fold.expanded ? older : []).map((threadId) => ({
         threadId,
-        native: branchOf.get(threadId) ?? null,
+        native: copyOf(threadId),
         older: true
       }));
       let group = groups.get(groupKey);
@@ -2031,10 +2394,13 @@ function activateWebHandoffs(api, options = {}) {
           host,
           mode: "root",
           level: "group",
+          anchor: null,
+          memberRow: null,
           guides: true,
           followed: slot.followed,
           foldContainer: slot.foldContainer,
           indent: slot.indent,
+          threadIndent: "0px",
           mount,
           wrappers: /* @__PURE__ */ new Map(),
           units,
@@ -2047,6 +2413,7 @@ function activateWebHandoffs(api, options = {}) {
       group.followed = slot.followed;
       group.foldContainer = slot.foldContainer;
       group.indent = slot.indent;
+      group.threadIndent = "0px";
       group.units = units;
       group.fold = fold;
       renderUnits(group, info, mirrored);
@@ -2056,14 +2423,768 @@ function activateWebHandoffs(api, options = {}) {
     const listed = [...lists].map(([list, entries]) => {
       const position = /* @__PURE__ */ new Map();
       const branchOf = /* @__PURE__ */ new Map();
+      const nestedNative = /* @__PURE__ */ new Map();
       entries.forEach(({ branch, threadId }, index) => {
         if (branchOf.has(threadId)) return;
         branchOf.set(threadId, branch);
         position.set(threadId, index);
+        for (const nested of branch.querySelectorAll(BRANCH_SELECTOR2)) {
+          if (nested.closest(MOUNT_SELECTOR)) continue;
+          const nestedId = threadOfBranch(nested);
+          const parentGroup = nested.parentElement;
+          if (!nestedId || nestedNative.has(nestedId) || !parentGroup || parentGroup.getAttribute("role") !== "group")
+            continue;
+          nestedNative.set(nestedId, { branch: nested, topAncestor: threadId, parentGroup });
+        }
       });
-      return { list, position, branchOf, inPinned: pinned.has(list) };
+      const mirroredNested = /* @__PURE__ */ new Map();
+      const roomsInList = groupContext?.foldingRooms.get(list);
+      if (roomsInList) {
+        for (const roomState of roomsInList.values()) {
+          if (!roomState.expanded) continue;
+          for (const wrapper of roomState.memberWrappers.values()) {
+            const copy = wrapper.firstElementChild;
+            if (!(copy instanceof view.HTMLElement) || !copy.hasAttribute("data-thread-branch"))
+              continue;
+            for (const nested of copy.querySelectorAll(BRANCH_SELECTOR2)) {
+              if (nested.closest(`.${GROUP_CLASS}`)) continue;
+              const nestedRow = ownRowOfAnyBranch(nested);
+              const nestedId = nestedRow ? threadIdOfRow(nestedRow, nested) : null;
+              const parentGroup = nested.parentElement;
+              if (!nestedId || mirroredNested.has(nestedId) || !parentGroup || parentGroup.getAttribute("role") !== "group")
+                continue;
+              mirroredNested.set(nestedId, {
+                branch: nested,
+                roomId: roomState.roomId,
+                foldKey: roomState.foldKey,
+                parentGroup
+              });
+            }
+          }
+        }
+      }
+      return {
+        list,
+        position,
+        branchOf,
+        nestedNative,
+        mirroredNested,
+        inPinned: pinned.has(list)
+      };
     });
     const listedAnywhere = new Set(listed.flatMap(({ branchOf }) => [...branchOf.keys()]));
+    const branchElsewhere = (threadId, except) => {
+      for (const { list, branchOf } of listed) {
+        if (list === except) continue;
+        const branch = branchOf.get(threadId);
+        if (branch) return branch;
+      }
+      for (const { list, nestedNative } of listed) {
+        if (list === except) continue;
+        const nested = nestedNative.get(threadId);
+        if (nested) return nested.branch;
+      }
+      return null;
+    };
+    const suppressedChainsByList = /* @__PURE__ */ new Map();
+    const consumedByList = /* @__PURE__ */ new Map();
+    const listedByList = new Map(listed.map((entry) => [entry.list, entry]));
+    const emptyBranchMap = /* @__PURE__ */ new Map();
+    const emptyNestedNative = /* @__PURE__ */ new Map();
+    const emptyMirroredNested = /* @__PURE__ */ new Map();
+    const addSuppressed = (list, headId) => {
+      let set = suppressedChainsByList.get(list);
+      if (!set) suppressedChainsByList.set(list, set = /* @__PURE__ */ new Set());
+      set.add(headId);
+    };
+    const addConsumed = (list, threadId) => {
+      let set = consumedByList.get(list);
+      if (!set) consumedByList.set(list, set = /* @__PURE__ */ new Set());
+      set.add(threadId);
+    };
+    if (groupContext?.enabled) {
+      for (const [list, memberIds] of groupContext.nativeRecentMemberIds) {
+        const entry = listedByList.get(list);
+        for (const chain of allChains) {
+          const [head, ...older] = chain;
+          if (!head || !memberIds.has(head)) continue;
+          addSuppressed(list, head);
+          if (!entry) continue;
+          for (const id of older) {
+            const top = entry.branchOf.get(id);
+            if (top) nextMarks.set(top, "hidden");
+            const nested = entry.nestedNative.get(id);
+            if (nested) {
+              nextMarks.set(nested.branch, "hidden");
+              touchChildGroup(nested.parentGroup);
+            }
+          }
+        }
+      }
+    }
+    const mountSeatFold = (groupKey, host, level, chainKey, head, headNative, older, copyOf, layout) => {
+      liveGroups.add(groupKey);
+      hosts.add(level === "native-member" ? layout.memberRow ?? host : host);
+      const resolveInfo = layout.infoOverride ?? info;
+      const resolveState = layout.stateOverride ?? stateOf;
+      const counts = { running: 0, pending: 0, unread: 0 };
+      for (const threadId of older) {
+        const state = resolveState(threadId, copyOf(threadId));
+        if (state) counts[state] += 1;
+      }
+      const fold = {
+        chainKey,
+        expanded: isFoldExpanded(chainKey),
+        count: older.length,
+        ...counts,
+        children: busyBelow(older),
+        title: layout.titleOverride?.trim() || titleOf(head, headNative, resolveInfo)
+      };
+      const units = (fold.expanded ? older : []).map((threadId) => ({
+        threadId,
+        native: copyOf(threadId),
+        older: true
+      }));
+      let group = groups.get(groupKey);
+      if (group && (group.host !== host || group.level !== level || !group.mount.container.isConnected)) {
+        disposeGroup(groupKey);
+        group = void 0;
+      }
+      if (!group) {
+        const mount = host.closest(MOUNT_SELECTOR) ? (() => {
+          const container = root.createElement("div");
+          host.append(container);
+          return { container, dispose: () => container.remove() };
+        })() : api.dom.mount(host, "append");
+        if (!mount) return void 0;
+        mount.container.classList.add(GROUP_CLASS);
+        mount.container.setAttribute("role", "group");
+        mount.container.setAttribute("data-mode", "root");
+        if (level !== "top") mount.container.setAttribute(LEVEL_ATTRIBUTE, level);
+        wire(mount.container);
+        group = {
+          key: groupKey,
+          host,
+          mode: "root",
+          level,
+          anchor: layout.anchor ?? null,
+          memberRow: layout.memberRow ?? null,
+          guides: layout.guides,
+          followed: layout.followed,
+          foldContainer: layout.foldContainer,
+          indent: layout.indent,
+          threadIndent: layout.threadIndent,
+          mount,
+          wrappers: /* @__PURE__ */ new Map(),
+          units,
+          foldLine: null,
+          fold
+        };
+        groups.set(groupKey, group);
+      }
+      group.anchor = layout.anchor ?? null;
+      group.memberRow = layout.memberRow ?? null;
+      group.guides = layout.guides;
+      group.followed = layout.followed;
+      group.foldContainer = layout.foldContainer;
+      group.indent = layout.indent;
+      group.threadIndent = layout.threadIndent;
+      group.units = units;
+      group.fold = fold;
+      renderUnits(group, resolveInfo, mirrored);
+      if (level === "native-member" && layout.anchor) {
+        if (layout.anchor.nextElementSibling !== group.mount.container)
+          layout.anchor.after(group.mount.container);
+      } else if (host.lastElementChild !== group.mount.container) {
+        host.append(group.mount.container);
+      }
+      return group;
+    };
+    if (seatHistoryActive && groupContext?.snapshot) {
+      const parsed = parseGroupSeats(groupContext.snapshot);
+      const chainByHead = /* @__PURE__ */ new Map();
+      const chainByMember = /* @__PURE__ */ new Map();
+      for (const chain of allChains) {
+        const [head] = chain;
+        if (!head) continue;
+        chainByHead.set(head, chain);
+        for (const member of chain) chainByMember.set(member, chain);
+      }
+      const nativeGroupsByList = /* @__PURE__ */ new Map();
+      for (const nativeGroup of groupContext.nativeGroups) {
+        let byRoom = nativeGroupsByList.get(nativeGroup.list);
+        if (!byRoom) nativeGroupsByList.set(nativeGroup.list, byRoom = /* @__PURE__ */ new Map());
+        byRoom.set(nativeGroup.roomId, nativeGroup);
+      }
+      const sectionLists = [];
+      const seenLists = /* @__PURE__ */ new Set();
+      for (const entry of listed) {
+        if (entry.inPinned && !nativeGroupsByList.has(entry.list)) continue;
+        seenLists.add(entry.list);
+        sectionLists.push(entry.list);
+      }
+      for (const list of nativeGroupsByList.keys()) {
+        if (seenLists.has(list)) continue;
+        seenLists.add(list);
+        sectionLists.push(list);
+      }
+      for (const list of sectionLists) {
+        const entry = listedByList.get(list);
+        const isPinnedSection = entry?.inPinned ?? false;
+        const branchOf = entry?.branchOf ?? emptyBranchMap;
+        const nestedNative = entry?.nestedNative ?? emptyNestedNative;
+        const mirroredNested = entry?.mirroredNested ?? emptyMirroredNested;
+        const foldingRooms = isPinnedSection ? /* @__PURE__ */ new Map() : groupContext.foldingRooms.get(list) ?? /* @__PURE__ */ new Map();
+        const nativeRooms = nativeGroupsByList.get(list) ?? /* @__PURE__ */ new Map();
+        const sectionRoomIds = /* @__PURE__ */ new Set([...foldingRooms.keys(), ...nativeRooms.keys()]);
+        const nativeRoleRowBySeat = /* @__PURE__ */ new Map();
+        const delegatedRowById = /* @__PURE__ */ new Map();
+        for (const nativeGroup of nativeRooms.values()) {
+          const membersEl = nativeGroup.membersContainer;
+          if (!membersEl || !membersEl.isConnected) continue;
+          for (const child of membersEl.children) {
+            if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
+            const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
+            if (memberId) nativeRoleRowBySeat.set(seatKeyOf(nativeGroup.roomId, memberId), child);
+          }
+          for (const delegatedRow of membersEl.querySelectorAll(
+            `[${NATIVE_DELEGATED_ATTRIBUTE}]`
+          )) {
+            if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
+            const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
+            if (threadId && !delegatedRowById.has(threadId)) delegatedRowById.set(threadId, delegatedRow);
+          }
+        }
+        const nativeInList = (threadId) => branchOf.get(threadId) ?? nestedNative.get(threadId)?.branch ?? null;
+        const copyOf = (threadId) => isPinnedSection ? branchElsewhere(threadId, list) ?? nativeInList(threadId) : nativeInList(threadId) ?? branchElsewhere(threadId, list);
+        const sectionInfo = (threadId) => {
+          const base = info(threadId);
+          const delegatedRow = delegatedRowById.get(threadId);
+          if (!delegatedRow) return base;
+          const title = base?.title ?? delegatedRow.getAttribute("aria-label")?.trim();
+          const agent = base?.agent ?? delegatedRow.querySelector(ICON_SELECTOR2)?.getAttribute("data-harness-id")?.trim();
+          if (!title && !agent) return base;
+          return {
+            ...base,
+            ...title ? { title } : {},
+            ...agent ? { agent } : {}
+          };
+        };
+        const sectionDescribable = (threadId) => {
+          const described = sectionInfo(threadId);
+          return described?.archived !== true && (Boolean(described?.title) || corroborated.has(threadId));
+        };
+        const sectionStateOf = (threadId, native) => {
+          const base = stateOf(threadId, native);
+          if (base !== null) return base;
+          const status = delegatedRowById.get(threadId)?.querySelector("[data-group-status]")?.getAttribute("data-group-status");
+          if (status === "ongoing") return "running";
+          if (status === "warning") return "pending";
+          return null;
+        };
+        const findIncumbentInList = (roomId, memberId) => {
+          if (isPinnedSection) return null;
+          const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, memberId)) ?? [];
+          for (const inc of incumbents) {
+            const slot = options.groupHandoffs?.slot(list, inc);
+            if (slot && slot.kind === "member" && slot.roomId === roomId) return inc;
+          }
+          for (const inc of incumbents) {
+            if (nestedNative.has(inc)) return inc;
+          }
+          for (const inc of incumbents) {
+            if (branchOf.has(inc)) return inc;
+          }
+          return null;
+        };
+        const hasNativeSeatIncumbent = (roomId, memberId) => {
+          const nativeGroup = nativeRooms.get(roomId);
+          if (!nativeGroup) return false;
+          if (nativeGroup.membersContainer && nativeGroup.membersContainer.isConnected)
+            return nativeRoleRowBySeat.has(seatKeyOf(roomId, memberId));
+          return (parsed.incumbentsBySeat.get(seatKeyOf(roomId, memberId))?.length ?? 0) > 0;
+        };
+        const hasVisibleIncumbent = (roomId, memberId) => nativeRooms.has(roomId) ? hasNativeSeatIncumbent(roomId, memberId) : findIncumbentInList(roomId, memberId) !== null;
+        const ownedByPlainChain = /* @__PURE__ */ new Set();
+        if (!isPinnedSection) {
+          for (const chain of allChains) {
+            const [head, ...rest] = chain;
+            if (!head || rest.length === 0) continue;
+            if (parsed.activeMemberThreads.has(head) || parsed.formerRefsByThread.has(head))
+              continue;
+            const activeHere = parentOf(head) === void 0 ? branchOf.has(head) || !listedAnywhere.has(head) && describable(head) && rest.some((id) => branchOf.has(id)) : nestedNative.has(head) && rest.some((id) => nestedNative.has(id));
+            if (activeHere) for (const id of rest) ownedByPlainChain.add(id);
+          }
+        }
+        const consumed = /* @__PURE__ */ new Set();
+        const seatOlderByIncumbent = /* @__PURE__ */ new Map();
+        const nativeSeatOlderBySeat = /* @__PURE__ */ new Map();
+        const orphanByRoom = /* @__PURE__ */ new Map();
+        const nativeOrphanByRoom = /* @__PURE__ */ new Map();
+        const historyOrderFor = (threadId, fallbackOrder, roomId) => {
+          const refs = parsed.formerRefsByThread.get(threadId);
+          const matching = refs?.find((ref) => ref.roomId === roomId);
+          return matching?.historyOrder ?? refs?.[0]?.historyOrder ?? fallbackOrder;
+        };
+        for (const [threadId, refs] of parsed.formerRefsByThread) {
+          if (consumed.has(threadId) || ownedByPlainChain.has(threadId)) continue;
+          const memberChain = chainByMember.get(threadId);
+          const memberChainHead = memberChain?.[0];
+          if (memberChain && memberChainHead && memberChainHead !== threadId) {
+            if (parsed.formerRefsByThread.has(memberChainHead)) continue;
+            if (parsed.activeMemberThreads.has(memberChainHead)) {
+              const resolved = resolveFormerSeatForList(
+                refs,
+                sectionRoomIds,
+                hasVisibleIncumbent,
+                groupContext.rememberedRoomOf(threadId)
+              );
+              if (!resolved) continue;
+              const matchesHead = nativeRooms.has(resolved.roomId) ? parsed.incumbentsBySeat.get(seatKeyOf(resolved.roomId, resolved.memberId))?.includes(memberChainHead) ?? false : findIncumbentInList(resolved.roomId, resolved.memberId) === memberChainHead;
+              if (!matchesHead) continue;
+            }
+          }
+          const target = resolveFormerSeatForList(
+            refs,
+            sectionRoomIds,
+            hasVisibleIncumbent,
+            groupContext.rememberedRoomOf(threadId)
+          );
+          if (!target) continue;
+          const chain = chainByHead.get(threadId);
+          const rawPull = chain ?? [threadId];
+          const candidates = rawPull.filter(
+            (id) => !parsed.activeMemberThreads.has(id) && !consumed.has(id)
+          );
+          if (candidates.length === 0) continue;
+          const nativeGroup = nativeRooms.get(target.roomId);
+          if (nativeGroup) {
+            const showable = candidates.filter(
+              (id) => copyOf(id) !== null || sectionDescribable(id)
+            );
+            if (showable.length === 0) continue;
+            if (chain && nativeGroup.isRecent) addSuppressed(list, threadId);
+            if (hasNativeSeatIncumbent(target.roomId, target.memberId)) {
+              const seatKey = seatKeyOf(target.roomId, target.memberId);
+              let bucket = nativeSeatOlderBySeat.get(seatKey);
+              if (!bucket) {
+                const incumbent2 = parsed.incumbentsBySeat.get(seatKey)?.[0] ?? null;
+                bucket = {
+                  roomId: target.roomId,
+                  memberId: target.memberId,
+                  incumbent: incumbent2,
+                  entries: []
+                };
+                nativeSeatOlderBySeat.set(seatKey, bucket);
+              }
+              showable.forEach((id, idx) => {
+                consumed.add(id);
+                bucket.entries.push({
+                  threadId: id,
+                  updatedAtMs: updatedAtOf(id),
+                  historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
+                  chainOrder: idx
+                });
+              });
+            } else {
+              let listForRoom = nativeOrphanByRoom.get(target.roomId);
+              if (!listForRoom) nativeOrphanByRoom.set(target.roomId, listForRoom = []);
+              showable.forEach((id, idx) => {
+                consumed.add(id);
+                listForRoom.push({
+                  threadId: id,
+                  updatedAtMs: updatedAtOf(id),
+                  historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
+                  chainOrder: idx
+                });
+              });
+            }
+            continue;
+          }
+          if (isPinnedSection) continue;
+          const incumbent = findIncumbentInList(target.roomId, target.memberId);
+          if (incumbent !== null) {
+            const showable = candidates.filter((id) => copyOf(id) !== null || describable(id));
+            if (showable.length === 0) continue;
+            if (chain) addSuppressed(list, threadId);
+            let bucket = seatOlderByIncumbent.get(incumbent);
+            if (!bucket) {
+              bucket = { roomId: target.roomId, memberId: target.memberId, entries: [] };
+              seatOlderByIncumbent.set(incumbent, bucket);
+            }
+            showable.forEach((id, idx) => {
+              consumed.add(id);
+              bucket.entries.push({
+                threadId: id,
+                updatedAtMs: updatedAtOf(id),
+                historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
+                chainOrder: idx
+              });
+            });
+          } else {
+            const roomState = foldingRooms.get(target.roomId);
+            if (!roomState) continue;
+            const hasAnyIncumbent = (parsed.incumbentsBySeat.get(seatKeyOf(target.roomId, target.memberId))?.length ?? 0) > 0;
+            const hasBranchInList = candidates.some((id) => nativeInList(id) !== null);
+            if (!roomState.isRecent) {
+              if (!hasBranchInList) continue;
+              const headBranch = nativeInList(threadId);
+              const headRowKey = headBranch ? ownRowOfBranch(headBranch)?.getAttribute("data-row-key") ?? "" : "";
+              if (headRowKey.startsWith("linked:")) continue;
+            }
+            if (hasAnyIncumbent && !hasBranchInList) continue;
+            const showable = candidates.filter((id) => copyOf(id) !== null || describable(id));
+            if (showable.length === 0) continue;
+            if (chain) addSuppressed(list, threadId);
+            let listForRoom = orphanByRoom.get(target.roomId);
+            if (!listForRoom) orphanByRoom.set(target.roomId, listForRoom = []);
+            showable.forEach((id, idx) => {
+              consumed.add(id);
+              listForRoom.push({
+                threadId: id,
+                updatedAtMs: updatedAtOf(id),
+                historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
+                chainOrder: idx
+              });
+            });
+          }
+        }
+        for (const [seatKey, incumbents] of parsed.incumbentsBySeat) {
+          const sep = seatKey.indexOf("\0");
+          if (sep <= 0) continue;
+          const roomId = seatKey.slice(0, sep);
+          const memberId = seatKey.slice(sep + 1);
+          const nativeGroup = nativeRooms.get(roomId);
+          if (!nativeGroup || !hasNativeSeatIncumbent(roomId, memberId)) continue;
+          for (const incumbent of incumbents) {
+            const ownChain = chainByHead.get(incumbent);
+            if (!ownChain) continue;
+            if (nativeGroup.isRecent) addSuppressed(list, incumbent);
+            const ownOlder = ownChain.slice(1).filter(
+              (id) => !parsed.activeMemberThreads.has(id) && !consumed.has(id) && (copyOf(id) !== null || sectionDescribable(id))
+            );
+            if (ownOlder.length === 0) continue;
+            let bucket = nativeSeatOlderBySeat.get(seatKey);
+            if (!bucket) {
+              bucket = { roomId, memberId, incumbent, entries: [] };
+              nativeSeatOlderBySeat.set(seatKey, bucket);
+            }
+            ownOlder.forEach((id, idx) => {
+              consumed.add(id);
+              bucket.entries.push({
+                threadId: id,
+                updatedAtMs: updatedAtOf(id),
+                historyOrder: parsed.maxHistoryOrder + 1,
+                chainOrder: idx
+              });
+            });
+          }
+        }
+        for (const [incumbent, bucket] of seatOlderByIncumbent) {
+          const ownChain = chainByHead.get(incumbent);
+          if (!ownChain) continue;
+          addSuppressed(list, incumbent);
+          const ownOlder = ownChain.slice(1).filter(
+            (id) => !parsed.activeMemberThreads.has(id) && !consumed.has(id) && (copyOf(id) !== null || describable(id))
+          );
+          ownOlder.forEach((id, idx) => {
+            consumed.add(id);
+            bucket.entries.push({
+              threadId: id,
+              updatedAtMs: updatedAtOf(id),
+              historyOrder: parsed.maxHistoryOrder + 1,
+              chainOrder: idx
+            });
+          });
+        }
+        const hideThreadInList = (threadId) => {
+          const top = branchOf.get(threadId);
+          if (top) nextMarks.set(top, "hidden");
+          const nested = nestedNative.get(threadId);
+          if (nested) {
+            nextMarks.set(nested.branch, "hidden");
+            touchChildGroup(nested.parentGroup);
+          }
+          const mirroredEntry = mirroredNested.get(threadId);
+          if (mirroredEntry) {
+            nextMirrorHidden.add(mirroredEntry.branch);
+            touchChildGroup(mirroredEntry.parentGroup);
+          }
+          holding.add(threadId);
+        };
+        for (const nativeGroup of nativeRooms.values()) {
+          const { roomId, rowKey, isRecent, membersContainer } = nativeGroup;
+          for (const bucket of nativeSeatOlderBySeat.values()) {
+            if (bucket.roomId !== roomId) continue;
+            const sorted = [...bucket.entries].sort(compareSeatOlder);
+            const older = sorted.map((item) => item.threadId);
+            if (older.length === 0) continue;
+            const chainKey = seatFoldKey(roomId, bucket.memberId);
+            reveal(chainKey, older);
+            if (isRecent) {
+              for (const threadId of older) hideThreadInList(threadId);
+            }
+          }
+          const roomOrphans = nativeOrphanByRoom.get(roomId) ?? [];
+          if (roomOrphans.length > 0) {
+            const sorted = [...roomOrphans].sort(compareSeatOlder);
+            if (isRecent) {
+              for (const item of sorted) hideThreadInList(item.threadId);
+            }
+            const mapped = sorted.map((item) => {
+              const native = copyOf(item.threadId);
+              const state = sectionStateOf(item.threadId, native);
+              const status = state === "running" ? "ongoing" : state === "pending" ? "warning" : state === "unread" ? "done" : null;
+              return {
+                threadId: item.threadId,
+                native,
+                ownTopBranch: isRecent ? branchOf.get(item.threadId) ?? null : null,
+                status,
+                drawn: native === null ? {
+                  info: sectionInfo(item.threadId) ?? {},
+                  busy: busyStateOf(item.threadId) ?? (state === "running" || state === "pending" ? state === "running" ? "running" : "waiting" : null),
+                  open: item.threadId === opened
+                } : null
+              };
+            });
+            if (opened !== null && sorted.some((item) => openWay.has(item.threadId))) {
+              if (!openInFolds.has(rowKey))
+                openInFolds.set(rowKey, { threadId: opened, former: true });
+            }
+            let byRoom = nextOrphanFormer.get(list);
+            if (!byRoom) nextOrphanFormer.set(list, byRoom = /* @__PURE__ */ new Map());
+            byRoom.set(roomId, mapped);
+          }
+          if (!membersContainer || !membersContainer.isConnected) continue;
+          for (const child of [...membersContainer.children]) {
+            if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
+            const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
+            if (!memberId) continue;
+            const bucket = nativeSeatOlderBySeat.get(seatKeyOf(roomId, memberId));
+            if (!bucket || bucket.entries.length === 0) continue;
+            const sorted = [...bucket.entries].sort(compareSeatOlder);
+            const older = sorted.map((item) => item.threadId);
+            if (older.length === 0) continue;
+            let anchor = child;
+            for (let next = child.nextElementSibling; next; next = next.nextElementSibling) {
+              if (next.matches(MOUNT_SELECTOR)) continue;
+              if (next.hasAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)) break;
+              if (next instanceof view.HTMLElement) anchor = next;
+            }
+            const roleTitle = child.getAttribute("aria-label")?.trim() || child.querySelector(":scope > span:nth-of-type(2)")?.textContent?.trim() || null;
+            mountSeatFold(
+              `native-member\0${rowKey}\0${memberId}`,
+              membersContainer,
+              "native-member",
+              seatFoldKey(roomId, memberId),
+              bucket.incumbent ?? memberId,
+              bucket.incumbent ? copyOf(bucket.incumbent) : null,
+              older,
+              copyOf,
+              {
+                guides: false,
+                followed: false,
+                foldContainer: null,
+                indent: NATIVE_MEMBER_INDENT,
+                threadIndent: "0px",
+                anchor,
+                memberRow: child,
+                titleOverride: roleTitle,
+                infoOverride: sectionInfo,
+                stateOverride: sectionStateOf
+              }
+            );
+          }
+          const touchedGuides = /* @__PURE__ */ new Set();
+          for (const delegatedRow of membersContainer.querySelectorAll(
+            `[${NATIVE_DELEGATED_ATTRIBUTE}]`
+          )) {
+            if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
+            const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
+            if (!threadId || !consumed.has(threadId)) continue;
+            const branch = delegatedRow.parentElement;
+            const guide = branch?.parentElement;
+            if (branch && guide && guide.hasAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE)) {
+              nextMarks.set(branch, "hidden");
+              touchedGuides.add(guide);
+            } else {
+              nextMarks.set(delegatedRow, "hidden");
+            }
+          }
+          const orderedGuides = [...touchedGuides].sort((a, b) => {
+            const aNested = a.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
+            const bNested = b.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
+            return aNested - bNested;
+          });
+          for (const guide of orderedGuides) {
+            const directBranches = [...guide.children].filter(
+              (el) => el instanceof view.HTMLElement && !el.matches(MOUNT_SELECTOR)
+            );
+            const visibleBranches = directBranches.filter((b) => nextMarks.get(b) !== "hidden");
+            if (visibleBranches.length === 0 && directBranches.length > 0) {
+              nextMarks.set(guide, "hidden");
+            } else if (visibleBranches.length > 0) {
+              const lastVisible = visibleBranches.at(-1);
+              if (lastVisible && lastVisible !== directBranches.at(-1))
+                nextGuideEnds.add(lastVisible);
+            }
+          }
+        }
+        for (const [incumbent, bucket] of seatOlderByIncumbent) {
+          const sorted = [...bucket.entries].sort(compareSeatOlder);
+          const older = sorted.map((item) => item.threadId);
+          if (older.length === 0) continue;
+          const chainKey = seatFoldKey(bucket.roomId, bucket.memberId);
+          reveal(chainKey, older);
+          for (const threadId of older) hideThreadInList(threadId);
+          const slot = options.groupHandoffs?.slot(list, incumbent);
+          if (slot && slot.kind === "member") {
+            groupHostedHeads.add(incumbent);
+            if (opened !== null && (openWay.has(incumbent) || older.some((threadId) => openWay.has(threadId)))) {
+              if (!openInFolds.has(slot.foldKey))
+                openInFolds.set(slot.foldKey, { threadId: opened, former: false });
+            }
+            if (slot.wrapper && slot.wrapper.isConnected) {
+              mountSeatFold(
+                `group\0${listKey(list)}\0${slot.roomId}\0${incumbent}`,
+                slot.wrapper,
+                "group",
+                chainKey,
+                incumbent,
+                copyOf(incumbent),
+                older,
+                copyOf,
+                {
+                  guides: true,
+                  followed: slot.followed,
+                  foldContainer: slot.foldContainer,
+                  indent: slot.indent,
+                  threadIndent: "0px"
+                }
+              );
+            }
+            continue;
+          }
+          const nested = nestedNative.get(incumbent);
+          if (nested) {
+            const ancestorSlot = options.groupHandoffs?.slot(list, nested.topAncestor);
+            if (ancestorSlot && ancestorSlot.kind === "member") {
+              if (opened !== null && (openWay.has(incumbent) || older.some((threadId) => openWay.has(threadId)))) {
+                if (!openInFolds.has(ancestorSlot.foldKey))
+                  openInFolds.set(ancestorSlot.foldKey, { threadId: opened, former: false });
+              }
+              const mirroredHost = mirroredNested.get(incumbent);
+              if (mirroredHost && mirroredHost.branch.isConnected) {
+                const headRow = ownRowOfAnyBranch(mirroredHost.branch);
+                const threadIndent = headRow?.style.getPropertyValue(THREAD_INDENT_PROPERTY2).trim() || null;
+                const group = mountSeatFold(
+                  `seat-child\0${listKey(list)}\0${incumbent}`,
+                  mirroredHost.branch,
+                  "child",
+                  chainKey,
+                  incumbent,
+                  nested.branch,
+                  older,
+                  copyOf,
+                  {
+                    guides: false,
+                    followed: false,
+                    foldContainer: null,
+                    indent: null,
+                    threadIndent
+                  }
+                );
+                if (group) touchChildGroup(mirroredHost.parentGroup, group);
+              }
+            } else if (nested.branch.isConnected) {
+              const headRow = ownRowOfBranch(nested.branch);
+              const threadIndent = headRow?.style.getPropertyValue(THREAD_INDENT_PROPERTY2).trim() || null;
+              const group = mountSeatFold(
+                `seat-child\0${listKey(list)}\0${incumbent}`,
+                nested.branch,
+                "child",
+                chainKey,
+                incumbent,
+                nested.branch,
+                older,
+                copyOf,
+                {
+                  guides: false,
+                  followed: false,
+                  foldContainer: null,
+                  indent: null,
+                  threadIndent
+                }
+              );
+              if (group) touchChildGroup(nested.parentGroup, group);
+            }
+            continue;
+          }
+          const topBranch = branchOf.get(incumbent);
+          if (topBranch && topBranch.isConnected) {
+            mountSeatFold(
+              `seat-top\0${listKey(list)}\0${incumbent}`,
+              topBranch,
+              "top",
+              chainKey,
+              incumbent,
+              topBranch,
+              older,
+              copyOf,
+              {
+                guides: false,
+                followed: false,
+                foldContainer: null,
+                indent: null,
+                threadIndent: "0px"
+              }
+            );
+          }
+        }
+        for (const [roomId, entries] of orphanByRoom) {
+          const roomState = foldingRooms.get(roomId);
+          if (!roomState || entries.length === 0) continue;
+          const sorted = [...entries].sort(compareSeatOlder);
+          const mapped = sorted.map((item) => {
+            const native = copyOf(item.threadId);
+            const ownTopBranch = branchOf.get(item.threadId) ?? null;
+            const nested = nestedNative.get(item.threadId);
+            if (nested) {
+              nextMarks.set(nested.branch, "hidden");
+              touchChildGroup(nested.parentGroup);
+            }
+            const mirroredEntry = mirroredNested.get(item.threadId);
+            if (mirroredEntry) {
+              nextMirrorHidden.add(mirroredEntry.branch);
+              touchChildGroup(mirroredEntry.parentGroup);
+            }
+            const state = stateOf(item.threadId, native);
+            const status = state === "running" ? "ongoing" : state === "pending" ? "warning" : state === "unread" ? "done" : null;
+            return {
+              threadId: item.threadId,
+              native,
+              ownTopBranch,
+              status,
+              drawn: native === null ? {
+                info: info(item.threadId) ?? {},
+                busy: busyStateOf(item.threadId) ?? null,
+                open: item.threadId === opened
+              } : null
+            };
+          });
+          if (opened !== null && sorted.some((item) => openWay.has(item.threadId))) {
+            if (!openInFolds.has(roomState.foldKey))
+              openInFolds.set(roomState.foldKey, { threadId: opened, former: true });
+          }
+          let byRoom = nextOrphanFormer.get(list);
+          if (!byRoom) nextOrphanFormer.set(list, byRoom = /* @__PURE__ */ new Map());
+          byRoom.set(roomId, mapped);
+        }
+        if (!isPinnedSection) {
+          for (const id of consumed) addConsumed(list, id);
+        }
+      }
+    }
     for (const chain of chains) {
       const shown = chain.filter(
         (threadId) => listedAnywhere.has(threadId) || describable(threadId)
@@ -2071,23 +3192,28 @@ function activateWebHandoffs(api, options = {}) {
       const [newest] = shown;
       if (newest === void 0 || shown.length < 2) continue;
       for (const { list, position, branchOf, inPinned } of listed) {
+        if (suppressedChainsByList.get(list)?.has(chain[0] ?? "") || consumedByList.get(list)?.has(newest))
+          continue;
         if (!shown.some((threadId) => branchOf.has(threadId))) continue;
         if (!branchOf.has(newest) && (inPinned || listedAnywhere.has(newest))) continue;
-        const drawable = shown.filter(
-          (threadId) => branchOf.has(threadId) || !inPinned && describable(threadId)
-        );
+        const copyOf = (threadId) => branchOf.get(threadId) ?? branchElsewhere(threadId, list);
         const slot = !inPinned && branchOf.has(newest) ? options.groupHandoffs?.slot(list, newest) : void 0;
         if (slot) {
-          placeGroupChain(list, slot, drawable, branchOf);
+          const drawable = shown.filter(
+            (threadId) => copyOf(threadId) !== null || describable(threadId)
+          );
+          placeGroupChain(list, slot, chain, drawable, branchOf, copyOf);
         } else {
-          placeChain(listKey(list), "top", drawable, branchOf, position);
+          const drawable = shown.filter(
+            (threadId) => copyOf(threadId) !== null || describable(threadId)
+          );
+          placeChain(listKey(list), "top", chain, drawable, branchOf, position, copyOf, inPinned);
         }
       }
     }
-    const nextGuideEnds = /* @__PURE__ */ new Set();
     const branchesOf = /* @__PURE__ */ new Map();
     for (const branch of (root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root).querySelectorAll(
-      BRANCH_SELECTOR
+      BRANCH_SELECTOR2
     )) {
       if (branch.closest(MOUNT_SELECTOR)) continue;
       const threadId = threadOfBranch(branch);
@@ -2096,11 +3222,17 @@ function activateWebHandoffs(api, options = {}) {
       if (!list) branchesOf.set(threadId, list = []);
       list.push(branch);
     }
-    const childGroups = /* @__PURE__ */ new Map();
+    const ownerListOf = (branch) => {
+      for (const list of lists.keys()) if (list.contains(branch)) return list;
+      return null;
+    };
     for (const chain of childChains) {
       const parentId = parentOf(chain[0] ?? "");
       if (parentId === void 0) continue;
       for (const parentBranch2 of branchesOf.get(parentId) ?? []) {
+        const ownerList = ownerListOf(parentBranch2);
+        if (ownerList && (suppressedChainsByList.get(ownerList)?.has(chain[0] ?? "") || consumedByList.get(ownerList)?.has(chain[0] ?? "")))
+          continue;
         const children = parentBranch2.querySelector(':scope > [role="group"]');
         if (!children) continue;
         const position = /* @__PURE__ */ new Map();
@@ -2113,31 +3245,52 @@ function activateWebHandoffs(api, options = {}) {
           position.set(threadId, index);
         });
         const drawable = chain.filter((threadId) => branchOf.has(threadId));
-        const group = placeChain(`child\0${listKey(children)}`, "child", drawable, branchOf, position);
+        const group = placeChain(
+          `child\0${listKey(children)}`,
+          "child",
+          chain,
+          drawable,
+          branchOf,
+          position
+        );
         if (!group) continue;
-        let placed = childGroups.get(children);
-        if (!placed) childGroups.set(children, placed = []);
-        placed.push(group);
+        touchChildGroup(children, group);
       }
     }
     for (const [children, placed] of childGroups) {
-      const shown = [...children.children].filter(
-        (child) => child instanceof view.HTMLElement && child.hasAttribute("data-thread-branch") && nextMarks.get(child) !== "hidden"
+      const isMirroredGroup = children.closest(MOUNT_SELECTOR) !== null;
+      const isChildHidden = (child) => isMirroredGroup ? nextMirrorHidden.has(child) : nextMarks.get(child) === "hidden";
+      const allChildren = [...children.children];
+      const shown = allChildren.filter(
+        (child) => child instanceof view.HTMLElement && child.hasAttribute("data-thread-branch") && !isChildHidden(child)
       );
+      if (shown.length === 0 && allChildren.length > 0 && allChildren.every(
+        (child) => child instanceof view.HTMLElement && child.hasAttribute("data-thread-branch") && isChildHidden(child)
+      )) {
+        if (isMirroredGroup) nextMirrorHidden.add(children);
+        else nextMarks.set(children, "hidden");
+        continue;
+      }
       const sample = shown[0];
       const guides = children.matches(GUIDE_SELECTOR) && sample !== void 0 && repaintsGuide(sample, view);
       const last = shown.at(-1);
-      if (guides && last && last !== children.lastElementChild) nextGuideEnds.add(last);
+      const addGuideEnd = (element) => {
+        if (isMirroredGroup) nextMirrorGuideEnds.add(element);
+        else nextGuideEnds.add(element);
+      };
+      if (guides && last && last !== children.lastElementChild) addGuideEnd(last);
       for (const group of placed) {
         group.guides = guides;
         group.followed = shown.indexOf(group.host) < shown.length - 1;
-        if (guides) nextGuideEnds.add(group.host);
+        if (guides) addGuideEnd(group.host);
       }
     }
     for (const key of [...groups.keys()]) if (!liveGroups.has(key)) disposeGroup(key);
     for (const [element, mark] of nextMarks) setMark(element, mark);
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     setGuideEnds(nextGuideEnds);
+    setMirrorHidden(nextMirrorHidden);
+    setMirrorGuideEnds(nextMirrorGuideEnds);
     mirrors.release(mirrored);
     for (const host of observedHosts) {
       if (hosts.has(host)) continue;
@@ -2152,7 +3305,8 @@ function activateWebHandoffs(api, options = {}) {
     for (const group of groups.values()) measure(group);
     for (const head of groupHostedHeads) holding.delete(head);
     tellClaims(holding);
-    options.groupHandoffs?.publishOpens(openInRooms);
+    options.groupHandoffs?.publishOpens(openInFolds);
+    options.groupHandoffs?.publishOrphanFormer(nextOrphanFormer);
   };
   const scheduleApply = () => {
     if (disposed || applyScheduled) return;
@@ -2167,7 +3321,7 @@ function activateWebHandoffs(api, options = {}) {
     }
   };
   const touchesSidebarFallback = (mutation, target) => target.closest(SIDEBAR_REGION_SELECTOR3) !== null || [...mutation.addedNodes, ...mutation.removedNodes].some(
-    (node) => node.nodeType === 1 && (node.matches(SIDEBAR_REGION_SELECTOR3) || node.querySelector(`${SIDEBAR_REGION_SELECTOR3}, ${BRANCH_SELECTOR}`) !== null)
+    (node) => node.nodeType === 1 && (node.matches(SIDEBAR_REGION_SELECTOR3) || node.querySelector(`${SIDEBAR_REGION_SELECTOR3}, ${BRANCH_SELECTOR2}`) !== null)
   );
   const sidebarObserver = createSidebarObserver(root, view, {
     attributeFilter: [
@@ -2175,7 +3329,12 @@ function activateWebHandoffs(api, options = {}) {
       "data-thread-branch",
       "data-session-status",
       "aria-selected",
-      "aria-current"
+      "aria-current",
+      "aria-expanded",
+      NATIVE_MEMBERS_ATTRIBUTE,
+      NATIVE_MEMBER_ID_ATTRIBUTE,
+      NATIVE_DELEGATED_ATTRIBUTE,
+      "data-group-status"
     ],
     onMutations(mutations, attached) {
       if (disposed) return;
@@ -2206,6 +3365,24 @@ function activateWebHandoffs(api, options = {}) {
     subtree: false
   });
   let below = "[]";
+  let seatTreeDigest = "";
+  const computeSeatTreeDigest = () => {
+    const ctx = options.groupHandoffs?.groupContext();
+    if (!ctx?.hasWatchGroups || !ctx.enabled || !ctx.snapshot) return "";
+    const ids = referencedSeatThreads(ctx.snapshot);
+    if (ids.length === 0) return "";
+    const nodes = latestTree?.nodes;
+    return JSON.stringify(
+      ids.map((id) => {
+        const node = isRecord2(nodes) && Object.hasOwn(nodes, id) ? nodes[id] : void 0;
+        return [
+          id,
+          isRecord2(node) ? [node.title, node.harnessId, node.status, node.archived, node.updatedAtMs] : null,
+          busyBelow([id])
+        ];
+      })
+    );
+  };
   const syncHandoffs = () => {
     if (disposed) return;
     const next = mergeHandoffs(latestTree, externalLinks.values());
@@ -2215,21 +3392,23 @@ function activateWebHandoffs(api, options = {}) {
         (threadId) => busyBelow([threadId])
       )
     );
+    const nextSeatTreeDigest = computeSeatTreeDigest();
     if (sameHandoffs(
       { links: next.links, threads: next.threads },
       { links: handoffs.links, threads: handoffs.threads }
-    ) && JSON.stringify(next.corroborated) === JSON.stringify(handoffs.corroborated) && JSON.stringify([...nextBusy]) === JSON.stringify([...busy]) && nextBelow === below)
+    ) && JSON.stringify(next.corroborated) === JSON.stringify(handoffs.corroborated) && JSON.stringify([...nextBusy]) === JSON.stringify([...busy]) && nextBelow === below && nextSeatTreeDigest === seatTreeDigest)
       return;
     handoffs = next;
     busy = nextBusy;
     below = nextBelow;
+    seatTreeDigest = nextSeatTreeDigest;
     scheduleApply();
   };
-  const stopWatching = threads.watchTree((tree) => {
+  const stopWatching = typeof threads.watchTree === "function" ? threads.watchTree((tree) => {
     if (disposed) return;
     latestTree = tree;
     syncHandoffs();
-  });
+  }) : () => void 0;
   const stopThreadLinks = api.signal.aborted ? () => void 0 : subscribeThreadLinks(root, (next) => {
     if (disposed) return;
     if (!applyThreadLinksSnapshot(externalLinks, next)) return;
@@ -2251,11 +3430,16 @@ function activateWebHandoffs(api, options = {}) {
     }
   }
   const stopGroupSlots = options.groupHandoffs?.subscribeSlots(scheduleApply);
+  const stopGroupContext = options.groupHandoffs?.subscribeContext(() => {
+    seatTreeDigest = computeSeatTreeDigest();
+    scheduleApply();
+  });
   const timer = view.setInterval(scheduleApply, 6e4);
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     stopGroupSlots?.();
+    stopGroupContext?.();
     stopWatching();
     stopThreadLinks();
     stopSession?.();
@@ -2270,10 +3454,13 @@ function activateWebHandoffs(api, options = {}) {
       for (const element of [...marks.keys()]) setMark(element, null);
       setGuideEnds(/* @__PURE__ */ new Set());
     }
+    setMirrorHidden(/* @__PURE__ */ new Set());
+    setMirrorGuideEnds(/* @__PURE__ */ new Set());
     marks.clear();
     guideEnds.clear();
     tellClaims(/* @__PURE__ */ new Set());
     options.groupHandoffs?.publishOpens(/* @__PURE__ */ new Map());
+    options.groupHandoffs?.publishOrphanFormer(/* @__PURE__ */ new Map());
   };
   api.track(dispose);
   return dispose;
@@ -2282,7 +3469,7 @@ function activateWebHandoffs(api, options = {}) {
 // src/web/group-web.ts
 var ROOM_ATTRIBUTE = "data-group-room-id";
 var ROW_KEY_ATTRIBUTE = "data-row-key";
-var ROW_SELECTOR3 = `[${ROW_KEY_ATTRIBUTE}]`;
+var ROW_SELECTOR4 = `[${ROW_KEY_ATTRIBUTE}]`;
 var RECENT_KEY = "recent-group:";
 var COUNT_KEYS = ["group:", "pinned-group:"];
 var COPY_KEYS = [RECENT_KEY, "group:", "pinned-group:"];
@@ -2291,15 +3478,26 @@ var PROJECT_ATTRIBUTE = "data-sidebar-group";
 var SECTION_ATTRIBUTE = "data-sidebar-custom-section";
 var PINNED_SELECTOR = '[data-sidebar-pinned="true"]';
 var PINNED_MARK_SELECTOR2 = "[data-sidebar-pinned]";
-var PINNED_ROW_ATTRIBUTE2 = "data-thread-pinned";
+var PINNED_ROW_ATTRIBUTE3 = "data-thread-pinned";
 var GROUP_ROW_ATTRIBUTE = "data-cxh-group-row";
+var GROUP_DRAWN_ATTRIBUTE = "data-cxh-group-drawn";
 var SEAT_CLASS = "cxh-group-seat";
-var PREFIX_ATTRIBUTE = "data-group-prefix";
-var PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
-var MIRROR_PREFIX_ATTRIBUTE = "data-cxh-group-prefix";
-var BRANCH_SELECTOR2 = "[data-thread-branch]";
+var DRAWN_AVATARS_CLASS = "cxh-group-drawn-avatars";
+var DRAWN_STACK_CLASS = "cxh-group-drawn-stack";
+var DRAWN_AVATAR_CLASS = "cxh-group-drawn-avatar";
+var DRAWN_HARNESS_CLASS = "cxh-group-drawn-harness";
+var DRAWN_EMPTY_CLASS = "cxh-group-drawn-empty";
+var DRAWN_TITLE_CLASS = "cxh-group-drawn-title";
+var ROLE_AVATAR_SELECTOR = "[data-role-avatar]";
+var MAX_STACKED_AVATARS = 3;
+var DRAWN_AVATAR_PX = 20;
+var DRAWN_HARNESS_ICON_PX = 12;
+var PREFIX_ATTRIBUTE2 = "data-group-prefix";
+var PREFIX_SELECTOR2 = `[${PREFIX_ATTRIBUTE2}]`;
+var MIRROR_PREFIX_ATTRIBUTE2 = "data-cxh-group-prefix";
+var BRANCH_SELECTOR3 = "[data-thread-branch]";
 var STATUS_ATTRIBUTE = "data-session-status";
-var ICON_SELECTOR2 = "[data-harness-id]";
+var ICON_SELECTOR3 = "[data-harness-id]";
 var ICON_MARK_ATTRIBUTE2 = "data-cxh-icon";
 var ICON_STAND_INS2 = [
   "[data-thread-icon-toggle]",
@@ -2307,9 +3505,16 @@ var ICON_STAND_INS2 = [
   "[data-group-prefix]",
   "[data-role-badge]"
 ];
-var TITLE_SELECTOR2 = "[data-session-title]";
+var TITLE_SELECTOR3 = "[data-session-title]";
 var FORMER_SEAT_ATTRIBUTE = "data-cxh-former-seat";
 var FORMER_FOLD_ATTRIBUTE = "data-group-former-fold";
+var DRAWN_STATE_ATTRIBUTE2 = "data-cxh-thread-status";
+var NATIVE_EXPAND_SELECTOR = "button[data-group-expand]";
+var NATIVE_MEMBERS_ATTRIBUTE2 = "data-group-members-of";
+var NATIVE_MEMBER_ID_ATTRIBUTE2 = "data-group-member-id";
+var NATIVE_DELEGATED_ATTRIBUTE2 = "data-group-delegated-thread-id";
+var NATIVE_FORMER_CLASS = "cxh-native-group-former";
+var NATIVE_FORMER_INDENT = "25px";
 var MEMBER_ANCHOR_SELECTORS = [
   "[data-harness-id]",
   "[data-cxh-role-agent]",
@@ -2321,7 +3526,7 @@ var MEMBER_ANCHOR_SELECTORS = [
 var INDENT_PROPERTY = "--dsh-workspace-indent";
 var LEVEL_PX = 24;
 var GUIDE_GAP_PX = 10;
-var SUMMARY_SELECTOR2 = "[data-thread-summary]";
+var SUMMARY_SELECTOR3 = "[data-thread-summary]";
 var RING_SELECTOR = "[data-thread-ring]";
 var WEB_PREFERENCES_KEY = "codexhost.web.preferences.v1:ui-workspace";
 var FOLD_GROUP_MEMBERS_SETTING = "foldGroupMembers";
@@ -2348,14 +3553,70 @@ function createThreadClaims() {
     }
   };
 }
+var EMPTY_GROUP_CONTEXT = {
+  hasWatchGroups: false,
+  enabled: false,
+  snapshot: null,
+  snapshotVersion: 0,
+  seatHistoryVersion: 0,
+  foldingRooms: /* @__PURE__ */ new Map(),
+  nativeGroups: [],
+  nativeRecentMemberIds: /* @__PURE__ */ new Map(),
+  rememberedRoomOf: () => null
+};
 function sameSlot(a, b) {
-  return a !== void 0 && a.roomId === b.roomId && a.wrapper === b.wrapper && a.foldContainer === b.foldContainer && a.followed === b.followed && a.indent === b.indent && a.revision === b.revision;
+  return a !== void 0 && a.roomId === b.roomId && a.foldKey === b.foldKey && a.kind === b.kind && a.wrapper === b.wrapper && a.foldContainer === b.foldContainer && a.followed === b.followed && a.indent === b.indent && a.revision === b.revision;
+}
+function sameFoldingRoom(a, b) {
+  if (a === void 0 || a.roomId !== b.roomId || a.foldKey !== b.foldKey || a.name !== b.name || a.expanded !== b.expanded || a.isRecent !== b.isRecent || a.foldContainer !== b.foldContainer || a.indent !== b.indent || a.revision !== b.revision || a.memberWrappers.size !== b.memberWrappers.size)
+    return false;
+  for (const [threadId, wrapper] of b.memberWrappers) {
+    if (a.memberWrappers.get(threadId) !== wrapper) return false;
+  }
+  return true;
+}
+function sameContext(a, b) {
+  if (a.hasWatchGroups !== b.hasWatchGroups || a.enabled !== b.enabled || a.snapshotVersion !== b.snapshotVersion || a.seatHistoryVersion !== b.seatHistoryVersion || a.foldingRooms.size !== b.foldingRooms.size || a.nativeGroups.length !== b.nativeGroups.length || a.nativeRecentMemberIds.size !== b.nativeRecentMemberIds.size)
+    return false;
+  for (const [list, nextRooms] of b.foldingRooms) {
+    const prevRooms = a.foldingRooms.get(list);
+    if (!prevRooms || prevRooms.size !== nextRooms.size) return false;
+    for (const [roomId, room] of nextRooms) {
+      if (!sameFoldingRoom(prevRooms.get(roomId), room)) return false;
+    }
+  }
+  for (let i = 0; i < b.nativeGroups.length; i += 1) {
+    const left = a.nativeGroups[i];
+    const right = b.nativeGroups[i];
+    if (!left || !right || left.roomId !== right.roomId || left.rowKey !== right.rowKey || left.name !== right.name || left.list !== right.list || left.isRecent !== right.isRecent || left.groupRow !== right.groupRow || left.membersContainer !== right.membersContainer)
+      return false;
+  }
+  for (const [list, nextIds] of b.nativeRecentMemberIds) {
+    const prevIds = a.nativeRecentMemberIds.get(list);
+    if (!prevIds || prevIds.size !== nextIds.size) return false;
+    for (const id of nextIds) if (!prevIds.has(id)) return false;
+  }
+  return true;
+}
+function sameOrphanList(a, b) {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right || left.threadId !== right.threadId || left.native !== right.native || left.ownTopBranch !== right.ownTopBranch || left.status !== right.status || JSON.stringify(left.drawn) !== JSON.stringify(right.drawn))
+      return false;
+  }
+  return true;
 }
 function createGroupHandoffBridge() {
   let slots = /* @__PURE__ */ new Map();
   let opens = /* @__PURE__ */ new Map();
+  let context = EMPTY_GROUP_CONTEXT;
+  let orphanFormer = /* @__PURE__ */ new Map();
   const slotListeners = /* @__PURE__ */ new Set();
   const openListeners = /* @__PURE__ */ new Set();
+  const contextListeners = /* @__PURE__ */ new Set();
+  const orphanListeners = /* @__PURE__ */ new Set();
   return {
     slot: (list, threadId) => slots.get(list)?.get(threadId),
     subscribeSlots(listener) {
@@ -2364,11 +3625,25 @@ function createGroupHandoffBridge() {
         slotListeners.delete(listener);
       };
     },
-    openInRoom: (roomId) => opens.get(roomId) ?? null,
+    openInFold: (foldKey) => opens.get(foldKey) ?? null,
     subscribeOpens(listener) {
       openListeners.add(listener);
       return () => {
         openListeners.delete(listener);
+      };
+    },
+    groupContext: () => context,
+    subscribeContext(listener) {
+      contextListeners.add(listener);
+      return () => {
+        contextListeners.delete(listener);
+      };
+    },
+    orphanFormerOf: (list, roomId) => orphanFormer.get(list)?.get(roomId) ?? [],
+    subscribeOrphanFormer(listener) {
+      orphanListeners.add(listener);
+      return () => {
+        orphanListeners.delete(listener);
       };
     },
     publishSlots(next) {
@@ -2396,8 +3671,9 @@ function createGroupHandoffBridge() {
     publishOpens(next) {
       let equal = next.size === opens.size;
       if (equal) {
-        for (const [roomId, threadId] of next) {
-          if (opens.get(roomId) !== threadId) {
+        for (const [foldKey, open] of next) {
+          const prev = opens.get(foldKey);
+          if (!prev || prev.threadId !== open.threadId || prev.former !== open.former) {
             equal = false;
             break;
           }
@@ -2406,30 +3682,64 @@ function createGroupHandoffBridge() {
       if (equal) return;
       opens = new Map(next);
       for (const listener of [...openListeners]) listener();
+    },
+    publishContext(next) {
+      if (sameContext(context, next)) return;
+      context = {
+        ...next,
+        foldingRooms: new Map(
+          [...next.foldingRooms].map(([list, rooms]) => [
+            list,
+            new Map(
+              [...rooms].map(([roomId, room]) => [
+                roomId,
+                { ...room, memberWrappers: new Map(room.memberWrappers) }
+              ])
+            )
+          ])
+        ),
+        nativeGroups: [...next.nativeGroups],
+        nativeRecentMemberIds: new Map(
+          [...next.nativeRecentMemberIds].map(([list, ids]) => [list, new Set(ids)])
+        )
+      };
+      for (const listener of [...contextListeners]) listener();
+    },
+    publishOrphanFormer(next) {
+      let equal = next.size === orphanFormer.size;
+      if (equal) {
+        for (const [list, nextRooms] of next) {
+          const prevRooms = orphanFormer.get(list);
+          if (!prevRooms || prevRooms.size !== nextRooms.size) {
+            equal = false;
+            break;
+          }
+          for (const [roomId, entries] of nextRooms) {
+            if (!sameOrphanList(prevRooms.get(roomId), entries)) {
+              equal = false;
+              break;
+            }
+          }
+          if (!equal) break;
+        }
+      }
+      if (equal) return;
+      orphanFormer = new Map(
+        [...next].map(([list, rooms]) => [
+          list,
+          new Map([...rooms].map(([roomId, entries]) => [roomId, [...entries]]))
+        ])
+      );
+      for (const listener of [...orphanListeners]) listener();
     }
   };
 }
 function formerSeatCount(count, chinese) {
-  return chinese ? `${String(count)} \u4E2A\u6362\u4E0B\u7684\u4F1A\u8BDD` : `${String(count)} replaced session${count === 1 ? "" : "s"}`;
+  return chinese ? `\u7FA4\u91CC\u8FD8\u6709 ${handedOffCount(count, true)}` : `${String(count)} more handed-off session${count === 1 ? "" : "s"} in this group`;
 }
 function formerSeatParts(fold, chinese) {
-  if (fold.expanded) return [{ text: chinese ? "\u6536\u8D77\u6362\u4E0B\u7684\u4F1A\u8BDD" : "Collapse replaced sessions" }];
-  const parts = [{ text: formerSeatCount(fold.count, chinese) }];
-  if (fold.running > 0)
-    parts.push({
-      text: chinese ? `${String(fold.running)} \u8FD0\u884C\u4E2D` : `${String(fold.running)} running`,
-      activity: "running"
-    });
-  if (fold.pending > 0)
-    parts.push({
-      text: chinese ? `${String(fold.pending)} \u5F85\u5904\u7406` : `${String(fold.pending)} waiting`,
-      activity: "pending"
-    });
-  if (fold.unread > 0)
-    parts.push({
-      text: chinese ? `${String(fold.unread)} \u672A\u8BFB` : `${String(fold.unread)} unread`,
-      activity: "unread"
-    });
+  const parts = handedOffParts({ ...fold, children: { pending: 0, running: 0 } }, chinese);
+  if (!fold.expanded) parts[0] = { text: formerSeatCount(fold.count, chinese) };
   return parts;
 }
 function formerSeatLabel(name, fold, chinese) {
@@ -2443,7 +3753,16 @@ function groupFoldLabels(chinese) {
     waiting: (count) => chinese ? `${String(count)} \u5F85\u5904\u7406` : `${String(count)} waiting`,
     expandSummary: (name, summary) => chinese ? `${name}\uFF0C${summary}\uFF0C\u5C55\u5F00` : `${name}, ${summary}, expand`,
     expand: (total) => chinese ? `\u5C55\u5F00${total === null ? "" : ` ${String(total)} \u4E2A`}\u6210\u5458\u4F1A\u8BDD` : `Expand ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`,
-    collapse: (total) => chinese ? `\u6536\u8D77${total === null ? "" : ` ${String(total)} \u4E2A`}\u6210\u5458\u4F1A\u8BDD` : `Collapse ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`
+    collapse: (total) => chinese ? `\u6536\u8D77${total === null ? "" : ` ${String(total)} \u4E2A`}\u6210\u5458\u4F1A\u8BDD` : `Collapse ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`,
+    drawnRowTitle: (name, total, expanded) => {
+      const action = chinese ? `${expanded ? "\u70B9\u51FB\u6536\u8D77" : "\u70B9\u51FB\u5C55\u5F00"}${total === null ? "" : ` ${String(total)} \u4E2A`}\u6210\u5458\u4F1A\u8BDD` : `Click to ${expanded ? "collapse" : "expand"} ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`;
+      return name ? `${name} \xB7 ${action}` : action;
+    },
+    drawnRowLabel: (name, total, expanded) => {
+      const labels = groupFoldLabels(chinese);
+      const action = expanded ? labels.collapse(total) : labels.expand(total);
+      return name ? chinese ? `${name}\uFF0C${action}` : `${name}, ${action}` : action;
+    }
   };
 }
 function setAttribute2(element, name, value) {
@@ -2466,6 +3785,12 @@ function avatarsOf(row) {
   const slot = row.querySelector(":scope > span[title]")?.previousElementSibling;
   return slot?.querySelector('[aria-hidden="true"]') ? slot : null;
 }
+function hasNativeGroupExpand(row) {
+  for (const button of row.querySelectorAll(NATIVE_EXPAND_SELECTOR)) {
+    if (!button.closest(MOUNT_SELECTOR)) return true;
+  }
+  return false;
+}
 function shownNumbers(row) {
   const numbers = [];
   for (const element of row.querySelectorAll("*")) {
@@ -2486,6 +3811,7 @@ function activateWebGroups(api, options = {}) {
   let rafId;
   const folds = /* @__PURE__ */ new Map();
   const seats = /* @__PURE__ */ new Map();
+  const nativeFooters = /* @__PURE__ */ new Map();
   const marks = /* @__PURE__ */ new Map();
   const { storage: settings } = api;
   const readsSettings = typeof settings?.get === "function" && typeof settings.onChange === "function";
@@ -2515,6 +3841,15 @@ function activateWebGroups(api, options = {}) {
   const formerRevealed = /* @__PURE__ */ new Set();
   const formerRevealedFor = /* @__PURE__ */ new Map();
   const seatHistory = createGroupSeatHistory(local);
+  let hasWatchGroups = false;
+  let groupsSnapshot = null;
+  let snapshotVersion = 0;
+  let seatHistoryVersion = 0;
+  const openThread = (threadId) => {
+    void api.navigate?.openThread(threadId).catch((error) => {
+      if (!api.signal.aborted) console.warn("codexhost could not open the Thread", error);
+    });
+  };
   const isExpanded = (key) => remembered.has(key) || revealed.has(key);
   const isFormerExpanded = (key) => formerExpanded.has(key) || formerRevealed.has(key);
   const save = () => {
@@ -2545,7 +3880,7 @@ function activateWebGroups(api, options = {}) {
   const collapseStyle = (scope) => {
     const shown = (selector) => [...scope.querySelectorAll(selector)].some((element) => !element.closest(MOUNT_SELECTOR));
     const ring = shown(RING_SELECTOR);
-    const summary = shown(SUMMARY_SELECTOR2);
+    const summary = shown(SUMMARY_SELECTOR3);
     if (ring !== summary) return ring ? "ring" : "summary";
     try {
       const saved = JSON.parse(view.localStorage.getItem(WEB_PREFERENCES_KEY) ?? "null");
@@ -2556,21 +3891,21 @@ function activateWebGroups(api, options = {}) {
     return "summary";
   };
   const ownRowOfBranch = (branch) => {
-    for (const row of branch.querySelectorAll(ROW_SELECTOR3)) {
+    for (const row of branch.querySelectorAll(ROW_SELECTOR4)) {
       if (row.closest(MOUNT_SELECTOR)) continue;
-      if (row.closest(`[role="group"], ${BRANCH_SELECTOR2}`) === branch) return row;
+      if (row.closest(`[role="group"], ${BRANCH_SELECTOR3}`) === branch) return row;
     }
     return null;
   };
   const recordObservedSeats = (scope) => {
     const observed = /* @__PURE__ */ new Map();
-    for (const prefix of scope.querySelectorAll(`${PREFIX_SELECTOR}[${ROOM_ATTRIBUTE}]`)) {
+    for (const prefix of scope.querySelectorAll(`${PREFIX_SELECTOR2}[${ROOM_ATTRIBUTE}]`)) {
       if (prefix.closest(MOUNT_SELECTOR)) continue;
       const roomId = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
       if (!roomId) continue;
-      const row = prefix.closest(ROW_SELECTOR3);
+      const row = prefix.closest(ROW_SELECTOR4);
       if (!row || row.getAttribute("role") !== "treeitem") continue;
-      const branch = row.closest(BRANCH_SELECTOR2);
+      const branch = row.closest(BRANCH_SELECTOR3);
       if (!branch || ownRowOfBranch(branch) !== row) continue;
       const threadId = threadIdOfRow(row, branch);
       if (threadId) observed.set(threadId, roomId);
@@ -2580,7 +3915,8 @@ function activateWebGroups(api, options = {}) {
   const openInBranch = (branch, row) => row.getAttribute("aria-current") === "page" || [...branch.querySelectorAll(`[${ROW_KEY_ATTRIBUTE}][aria-current="page"]`)].some(
     (element) => !element.closest(MOUNT_SELECTOR)
   );
-  const collectFormerSeats = (list, rooms, folderOnly, claimed) => {
+  const collectFormerSeats = (list, rooms, folderOnly, claimed, hosted) => {
+    const seen = /* @__PURE__ */ new Set();
     for (const child of list.children) {
       if (!(child instanceof view.HTMLElement) || !child.hasAttribute("data-thread-branch"))
         continue;
@@ -2589,33 +3925,42 @@ function activateWebGroups(api, options = {}) {
       if (!row || row.getAttribute("role") !== "treeitem") continue;
       const rowKey = row.getAttribute(ROW_KEY_ATTRIBUTE) ?? "";
       if (folderOnly ? !rowKey.startsWith(FOLDER_ROW_KEY) : rowKey.startsWith("linked:")) continue;
-      if (row.getAttribute(PINNED_ROW_ATTRIBUTE2) === "true") continue;
-      if ([...row.querySelectorAll(PREFIX_SELECTOR)].some(
+      if (row.getAttribute(PINNED_ROW_ATTRIBUTE3) === "true") continue;
+      if ([...row.querySelectorAll(PREFIX_SELECTOR2)].some(
         (prefix) => !prefix.closest(MOUNT_SELECTOR)
       ))
         continue;
       const threadId = threadIdOfRow(row, child);
-      if (!threadId || claimed.has(threadId)) continue;
+      if (!threadId || seen.has(threadId)) continue;
+      seen.add(threadId);
       const roomId = formerGroupOf(threadId, seatHistory, { row, rooms });
       const room = roomId ? rooms.get(roomId) : void 0;
       if (!room || room.members.some((member) => member.threadId === threadId)) continue;
+      hosted.push({ list, key: room.key, roomId: room.roomId, threadId, kind: "former" });
+      if (claimed.has(threadId)) continue;
       const status = row.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE) ?? null;
-      room.former.push({ threadId, branch: child, row, status });
+      room.former.push({
+        threadId,
+        branch: child,
+        ownTopBranch: child,
+        status,
+        drawn: null
+      });
       if (room.openFormer === null && openInBranch(child, row)) room.openFormer = threadId;
     }
   };
   const membersOf = (list) => {
     const members = [];
-    for (const prefix of list.querySelectorAll(PREFIX_SELECTOR)) {
+    for (const prefix of list.querySelectorAll(PREFIX_SELECTOR2)) {
       if (prefix.closest(MOUNT_SELECTOR)) continue;
       const name = prefix.getAttribute("title")?.trim() ?? "";
       const roomId = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() || null;
-      const row = prefix.closest(ROW_SELECTOR3);
-      const branch = row?.closest(BRANCH_SELECTOR2);
+      const row = prefix.closest(ROW_SELECTOR4);
+      const branch = row?.closest(BRANCH_SELECTOR3);
       const threadId = threadIdOfRow(row);
       if (!name && !roomId || !row || row.getAttribute("role") !== "treeitem") return null;
       if (!branch || !threadId || !list.contains(branch)) return null;
-      if (branch.parentElement !== list || branch.querySelector(ROW_SELECTOR3) !== row) continue;
+      if (branch.parentElement !== list || branch.querySelector(ROW_SELECTOR4) !== row) continue;
       const status = row.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE);
       members.push({ threadId, branch, row, status: status ?? null, roomId, name });
     }
@@ -2633,19 +3978,32 @@ function activateWebGroups(api, options = {}) {
     const [total] = counts;
     return counts.size === 1 && total !== void 0 && total >= shown ? total : null;
   };
+  const isActivityList = (list) => {
+    if (list.getAttribute("role") !== "tree") return false;
+    const label = list.getAttribute("aria-label")?.trim();
+    const parent = list.parentElement;
+    if (!label || !parent) return false;
+    for (const sibling of parent.children) {
+      if (sibling === list || sibling.matches(MOUNT_SELECTOR)) continue;
+      if (sibling.getAttribute("role") === "region" && sibling.getAttribute("aria-label")?.trim() === label)
+        return true;
+    }
+    return false;
+  };
   const listsOfMembers = (scope) => {
     const lists = /* @__PURE__ */ new Set();
-    for (const prefix of scope.querySelectorAll(PREFIX_SELECTOR)) {
+    for (const prefix of scope.querySelectorAll(PREFIX_SELECTOR2)) {
       if (prefix.closest(MOUNT_SELECTOR)) continue;
-      const list = prefix.closest(ROW_SELECTOR3)?.closest(BRANCH_SELECTOR2)?.parentElement;
-      if (list?.getAttribute("role") === "group" && !list.closest(BRANCH_SELECTOR2)) lists.add(list);
+      const list = prefix.closest(ROW_SELECTOR4)?.closest(BRANCH_SELECTOR3)?.parentElement;
+      if (list && (list.getAttribute("role") === "group" || isActivityList(list)) && !list.closest(BRANCH_SELECTOR3))
+        lists.add(list);
     }
     return [...lists];
   };
   const inPinned = (list, marked) => {
     if (marked) return list.closest(PINNED_SELECTOR) !== null;
-    const rows = [...list.children].filter((child) => child.hasAttribute("data-thread-branch")).map((child) => child.querySelector(ROW_SELECTOR3));
-    return rows.length > 0 && rows.every((row) => row?.getAttribute(PINNED_ROW_ATTRIBUTE2) === "true");
+    const rows = [...list.children].filter((child) => child.hasAttribute("data-thread-branch")).map((child) => child.querySelector(ROW_SELECTOR4));
+    return rows.length > 0 && rows.every((row) => row?.getAttribute(PINNED_ROW_ATTRIBUTE3) === "true");
   };
   const sourceOf = (rows) => {
     for (const key of COPY_KEYS) {
@@ -2657,41 +4015,149 @@ function activateWebGroups(api, options = {}) {
     return void 0;
   };
   const seatKey = (list, roomId) => {
+    if (isActivityList(list)) return JSON.stringify(["activity", roomId]);
     const holder = list.closest(`[${PROJECT_ATTRIBUTE}], [${SECTION_ATTRIBUTE}]`);
     const section = holder?.getAttribute(SECTION_ATTRIBUTE);
     const scope = section !== null && section !== void 0 ? `section:${section}` : `group:${holder?.getAttribute(PROJECT_ATTRIBUTE) ?? ""}`;
     return JSON.stringify([scope, roomId]);
   };
+  const nativeMembersOf = (row, roomId) => {
+    const next = row.nextElementSibling;
+    if (next instanceof view.HTMLElement && next.getAttribute("role") === "group" && next.getAttribute(NATIVE_MEMBERS_ATTRIBUTE2) === roomId && !next.closest(MOUNT_SELECTOR)) {
+      return next;
+    }
+    return null;
+  };
+  const sectionListOf = (row, isRecent) => {
+    if (isRecent) {
+      const container2 = row.parentElement?.closest('[role="group"], [role="tree"]');
+      return container2 && (container2.getAttribute("role") === "group" || isActivityList(container2)) ? container2 : null;
+    }
+    const container = row.parentElement?.closest(
+      '[role="group"], [role="tree"], [data-sidebar-pinned]'
+    );
+    return container ?? row.parentElement;
+  };
   const plan = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
-    if (!scope) return { rooms: [], idMembers: [] };
+    if (!scope) {
+      return {
+        rooms: [],
+        hosted: [],
+        nativeGroups: [],
+        nativeHiddenBranches: [],
+        nativeRecentMemberIds: /* @__PURE__ */ new Map()
+      };
+    }
     const groupRows = [
-      ...scope.querySelectorAll(`[${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR})`)
+      ...scope.querySelectorAll(`[${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR2})`)
     ].filter((row) => !row.closest(MOUNT_SELECTOR));
     const rowsOfRoom = /* @__PURE__ */ new Map();
     const roomsNamed = /* @__PURE__ */ new Map();
+    const nativeGroups = [];
+    const nativeRecentRoomsByList = /* @__PURE__ */ new Map();
     for (const row of groupRows) {
       const roomId = row.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
       const name = groupName(row);
       if (!roomId || name === null || row.getAttribute("role") !== "treeitem") return null;
-      if (!row.getAttribute(ROW_KEY_ATTRIBUTE)) return null;
+      const rowKey = row.getAttribute(ROW_KEY_ATTRIBUTE);
+      if (!rowKey) return null;
       let rows = rowsOfRoom.get(roomId);
       if (!rows) rowsOfRoom.set(roomId, rows = []);
       rows.push(row);
       let named = roomsNamed.get(name);
       if (!named) roomsNamed.set(name, named = /* @__PURE__ */ new Set());
       named.add(roomId);
+      if (hasNativeGroupExpand(row)) {
+        const isRecent = rowKey.startsWith(RECENT_KEY);
+        const list = sectionListOf(row, isRecent);
+        if (list) {
+          nativeGroups.push({
+            roomId,
+            rowKey,
+            name,
+            list,
+            isRecent,
+            groupRow: row,
+            membersContainer: nativeMembersOf(row, roomId)
+          });
+          if (isRecent) {
+            let byRoom = nativeRecentRoomsByList.get(list);
+            if (!byRoom) nativeRecentRoomsByList.set(list, byRoom = /* @__PURE__ */ new Map());
+            byRoom.set(roomId, name);
+          }
+        }
+      }
     }
     recordObservedSeats(scope);
     const members = /* @__PURE__ */ new Map();
+    const nativeHiddenBranches = [];
+    const nativeRecentMemberIds = /* @__PURE__ */ new Map();
+    for (const [list, nativeRooms] of nativeRecentRoomsByList) {
+      const found = membersOf(list);
+      if (found) members.set(list, found);
+      const memberIds = /* @__PURE__ */ new Set();
+      const memberships = groupsSnapshot?.memberships;
+      if (memberships && typeof memberships === "object") {
+        for (const [threadId, entries] of Object.entries(memberships)) {
+          if (!threadId || !Array.isArray(entries)) continue;
+          if (entries.some(
+            (entry) => entry && typeof entry === "object" && typeof entry.roomId === "string" && nativeRooms.has(entry.roomId) && (entry.status === "active" || entry.status === "muted")
+          )) {
+            memberIds.add(threadId);
+          }
+        }
+      }
+      for (const child of list.children) {
+        if (!(child instanceof view.HTMLElement) || !child.hasAttribute("data-thread-branch"))
+          continue;
+        if (child.closest(MOUNT_SELECTOR)) continue;
+        const row = ownRowOfBranch(child);
+        if (!row || row.getAttribute("role") !== "treeitem") continue;
+        const rowKey = row.getAttribute(ROW_KEY_ATTRIBUTE) ?? "";
+        if (rowKey.startsWith("linked:") || row.getAttribute(PINNED_ROW_ATTRIBUTE3) === "true")
+          continue;
+        const threadId = threadIdOfRow(row, child);
+        if (!threadId) continue;
+        let matchesNative = memberIds.has(threadId);
+        if (!matchesNative) {
+          for (const prefix of row.querySelectorAll(PREFIX_SELECTOR2)) {
+            if (prefix.closest(MOUNT_SELECTOR)) continue;
+            const prefixRoom = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() || null;
+            const prefixName = prefix.getAttribute("title")?.trim() ?? "";
+            if (prefixRoom !== null) {
+              if (nativeRooms.has(prefixRoom)) {
+                matchesNative = true;
+                break;
+              }
+            } else if (prefixName && (roomsNamed.get(prefixName)?.size ?? 0) === 1) {
+              for (const roomName of nativeRooms.values()) {
+                if (roomName === prefixName) {
+                  matchesNative = true;
+                  break;
+                }
+              }
+              if (matchesNative) break;
+            }
+          }
+        }
+        if (matchesNative) {
+          memberIds.add(threadId);
+          nativeHiddenBranches.push(child);
+        }
+      }
+      if (memberIds.size > 0) nativeRecentMemberIds.set(list, memberIds);
+    }
     const claimed = options.claims?.current() ?? /* @__PURE__ */ new Set();
     const rooms = [];
-    const idMembers = [];
+    const hosted = [];
     for (const row of groupRows) {
       if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(RECENT_KEY)) continue;
+      if (hasNativeGroupExpand(row)) continue;
       const roomId = row.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
       const name = groupName(row) ?? "";
-      const list = row.parentElement?.closest('[role="group"]');
+      const container = row.parentElement?.closest('[role="group"], [role="tree"]');
+      const list = container && (container.getAttribute("role") === "group" || isActivityList(container)) ? container : null;
       const item = list ? itemOf(list, row) : null;
       const avatars = avatarsOf(row);
       if (!list || !item || !avatars) return null;
@@ -2705,15 +4171,17 @@ function activateWebGroups(api, options = {}) {
       const own = listed.filter(
         (member) => member.roomId !== null ? member.roomId === roomId : named && member.name === name
       );
+      const key = isActivityList(list) ? seatKey(list, roomId) : roomId;
       for (const member of own) {
         if (member.roomId === roomId)
-          idMembers.push({ list, key: roomId, roomId, threadId: member.threadId });
+          hosted.push({ list, key, roomId, threadId: member.threadId, kind: "member" });
       }
       const folding = own.filter((member) => !claimed.has(member.threadId));
       if (folding.length === 0) continue;
       const byId = own.some((member) => member.roomId !== null);
+      const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
       rooms.push({
-        key: roomId,
+        key,
         roomId,
         name,
         list,
@@ -2721,7 +4189,7 @@ function activateWebGroups(api, options = {}) {
         seat: null,
         members: folding,
         former: [],
-        open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? options.groupHandoffs?.openInRoom(roomId) ?? null,
+        open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
         openFormer: null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
         running: own.filter((member) => member.status === "ongoing").length,
@@ -2730,7 +4198,8 @@ function activateWebGroups(api, options = {}) {
     }
     const pinnedMarked = scope.querySelector(PINNED_MARK_SELECTOR2) !== null;
     for (const list of listsOfMembers(scope)) {
-      if (members.has(list) || inPinned(list, pinnedMarked)) continue;
+      const activity = isActivityList(list);
+      if (members.has(list) || !activity && inPinned(list, pinnedMarked)) continue;
       const listed = membersOf(list);
       if (!listed) continue;
       const byRoom = /* @__PURE__ */ new Map();
@@ -2743,24 +4212,28 @@ function activateWebGroups(api, options = {}) {
       }
       for (const [roomId, own] of byRoom) {
         const rows = rowsOfRoom.get(roomId) ?? [];
-        if (rows.some((row) => row.parentElement?.closest('[role="group"]') === list)) continue;
-        const source = sourceOf(rows);
-        if (!source) continue;
+        if (rows.some((row) => row.parentElement?.closest('[role="group"], [role="tree"]') === list))
+          continue;
+        const source = sourceOf(rows) ?? null;
+        const name = source ? groupName(source) ?? "" : own.find((member) => member.name)?.name ?? "";
+        if (!source && !name) continue;
         const key = seatKey(list, roomId);
-        for (const member of own) idMembers.push({ list, key, roomId, threadId: member.threadId });
+        for (const member of own)
+          hosted.push({ list, key, roomId, threadId: member.threadId, kind: "member" });
         const folding = own.filter((member) => !claimed.has(member.threadId));
         const [first] = folding;
         if (!first) continue;
+        const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
         rooms.push({
           key,
           roomId,
-          name: groupName(source) ?? "",
+          name,
           list,
           own: null,
           seat: { source, host: first.branch },
           members: folding,
           former: [],
-          open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? options.groupHandoffs?.openInRoom(roomId) ?? null,
+          open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
           openFormer: null,
           total: own.length,
           running: own.filter((member) => member.status === "ongoing").length,
@@ -2775,9 +4248,38 @@ function activateWebGroups(api, options = {}) {
       targets.set(room.roomId, room);
     }
     for (const [list, targets] of roomsByList) {
-      collectFormerSeats(list, targets, !members.has(list), claimed);
+      if (hasWatchGroups) {
+        for (const room of targets.values()) {
+          const orphans = options.groupHandoffs?.orphanFormerOf(list, room.roomId) ?? [];
+          for (const entry of orphans) {
+            room.former.push({
+              threadId: entry.threadId,
+              branch: entry.native,
+              ownTopBranch: entry.ownTopBranch,
+              status: entry.status,
+              drawn: entry.drawn ? { info: entry.drawn.info, busy: entry.drawn.busy, open: entry.drawn.open } : null
+            });
+            if (room.openFormer === null) {
+              if (entry.drawn?.open) {
+                room.openFormer = entry.threadId;
+              } else if (entry.native) {
+                const row = ownRowOfBranch(entry.native);
+                if (row && openInBranch(entry.native, row)) room.openFormer = entry.threadId;
+              }
+            }
+          }
+        }
+      } else {
+        collectFormerSeats(list, targets, !members.has(list), claimed, hosted);
+      }
+      for (const room of targets.values()) {
+        if (room.former.length > 0 && room.openFormer === null) {
+          const handoffOpen = options.groupHandoffs?.openInFold(room.key);
+          if (handoffOpen?.former) room.openFormer = handoffOpen.threadId;
+        }
+      }
     }
-    return { rooms, idMembers };
+    return { rooms, hosted, nativeGroups, nativeHiddenBranches, nativeRecentMemberIds };
   };
   const indentOf = (list) => {
     const base = list.style.getPropertyValue(INDENT_PROPERTY).trim();
@@ -2815,9 +4317,9 @@ function activateWebGroups(api, options = {}) {
       if (wrapper.dataset.signature !== signature) {
         const copy = mirrorOf(member.branch);
         const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
-        for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
-          prefix.removeAttribute(PREFIX_ATTRIBUTE);
-          prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE, "");
+        for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR2) ?? []) {
+          prefix.removeAttribute(PREFIX_ATTRIBUTE2);
+          prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE2, "");
         }
         if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
         setAttribute2(wrapper, "data-indent", indent ? null : "pad");
@@ -2890,23 +4392,63 @@ function activateWebGroups(api, options = {}) {
     fold.formerNatives = /* @__PURE__ */ new Map();
     if (formerShown) {
       for (const former of room.former) {
-        mirrored.add(former.branch);
-        fold.formerNatives.set(former.threadId, former.branch);
         let wrapper = fold.formerWrappers.get(former.threadId);
         if (!wrapper) {
           wrapper = root.createElement("div");
           wrapper.className = "cxh-group-former-row";
           wrapper.dataset.thread = former.threadId;
         }
-        const signature = `${mirrors.signature(former.branch)}:${indent ?? "pad"}`;
-        if (wrapper.dataset.signature !== signature) {
-          const copy = mirrorOf(former.branch);
-          const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
-          if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
-          if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
-          setAttribute2(wrapper, "data-indent", indent ? null : "pad");
-          wrapper.replaceChildren(copy);
-          wrapper.dataset.signature = signature;
+        if (former.branch) {
+          mirrored.add(former.branch);
+          fold.formerNatives.set(former.threadId, former.branch);
+          const signature = `mirror:${mirrors.signature(former.branch)}:${indent ?? "pad"}`;
+          if (wrapper.dataset.signature !== signature) {
+            const copy = mirrorOf(former.branch);
+            const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+            if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
+            for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR2) ?? []) {
+              prefix.removeAttribute(PREFIX_ATTRIBUTE2);
+              prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE2, "");
+            }
+            alignBranchThreadIndent(copy, "0px");
+            if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+            setAttribute2(wrapper, "data-indent", indent ? null : "pad");
+            const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+            if (previous) previous.replaceWith(copy);
+            else wrapper.prepend(copy);
+            wrapper.dataset.signature = signature;
+          }
+        } else if (former.drawn) {
+          const drawnInfo = former.drawn;
+          const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
+            Math.floor(now() / 6e4)
+          )}:${indent ?? "pad"}`;
+          if (wrapper.dataset.signature !== signature) {
+            const copy = drawThreadBranch(
+              root,
+              api,
+              now(),
+              chinese,
+              former.threadId,
+              drawnInfo.info
+            );
+            if (copy) {
+              const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+              if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
+              if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+              setAttribute2(wrapper, "data-indent", indent ? null : "pad");
+              const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+              if (previous) previous.replaceWith(copy);
+              else wrapper.prepend(copy);
+            }
+            wrapper.dataset.signature = signature;
+          }
+          const drawnRow = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+          if (drawnRow) {
+            setAttribute2(drawnRow, "aria-selected", String(drawnInfo.open));
+            setAttribute2(drawnRow, "aria-current", drawnInfo.open ? "page" : null);
+            setAttribute2(drawnRow, DRAWN_STATE_ATTRIBUTE2, drawnInfo.busy ?? null);
+          }
         }
         nextFormerWrappers.set(former.threadId, wrapper);
       }
@@ -3031,14 +4573,14 @@ function activateWebGroups(api, options = {}) {
     const formerSection = fold.formerSection;
     if (!formerSection || !formerSection.isConnected) return;
     const summaryStartOf = (row) => {
-      const summary = row.querySelector(SUMMARY_SELECTOR2);
+      const summary = row.querySelector(SUMMARY_SELECTOR3);
       if (summary && visible(summary)) {
         const padding = Number.parseFloat(view.getComputedStyle(summary).paddingLeft);
         return layoutOffset(summary).x + (Number.isFinite(padding) ? padding : 0);
       }
       for (const badge of row.querySelectorAll("[data-role-badge]"))
         if (visible(badge)) return layoutOffset(badge).x;
-      const title = row.querySelector(TITLE_SELECTOR2);
+      const title = row.querySelector(TITLE_SELECTOR3);
       return title ? layoutOffset(title).x : null;
     };
     const memberWrappers = [...fold.wrappers.values()];
@@ -3062,7 +4604,7 @@ function activateWebGroups(api, options = {}) {
         set(wrapper, "--cxh-icon-cy", px(iconBox.y - box.y - top + icon.offsetHeight / 2));
         set(wrapper, "--cxh-elbow-w", px(Math.max(4, iconBox.x - box.x - axis - 3)));
       }
-      const standIn = !row.querySelector(ICON_SELECTOR2) ? standInOf(row) : null;
+      const standIn = !row.querySelector(ICON_SELECTOR3) ? standInOf(row) : null;
       for (const marked of row.querySelectorAll(`[${ICON_MARK_ATTRIBUTE2}]`))
         if (marked !== standIn) marked.removeAttribute(ICON_MARK_ATTRIBUTE2);
       if (standIn && !standIn.hasAttribute(ICON_MARK_ATTRIBUTE2))
@@ -3080,7 +4622,8 @@ function activateWebGroups(api, options = {}) {
     }
     apply();
     if (focused) {
-      const button = folds.get(key)?.formerSection?.querySelector(".cxh-group-former-summary");
+      const section = folds.get(key)?.formerSection ?? nativeFooters.get(key)?.formerSection;
+      const button = section?.querySelector(".cxh-group-former-summary");
       button?.focus({ preventScroll: true });
     }
   };
@@ -3166,11 +4709,13 @@ function activateWebGroups(api, options = {}) {
     for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"])
       container.addEventListener(type, (event) => event.stopPropagation(), { signal });
     const memberAt = (target) => {
+      if (closestElement(target, ".cxh-handoff")) return null;
       const wrapper = closestElement(target, ".cxh-group-member, .cxh-group-former-row");
       const copy = wrapper?.firstElementChild ?? null;
       const threadId = wrapper?.dataset.thread ?? "";
-      const native = wrapper ? wrapper.classList.contains("cxh-group-former-row") ? fold.formerNatives.get(threadId) : fold.natives.get(threadId) : void 0;
-      return wrapper && copy && native && container.contains(wrapper) && copy.contains(target) ? { wrapper, copy, native } : null;
+      const isFormer = wrapper?.classList.contains("cxh-group-former-row") ?? false;
+      const native = wrapper ? isFormer ? fold.formerNatives.get(threadId) ?? null : fold.natives.get(threadId) ?? null : null;
+      return wrapper && copy && threadId && (native !== null || isFormer) && container.contains(wrapper) && copy.contains(target) ? { wrapper, copy, native, threadId } : null;
     };
     const formerFoldAt = (target) => {
       const button = closestElement(target, `[${FORMER_FOLD_ATTRIBUTE}]`);
@@ -3190,6 +4735,10 @@ function activateWebGroups(api, options = {}) {
         if (!member) return;
         event.preventDefault();
         event.stopPropagation();
+        if (!member.native) {
+          openThread(member.threadId);
+          return;
+        }
         forwardPress(
           view,
           member.wrapper,
@@ -3219,6 +4768,7 @@ function activateWebGroups(api, options = {}) {
         if (!member) return;
         event.preventDefault();
         event.stopPropagation();
+        if (!member.native) return;
         forwardMenu(
           view,
           member.copy,
@@ -3237,15 +4787,235 @@ function activateWebGroups(api, options = {}) {
     fold.mount.dispose();
     fold.arrowMount.dispose();
   };
+  const disposeNativeFooter = (footer) => {
+    nativeFooters.delete(footer.key);
+    footer.mount.dispose();
+  };
+  const wireNativeFooter = (footer) => {
+    const container = footer.mount.container;
+    const signal = api.signal;
+    for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"])
+      container.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    const formerRowAt = (target) => {
+      const wrapper = closestElement(target, ".cxh-group-former-row");
+      const copy = wrapper?.firstElementChild ?? null;
+      const threadId = wrapper?.dataset.thread ?? "";
+      const native = wrapper ? footer.formerNatives.get(threadId) ?? null : null;
+      return wrapper && copy && threadId && container.contains(wrapper) && copy.contains(target) ? { wrapper, copy, native, threadId } : null;
+    };
+    const formerFoldAt = (target) => {
+      const button = closestElement(target, `[${FORMER_FOLD_ATTRIBUTE}]`);
+      return button && container.contains(button) ? button : null;
+    };
+    container.addEventListener(
+      "click",
+      (event) => {
+        const formerButton = formerFoldAt(event.target);
+        if (formerButton) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleFormer(footer.key, formerButton);
+          return;
+        }
+        const entry = formerRowAt(event.target);
+        if (!entry) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!entry.native) {
+          openThread(entry.threadId);
+          return;
+        }
+        forwardPress(view, entry.wrapper, entry.copy, entry.native, event.target);
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const formerButton = formerFoldAt(event.target);
+        if (!formerButton) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) toggleFormer(footer.key, formerButton);
+      },
+      { signal }
+    );
+    container.addEventListener(
+      "contextmenu",
+      (event) => {
+        const entry = formerRowAt(event.target);
+        if (!entry) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!entry.native) return;
+        forwardMenu(
+          view,
+          entry.copy,
+          entry.native,
+          event.target,
+          event.clientX,
+          event.clientY
+        );
+      },
+      { signal }
+    );
+  };
+  const renderNativeFooter = (footer, nativeGroup, orphans, mirrored) => {
+    const container = footer.mount.container;
+    const formerShown = isFormerExpanded(footer.key);
+    let section = footer.formerSection;
+    if (!section) {
+      section = root.createElement("div");
+      section.className = "cxh-group-former";
+      section.setAttribute("role", "group");
+      const line2 = root.createElement("div");
+      line2.className = "cxh-group-former-fold";
+      const button2 = root.createElement("button");
+      button2.type = "button";
+      button2.className = "cxh-group-former-summary";
+      button2.setAttribute(FORMER_FOLD_ATTRIBUTE, "true");
+      line2.append(button2);
+      section.append(line2);
+      footer.formerSection = section;
+    }
+    setAttribute2(section, "data-expanded", String(formerShown));
+    const line = section.firstElementChild;
+    const button = line.firstElementChild;
+    const chinese = chineseLocale();
+    const counts = {
+      count: orphans.length,
+      running: orphans.filter((item) => item.status === "ongoing").length,
+      pending: orphans.filter((item) => item.status === "warning").length,
+      unread: orphans.filter((item) => item.status === "done").length,
+      expanded: formerShown
+    };
+    const lineSignature = JSON.stringify([chinese, nativeGroup.name, counts]);
+    if (line.dataset.signature !== lineSignature) {
+      button.setAttribute("aria-expanded", String(formerShown));
+      button.setAttribute("aria-label", formerSeatLabel(nativeGroup.name, counts, chinese));
+      button.replaceChildren(
+        ...formerSeatParts(counts, chinese).map((part, index) => {
+          const text = `${index > 0 ? " \xB7 " : ""}${part.text}`;
+          if (!part.activity) return root.createTextNode(text);
+          const span = root.createElement("span");
+          span.setAttribute("data-cxh-activity", part.activity);
+          span.textContent = text;
+          return span;
+        })
+      );
+      line.dataset.signature = lineSignature;
+    }
+    const nextFormerWrappers = /* @__PURE__ */ new Map();
+    footer.formerNatives = /* @__PURE__ */ new Map();
+    if (formerShown) {
+      for (const former of orphans) {
+        let wrapper = footer.formerWrappers.get(former.threadId);
+        if (!wrapper) {
+          wrapper = root.createElement("div");
+          wrapper.className = "cxh-group-former-row";
+          wrapper.dataset.thread = former.threadId;
+        }
+        if (former.native) {
+          mirrored.add(former.native);
+          footer.formerNatives.set(former.threadId, former.native);
+          const signature = `mirror:${mirrors.signature(former.native)}:${NATIVE_FORMER_INDENT}`;
+          if (wrapper.dataset.signature !== signature) {
+            const copy = mirrorOf(former.native);
+            const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+            if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
+            for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR2) ?? []) {
+              prefix.removeAttribute(PREFIX_ATTRIBUTE2);
+              prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE2, "");
+            }
+            alignBranchThreadIndent(copy, "0px");
+            copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+            const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+            if (previous) previous.replaceWith(copy);
+            else wrapper.prepend(copy);
+            wrapper.dataset.signature = signature;
+          }
+        } else if (former.drawn) {
+          const drawnInfo = former.drawn;
+          const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
+            Math.floor(now() / 6e4)
+          )}:${NATIVE_FORMER_INDENT}`;
+          if (wrapper.dataset.signature !== signature) {
+            const copy = drawThreadBranch(
+              root,
+              api,
+              now(),
+              chinese,
+              former.threadId,
+              drawnInfo.info
+            );
+            if (copy) {
+              const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+              if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
+              copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+              const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+              if (previous) previous.replaceWith(copy);
+              else wrapper.prepend(copy);
+            }
+            wrapper.dataset.signature = signature;
+          }
+          const drawnRow = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+          if (drawnRow) {
+            setAttribute2(drawnRow, "aria-selected", String(drawnInfo.open));
+            setAttribute2(drawnRow, "aria-current", drawnInfo.open ? "page" : null);
+            setAttribute2(drawnRow, DRAWN_STATE_ATTRIBUTE2, drawnInfo.busy ?? null);
+          }
+        }
+        nextFormerWrappers.set(former.threadId, wrapper);
+      }
+    }
+    footer.formerWrappers = nextFormerWrappers;
+    const sectionChildren = [line, ...nextFormerWrappers.values()];
+    const currentSection = [...section.children];
+    if (currentSection.length !== sectionChildren.length || sectionChildren.some((child, index) => currentSection[index] !== child))
+      section.replaceChildren(...sectionChildren);
+    if (container.firstElementChild !== section || container.childElementCount !== 1)
+      container.replaceChildren(section);
+  };
+  const measureNativeFooter = (footer) => {
+    const section = footer.formerSection;
+    if (!section || !section.isConnected) return;
+    const visible = (element) => element.offsetWidth > 0 && element.offsetHeight > 0 && view.getComputedStyle(element).visibility !== "hidden";
+    const px = (value) => `${String(Math.round(value * 2) / 2)}px`;
+    const roleName = footer.membersContainer.querySelector(
+      `:scope > [${NATIVE_MEMBER_ID_ATTRIBUTE2}] > span:nth-of-type(2)`
+    );
+    if (roleName && visible(roleName)) {
+      const value = px(layoutOffset(roleName).x - layoutOffset(section).x);
+      if (section.style.getPropertyValue("--cxh-former-title-x") !== value)
+        section.style.setProperty("--cxh-former-title-x", value);
+    }
+    const standInOf = (row) => {
+      for (const selector of ICON_STAND_INS2)
+        for (const candidate of row.querySelectorAll(selector))
+          if (visible(candidate)) return candidate;
+      return null;
+    };
+    for (const wrapper of footer.formerWrappers.values()) {
+      const row = wrapper.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      if (!row) continue;
+      const standIn = !row.querySelector(ICON_SELECTOR3) ? standInOf(row) : null;
+      for (const marked of row.querySelectorAll(`[${ICON_MARK_ATTRIBUTE2}]`))
+        if (marked !== standIn) marked.removeAttribute(ICON_MARK_ATTRIBUTE2);
+      if (standIn && !standIn.hasAttribute(ICON_MARK_ATTRIBUTE2))
+        standIn.setAttribute(ICON_MARK_ATTRIBUTE2, "");
+    }
+  };
+  const mountArrow = (avatars, arrow) => {
+    const arrowMount = api.dom.mount(avatars, "append");
+    if (!arrowMount) return null;
+    arrowMount.container.classList.add("cxh-group-toggle-mount");
+    arrowMount.container.append(arrow);
+    return arrowMount;
+  };
   const createFold = (room, place) => {
     const mount = api.dom.mount(place.item, "append");
-    const arrowMount = mount ? api.dom.mount(place.avatars, "append") : void 0;
-    if (!mount || !arrowMount) {
-      mount?.dispose();
-      return null;
-    }
-    mount.container.classList.add("cxh-group-fold");
-    arrowMount.container.classList.add("cxh-group-toggle-mount");
+    if (!mount) return null;
     const arrow = root.createElement("button");
     arrow.type = "button";
     arrow.className = "cxh-group-toggle";
@@ -3253,7 +5023,12 @@ function activateWebGroups(api, options = {}) {
     chevron.className = "cxh-group-chevron";
     chevron.setAttribute("aria-hidden", "true");
     arrow.append(chevron);
-    arrowMount.container.append(arrow);
+    const arrowMount = mountArrow(place.avatars, arrow);
+    if (!arrowMount) {
+      mount.dispose();
+      return null;
+    }
+    mount.container.classList.add("cxh-group-fold");
     const fold = {
       key: room.key,
       roomId: room.roomId,
@@ -3299,7 +5074,11 @@ function activateWebGroups(api, options = {}) {
         if (!row) return;
         event.preventDefault();
         event.stopPropagation();
-        forwardPress(view, row, row, seat.source, placeOf(row, event.target));
+        if (seat.source) {
+          forwardPress(view, row, row, seat.source, placeOf(row, event.target));
+        } else {
+          toggle(seat.key, row);
+        }
       },
       { signal }
     );
@@ -3310,6 +5089,7 @@ function activateWebGroups(api, options = {}) {
         if (!row) return;
         event.preventDefault();
         event.stopPropagation();
+        if (!seat.source) return;
         forwardMenu(
           view,
           row,
@@ -3329,16 +5109,189 @@ function activateWebGroups(api, options = {}) {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) forwardPress(view, row, row, seat.source, row);
+        if (event.repeat) return;
+        if (seat.source) forwardPress(view, row, row, seat.source, row);
+        else toggle(seat.key, row);
       },
       { signal }
     );
   };
-  const drawSeat = (room, mirrored) => {
+  const templateClassForDrawn = (scope) => {
+    if (!scope) return "";
+    let groupFallback = null;
+    for (const row of scope.querySelectorAll(
+      `[${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR2})`
+    )) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      if (row.getAttribute("role") !== "treeitem" || !row.getAttribute(ROW_KEY_ATTRIBUTE)) continue;
+      if (row.getAttribute("aria-selected") === "true") continue;
+      if (row.querySelector('button[aria-expanded="true"]')) continue;
+      if (!avatarsOf(row)) continue;
+      if (row.classList.length === 1) return row.className;
+      groupFallback ??= row;
+    }
+    if (groupFallback) return groupFallback.className;
+    let singlePinned = null;
+    let multiUnexpanded = null;
+    let expandedFallback = null;
+    for (const row of scope.querySelectorAll(
+      `${ROW_SELECTOR4}[data-thread-depth="0"]`
+    )) {
+      if (row.closest(MOUNT_SELECTOR) || !row.closest(BRANCH_SELECTOR3)) continue;
+      if (row.getAttribute("aria-selected") === "true") continue;
+      if (row.querySelector('button[aria-expanded="true"]')) continue;
+      const single = row.classList.length === 1;
+      if (row.hasAttribute("aria-expanded")) {
+        if (single) expandedFallback ??= row;
+        continue;
+      }
+      const pinned = row.getAttribute(PINNED_ROW_ATTRIBUTE3) === "true";
+      if (single && !pinned) return row.className;
+      if (single) singlePinned ??= row;
+      else if (row.classList.length > 0) multiUnexpanded ??= row;
+    }
+    return (singlePinned ?? multiUnexpanded ?? expandedFallback)?.className ?? "";
+  };
+  const cleanAvatarClone = (element) => {
+    const clone = element.cloneNode(true);
+    for (const node of [clone, ...clone.querySelectorAll("*")]) {
+      for (const name of [...node.getAttributeNames()]) {
+        if (name.startsWith("data-cx-ext-") || name.startsWith("data-cxh-"))
+          node.removeAttribute(name);
+      }
+      node.removeAttribute("id");
+    }
+    clone.removeAttribute("title");
+    clone.removeAttribute("role");
+    clone.removeAttribute("aria-label");
+    clone.setAttribute("aria-hidden", "true");
+    return clone;
+  };
+  const memberAvatarSource = (row) => {
+    for (const avatar of row.querySelectorAll(ROLE_AVATAR_SELECTOR)) {
+      if (avatar.closest(MOUNT_SELECTOR)) continue;
+      const imgSrc = avatar.querySelector("img")?.getAttribute("src") ?? "";
+      const ring = avatar.style.getPropertyValue("--role-avatar-ring").trim();
+      return {
+        kind: "role",
+        element: avatar,
+        sig: `r:${avatar.className}:${ring}:${imgSrc}`
+      };
+    }
+    for (const icon of row.querySelectorAll(ICON_SELECTOR3)) {
+      if (icon.closest(MOUNT_SELECTOR)) continue;
+      const harnessId = icon.getAttribute("data-harness-id") ?? "";
+      const imgSrc = icon.querySelector("img")?.getAttribute("src") ?? "";
+      const hasSvg = icon.querySelector("svg") ? "1" : "0";
+      return {
+        kind: "harness",
+        element: icon,
+        sig: `h:${harnessId}:${imgSrc}:${hasSvg}`
+      };
+    }
+    return null;
+  };
+  const emptyGroupIcon = () => {
+    const empty = root.createElement("span");
+    empty.className = DRAWN_EMPTY_CLASS;
+    empty.setAttribute("aria-hidden", "true");
+    const svg = root.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "17");
+    svg.setAttribute("height", "17");
+    svg.setAttribute("fill", "none");
+    const c1 = root.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c1.setAttribute("cx", "5.5");
+    c1.setAttribute("cy", "6");
+    c1.setAttribute("r", "2.2");
+    c1.setAttribute("stroke", "currentColor");
+    c1.setAttribute("stroke-width", "1.25");
+    const c2 = root.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c2.setAttribute("cx", "10.8");
+    c2.setAttribute("cy", "6.6");
+    c2.setAttribute("r", "1.9");
+    c2.setAttribute("stroke", "currentColor");
+    c2.setAttribute("stroke-width", "1.25");
+    const p1 = root.createElementNS("http://www.w3.org/2000/svg", "path");
+    p1.setAttribute("d", "M2.2 12.6c.4-2 1.7-3.1 3.3-3.1s2.9 1.1 3.3 3.1");
+    p1.setAttribute("stroke", "currentColor");
+    p1.setAttribute("stroke-width", "1.25");
+    p1.setAttribute("stroke-linecap", "round");
+    const p2 = root.createElementNS("http://www.w3.org/2000/svg", "path");
+    p2.setAttribute("d", "M9.4 12.6c.3-1.4 1.2-2.2 2.4-2.2 1.1 0 1.9.8 2.2 2.2");
+    p2.setAttribute("stroke", "currentColor");
+    p2.setAttribute("stroke-width", "1.25");
+    p2.setAttribute("stroke-linecap", "round");
+    svg.append(c1, c2, p1, p2);
+    empty.append(svg);
+    return empty;
+  };
+  const buildDrawnRow = (room, templateClass, sources) => {
+    const row = root.createElement("div");
+    if (templateClass) row.className = templateClass;
+    row.setAttribute("role", "treeitem");
+    row.setAttribute("tabindex", "0");
+    row.setAttribute(ROOM_ATTRIBUTE, room.roomId);
+    row.setAttribute("aria-selected", "false");
+    row.setAttribute(GROUP_ROW_ATTRIBUTE, "");
+    row.setAttribute(GROUP_DRAWN_ATTRIBUTE, "");
+    const avatars = root.createElement("span");
+    avatars.className = DRAWN_AVATARS_CLASS;
+    if (sources.length === 0) {
+      avatars.append(emptyGroupIcon());
+    } else {
+      const stack = root.createElement("span");
+      stack.className = DRAWN_STACK_CLASS;
+      stack.setAttribute("aria-hidden", "true");
+      sources.forEach((source, index) => {
+        const item = root.createElement("span");
+        item.className = DRAWN_AVATAR_CLASS;
+        item.style.zIndex = String(sources.length - index);
+        if (source.kind === "role") {
+          const clone = cleanAvatarClone(source.element);
+          clone.style.width = `${String(DRAWN_AVATAR_PX)}px`;
+          clone.style.height = `${String(DRAWN_AVATAR_PX)}px`;
+          for (const img of clone.querySelectorAll("img")) {
+            img.width = DRAWN_AVATAR_PX;
+            img.height = DRAWN_AVATAR_PX;
+            img.alt = "";
+            img.draggable = false;
+          }
+          item.append(clone);
+        } else {
+          const chip = root.createElement("span");
+          chip.className = DRAWN_HARNESS_CLASS;
+          chip.setAttribute("aria-hidden", "true");
+          const clone = cleanAvatarClone(source.element);
+          clone.style.width = `${String(DRAWN_HARNESS_ICON_PX)}px`;
+          clone.style.height = `${String(DRAWN_HARNESS_ICON_PX)}px`;
+          for (const img of clone.querySelectorAll("img")) {
+            img.width = DRAWN_HARNESS_ICON_PX;
+            img.height = DRAWN_HARNESS_ICON_PX;
+            img.alt = "";
+            img.draggable = false;
+          }
+          chip.append(clone);
+          item.append(chip);
+        }
+        stack.append(item);
+      });
+      avatars.append(stack);
+    }
+    const title = root.createElement("span");
+    title.className = DRAWN_TITLE_CLASS;
+    title.setAttribute("title", room.name);
+    title.textContent = room.name;
+    row.append(avatars, title);
+    return { row, avatars };
+  };
+  const drawSeat = (room, scope, mirrored) => {
     if (!room.seat) return null;
     const { source, host } = room.seat;
     let seat = seats.get(room.key);
+    let hadSeatFocus = false;
     if (seat && (seat.host !== host || !seat.mount.container.isConnected)) {
+      hadSeatFocus = seat.place !== null && root.activeElement === seat.place.row;
       disposeSeat(seat);
       seat = void 0;
     }
@@ -3350,32 +5303,58 @@ function activateWebGroups(api, options = {}) {
       seats.set(room.key, seat);
       wireSeat(seat);
     }
-    mirrored.add(source);
-    const signature = mirrors.signature(source);
-    if (!seat.place || seat.source !== source || seat.signature !== signature) {
-      const copy = mirrorOf(source);
-      const avatars = avatarsOf(copy);
-      if (!avatars) {
-        disposeSeat(seat);
-        return null;
+    const replaceRow = (nextRow, avatars) => {
+      const hadFocus = hadSeatFocus || seat.place !== null && root.activeElement === seat.place.row;
+      hadSeatFocus = false;
+      if (seat.place) seat.place.row.replaceWith(nextRow);
+      else seat.mount.container.prepend(nextRow);
+      seat.place = { item: seat.mount.container, row: nextRow, avatars };
+      if (hadFocus) nextRow.focus({ preventScroll: true });
+    };
+    if (source) {
+      mirrored.add(source);
+      const signature = `copy:${mirrors.signature(source)}`;
+      if (!seat.place || seat.source !== source || seat.signature !== signature) {
+        const copy = mirrorOf(source);
+        const avatars = avatarsOf(copy);
+        if (!avatars) {
+          disposeSeat(seat);
+          return null;
+        }
+        copy.setAttribute(GROUP_ROW_ATTRIBUTE, "");
+        copy.setAttribute("tabindex", "0");
+        if (hasNativeGroupExpand(source)) copy.removeAttribute("aria-expanded");
+        replaceRow(copy, avatars);
+        seat.source = source;
+        seat.signature = signature;
       }
-      copy.setAttribute(GROUP_ROW_ATTRIBUTE, "");
-      copy.setAttribute("tabindex", "0");
-      if (seat.place) seat.place.row.replaceWith(copy);
-      else seat.mount.container.prepend(copy);
-      seat.place = { item: seat.mount.container, row: copy, avatars };
-      seat.source = source;
-      seat.signature = signature;
+    } else {
+      const templateClass = templateClassForDrawn(scope);
+      const sources = [];
+      for (const member of room.members) {
+        const found = memberAvatarSource(member.row);
+        if (found) sources.push(found);
+        if (sources.length >= MAX_STACKED_AVATARS) break;
+      }
+      const signature = `drawn:${templateClass}:${sources.map((item) => item.sig).join("|")}`;
+      if (!seat.place || seat.source !== null || seat.signature !== signature) {
+        const { row, avatars } = buildDrawnRow(room, templateClass, sources);
+        replaceRow(row, avatars);
+        seat.source = null;
+        seat.signature = signature;
+      }
     }
     if (host.lastElementChild !== seat.mount.container) host.append(seat.mount.container);
     return seat.place;
   };
-  const render = (rooms, idMembers) => {
+  const render = (rooms, hosted, nativeGroups, nativeHiddenBranches, nativeRecentMemberIds) => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     const style = scope ? collapseStyle(scope) : "summary";
     const nextMarks = /* @__PURE__ */ new Map();
     const live = /* @__PURE__ */ new Set();
+    const liveNativeFooters = /* @__PURE__ */ new Set();
     const mirrored = /* @__PURE__ */ new Set();
+    for (const branch of nativeHiddenBranches) nextMarks.set(branch, "grouped");
     for (const room of rooms) {
       const openInGroup = room.open ?? room.openFormer;
       if (openInGroup === null) revealedFor.delete(room.key);
@@ -3391,15 +5370,34 @@ function activateWebGroups(api, options = {}) {
     }
     for (const key of [...revealedFor.keys()])
       if (!rooms.some((room) => room.key === key)) revealedFor.delete(key);
+    const activeNativeKeys = new Set(nativeGroups.map((group) => group.rowKey));
     for (const key of [...formerRevealedFor.keys()])
-      if (!rooms.some((room) => room.key === key)) formerRevealedFor.delete(key);
+      if (!rooms.some((room) => room.key === key) && !activeNativeKeys.has(key))
+        formerRevealedFor.delete(key);
     for (const room of rooms) {
-      const place = room.own ?? drawSeat(room, mirrored);
+      const previousFold = room.seat ? folds.get(room.key) : void 0;
+      const focused = previousFold && root.activeElement !== null ? root.activeElement === previousFold.arrow ? "arrow" : previousFold.summaryMount?.container.contains(root.activeElement) ? "summary" : null : null;
+      const place = room.own ?? drawSeat(room, scope, mirrored);
       if (!place) continue;
       let fold = folds.get(room.key);
-      if (fold && (fold.item !== place.item || fold.row !== place.row || fold.avatars !== place.avatars || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected)) {
-        disposeFold(fold);
-        fold = void 0;
+      if (fold) {
+        const rowChanged = fold.row !== place.row || fold.avatars !== place.avatars;
+        const sameSeat = room.seat !== null && fold.item === place.item && fold.mount.container.isConnected;
+        if (sameSeat && rowChanged) {
+          const nextArrowMount = mountArrow(place.avatars, fold.arrow);
+          if (nextArrowMount) {
+            fold.arrowMount.dispose();
+            fold.arrowMount = nextArrowMount;
+            fold.row = place.row;
+            fold.avatars = place.avatars;
+          } else {
+            disposeFold(fold);
+            fold = void 0;
+          }
+        } else if (fold.item !== place.item || rowChanged || !fold.mount.container.isConnected || !fold.arrowMount.container.isConnected) {
+          disposeFold(fold);
+          fold = void 0;
+        }
       }
       if (!fold) {
         const created = createFold(room, place);
@@ -3411,7 +5409,9 @@ function activateWebGroups(api, options = {}) {
       nextMarks.set(place.avatars, "group-avatars");
       for (const member of room.members)
         nextMarks.set(member.branch, member.branch === room.seat?.host ? "group-host" : "grouped");
-      for (const former of room.former) nextMarks.set(former.branch, "grouped");
+      for (const former of room.former) {
+        if (former.ownTopBranch) nextMarks.set(former.ownTopBranch, "grouped");
+      }
       const shown = isExpanded(room.key);
       setAttribute2(fold.mount.container, "data-expanded", String(shown));
       const labels = groupFoldLabels(chineseLocale());
@@ -3419,21 +5419,102 @@ function activateWebGroups(api, options = {}) {
       setAttribute2(fold.arrow, "aria-expanded", String(shown));
       setAttribute2(fold.arrow, "aria-label", label);
       setAttribute2(fold.arrow, "title", label);
+      if (room.seat && room.seat.source === null) {
+        const rowTitle = labels.drawnRowTitle(room.name, room.total, shown);
+        const rowLabel = labels.drawnRowLabel(room.name, room.total, shown);
+        setAttribute2(fold.row, "aria-expanded", String(shown));
+        setAttribute2(fold.row, "aria-label", rowLabel);
+        setAttribute2(fold.row, "title", rowTitle);
+        const titleSpan = fold.row.querySelector(":scope > span[title]");
+        if (titleSpan) {
+          if (titleSpan.textContent !== room.name) titleSpan.textContent = room.name;
+          setAttribute2(titleSpan, "title", rowTitle);
+        }
+      }
       if (shown) renderMembers(fold, room, mirrored);
       else renderSummary(fold, room, style);
+      if (focused === "arrow" && root.activeElement !== fold.arrow && fold.arrow.isConnected)
+        fold.arrow.focus({ preventScroll: true });
+      else if (focused === "summary") {
+        const summary = fold.summaryMount?.container.querySelector(".cxh-group-summary");
+        if (summary && root.activeElement !== summary && summary.isConnected)
+          summary.focus({ preventScroll: true });
+      }
       if (fold.item.lastElementChild !== fold.mount.container)
         fold.item.append(fold.mount.container);
       if (fold.avatars.lastElementChild !== fold.arrowMount.container)
         fold.avatars.append(fold.arrowMount.container);
-      measure(fold);
     }
     for (const fold of [...folds.values()]) if (!live.has(fold.key)) disposeFold(fold);
     for (const seat of [...seats.values()]) if (!live.has(seat.key)) disposeSeat(seat);
+    for (const nativeGroup of nativeGroups) {
+      const membersContainer = nativeGroup.membersContainer;
+      if (!membersContainer || !membersContainer.isConnected) {
+        formerRevealedFor.delete(nativeGroup.rowKey);
+        continue;
+      }
+      const orphans = options.groupHandoffs?.orphanFormerOf(nativeGroup.list, nativeGroup.roomId) ?? [];
+      if (orphans.length === 0) {
+        formerRevealedFor.delete(nativeGroup.rowKey);
+        continue;
+      }
+      let openFormer = null;
+      for (const entry of orphans) {
+        if (entry.drawn?.open) {
+          openFormer = entry.threadId;
+          break;
+        }
+        if (entry.native) {
+          const row = ownRowOfBranch(entry.native);
+          if (row && openInBranch(entry.native, row)) {
+            openFormer = entry.threadId;
+            break;
+          }
+        }
+      }
+      if (openFormer === null) {
+        const handoffOpen = options.groupHandoffs?.openInFold(nativeGroup.rowKey);
+        if (handoffOpen?.former) openFormer = handoffOpen.threadId;
+      }
+      if (openFormer === null) formerRevealedFor.delete(nativeGroup.rowKey);
+      else if (formerRevealedFor.get(nativeGroup.rowKey) !== openFormer) {
+        formerRevealedFor.set(nativeGroup.rowKey, openFormer);
+        if (!isFormerExpanded(nativeGroup.rowKey)) formerRevealed.add(nativeGroup.rowKey);
+      }
+      let footer = nativeFooters.get(nativeGroup.rowKey);
+      if (footer && (footer.membersContainer !== membersContainer || !footer.mount.container.isConnected)) {
+        disposeNativeFooter(footer);
+        footer = void 0;
+      }
+      if (!footer) {
+        const mount = api.dom.mount(membersContainer, "append");
+        if (!mount) continue;
+        mount.container.classList.add("cxh-group-fold", NATIVE_FORMER_CLASS);
+        footer = {
+          key: nativeGroup.rowKey,
+          roomId: nativeGroup.roomId,
+          membersContainer,
+          mount,
+          formerSection: null,
+          formerWrappers: /* @__PURE__ */ new Map(),
+          formerNatives: /* @__PURE__ */ new Map()
+        };
+        wireNativeFooter(footer);
+        nativeFooters.set(nativeGroup.rowKey, footer);
+      }
+      liveNativeFooters.add(nativeGroup.rowKey);
+      renderNativeFooter(footer, nativeGroup, orphans, mirrored);
+      if (membersContainer.lastElementChild !== footer.mount.container)
+        membersContainer.append(footer.mount.container);
+    }
+    for (const footer of [...nativeFooters.values()])
+      if (!liveNativeFooters.has(footer.key)) disposeNativeFooter(footer);
     const watched = /* @__PURE__ */ new Set();
     for (const room of rooms) {
       const fold = folds.get(room.key);
       if (fold) watched.add(fold.row).add(fold.mount.container);
     }
+    for (const footer of nativeFooters.values()) watched.add(footer.mount.container);
     for (const element of resized) {
       if (watched.has(element)) continue;
       resizeObserver?.unobserve(element);
@@ -3446,31 +5527,45 @@ function activateWebGroups(api, options = {}) {
     }
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     for (const [element, mark] of nextMarks) setMark(element, mark);
+    for (const room of rooms) {
+      const fold = folds.get(room.key);
+      if (fold) measure(fold);
+    }
+    for (const footer of nativeFooters.values()) measureNativeFooter(footer);
     mirrors.release(mirrored);
     if (options.groupHandoffs) {
       const nextSlots = /* @__PURE__ */ new Map();
-      const orders = /* @__PURE__ */ new Map();
-      for (const { list, key, roomId, threadId } of idMembers) {
+      const memberOrders = /* @__PURE__ */ new Map();
+      const formerOrders = /* @__PURE__ */ new Map();
+      for (const { list, key, roomId, threadId, kind } of hosted) {
         let byThread = nextSlots.get(list);
         if (!byThread) nextSlots.set(list, byThread = /* @__PURE__ */ new Map());
+        if (kind === "former" && byThread.has(threadId)) continue;
         const fold = folds.get(key);
-        const wrapper = fold && isExpanded(key) ? fold.wrappers.get(threadId) ?? null : null;
+        const wrapper = fold && isExpanded(key) ? kind === "member" ? fold.wrappers.get(threadId) ?? null : isFormerExpanded(key) ? fold.formerWrappers.get(threadId) ?? null : null : null;
         if (fold && wrapper && wrapper.isConnected) {
+          const orders = kind === "member" ? memberOrders : formerOrders;
+          const map = kind === "member" ? fold.wrappers : fold.formerWrappers;
           let order = orders.get(key);
-          if (!order) orders.set(key, order = [...fold.wrappers.keys()]);
+          if (!order) orders.set(key, order = [...map.keys()]);
           const index = order.indexOf(threadId);
           const axis = fold.mount.container.style.getPropertyValue("--cxh-group-axis");
+          const followed = kind === "member" ? index >= 0 && (index < order.length - 1 || fold.formerWrappers.size > 0) : index >= 0 && index < order.length - 1;
           byThread.set(threadId, {
             roomId,
+            foldKey: key,
+            kind,
             wrapper,
             foldContainer: fold.mount.container,
-            followed: index >= 0 && (index < order.length - 1 || fold.formerWrappers.size > 0),
+            followed,
             indent: indentOf(list),
-            revision: `${wrapper.dataset.signature ?? ""}|${axis}|${fold.formerWrappers.size > 0 ? "1" : "0"}`
+            revision: `${wrapper.dataset.signature ?? ""}|${axis}|${followed ? "1" : "0"}`
           });
         } else {
           byThread.set(threadId, {
             roomId,
+            foldKey: key,
+            kind,
             wrapper: null,
             foldContainer: null,
             followed: false,
@@ -3480,6 +5575,38 @@ function activateWebGroups(api, options = {}) {
         }
       }
       options.groupHandoffs.publishSlots(nextSlots);
+      const nextFoldingRooms = /* @__PURE__ */ new Map();
+      for (const room of rooms) {
+        const fold = folds.get(room.key);
+        if (!fold) continue;
+        let byRoom = nextFoldingRooms.get(room.list);
+        if (!byRoom) nextFoldingRooms.set(room.list, byRoom = /* @__PURE__ */ new Map());
+        const expanded = isExpanded(room.key);
+        const axis = fold.mount.container.style.getPropertyValue("--cxh-group-axis");
+        const memberSigs = expanded ? [...fold.wrappers.entries()].map(([id, wrapper]) => `${id}:${wrapper.dataset.signature ?? ""}`).join(";") : "";
+        byRoom.set(room.roomId, {
+          roomId: room.roomId,
+          foldKey: room.key,
+          name: room.name,
+          expanded,
+          isRecent: room.own !== null,
+          foldContainer: expanded ? fold.mount.container : null,
+          indent: indentOf(room.list),
+          memberWrappers: expanded ? new Map(fold.wrappers) : /* @__PURE__ */ new Map(),
+          revision: `${expanded ? "1" : "0"}|${axis}|${memberSigs}`
+        });
+      }
+      options.groupHandoffs.publishContext({
+        hasWatchGroups,
+        enabled: enabled === true,
+        snapshot: groupsSnapshot,
+        snapshotVersion,
+        seatHistoryVersion,
+        foldingRooms: nextFoldingRooms,
+        nativeGroups,
+        nativeRecentMemberIds,
+        rememberedRoomOf: (threadId) => seatHistory.roomOf(threadId)
+      });
     }
   };
   const apply = () => {
@@ -3487,7 +5614,13 @@ function activateWebGroups(api, options = {}) {
     rafId = void 0;
     if (disposed || api.signal.aborted) return;
     const planned = enabled === true ? plan() : null;
-    render(planned?.rooms ?? [], planned?.idMembers ?? []);
+    render(
+      planned?.rooms ?? [],
+      planned?.hosted ?? [],
+      planned?.nativeGroups ?? [],
+      planned?.nativeHiddenBranches ?? [],
+      planned?.nativeRecentMemberIds ?? /* @__PURE__ */ new Map()
+    );
   };
   const schedule = () => {
     if (disposed || scheduled) return;
@@ -3512,11 +5645,18 @@ function activateWebGroups(api, options = {}) {
       FORMER_MEMBER_ATTRIBUTE,
       "data-group-prefix",
       "data-thread-branch",
-      PINNED_ROW_ATTRIBUTE2,
+      PINNED_ROW_ATTRIBUTE3,
       STATUS_ATTRIBUTE,
       "title",
       "role",
-      "aria-current"
+      "aria-label",
+      "aria-current",
+      "aria-expanded",
+      "data-group-expand",
+      NATIVE_MEMBERS_ATTRIBUTE2,
+      NATIVE_MEMBER_ID_ATTRIBUTE2,
+      NATIVE_DELEGATED_ATTRIBUTE2,
+      "data-group-status"
     ],
     onMutations(mutations, attached) {
       if (!disposed && attached && mutations.some(concerns)) schedule();
@@ -3535,9 +5675,29 @@ function activateWebGroups(api, options = {}) {
   });
   const stopClaims = options.claims?.subscribe(schedule);
   const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
+  const stopOrphans = options.groupHandoffs?.subscribeOrphanFormer(schedule);
+  let stopWatchGroups;
+  const watchGroups = api.threads?.watchGroups;
+  if (typeof watchGroups === "function") {
+    try {
+      hasWatchGroups = true;
+      stopWatchGroups = watchGroups((snapshot) => {
+        if (disposed) return;
+        groupsSnapshot = snapshot;
+        snapshotVersion += 1;
+        schedule();
+      });
+    } catch (error) {
+      hasWatchGroups = false;
+      warn("codexhost could not watch group chat memberships", error);
+    }
+  }
   const onStorage = (event) => {
     if (disposed || event.key !== null && event.key !== GROUP_SEATS_KEY) return;
-    if (seatHistory.reload()) schedule();
+    if (seatHistory.reload()) {
+      seatHistoryVersion += 1;
+      schedule();
+    }
   };
   view.addEventListener("storage", onStorage);
   const setEnabled = (next) => {
@@ -3573,7 +5733,12 @@ function activateWebGroups(api, options = {}) {
     disposed = true;
     stopClaims?.();
     stopOpens?.();
+    stopOrphans?.();
     view.removeEventListener("storage", onStorage);
+    try {
+      stopWatchGroups?.();
+    } catch {
+    }
     try {
       stopSettings?.();
     } catch {
@@ -3586,9 +5751,11 @@ function activateWebGroups(api, options = {}) {
     mirrors.dispose();
     for (const fold of [...folds.values()]) disposeFold(fold);
     for (const seat of [...seats.values()]) disposeSeat(seat);
+    for (const footer of [...nativeFooters.values()]) disposeNativeFooter(footer);
     if (!api.signal.aborted) for (const element of [...marks.keys()]) setMark(element, null);
     marks.clear();
     options.groupHandoffs?.publishSlots(/* @__PURE__ */ new Map());
+    options.groupHandoffs?.publishContext(EMPTY_GROUP_CONTEXT);
   };
   api.track(dispose);
   return dispose;
@@ -3600,7 +5767,7 @@ var HIDE_ROLE_AVATARS_MARK = "hide-role-avatars";
 var MOUNT_ATTRIBUTE3 = "data-cx-web-ext-mount";
 var MOUNT_SELECTOR3 = `[${MOUNT_ATTRIBUTE3}]`;
 var ROLE_AGENT_ATTRIBUTE = "data-cxh-role-agent";
-var ICON_PX2 = 14;
+var ICON_PX3 = 14;
 function hideRoleAvatarsOf(values) {
   return typeof values === "object" && values !== null && values[HIDE_ROLE_AVATARS_SETTING] === true;
 }
@@ -3668,14 +5835,14 @@ function activateWebRoleRows(api, options = {}) {
     const span = root.createElement("span");
     span.setAttribute("aria-hidden", "true");
     span.style.display = "inline-flex";
-    span.style.width = `${String(ICON_PX2)}px`;
-    span.style.height = `${String(ICON_PX2)}px`;
+    span.style.width = `${String(ICON_PX3)}px`;
+    span.style.height = `${String(ICON_PX3)}px`;
     span.style.flexShrink = "0";
     span.style.color = "inherit";
     const image = root.createElement("img");
     image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(harnessId)}`, root.baseURI).href;
-    image.width = ICON_PX2;
-    image.height = ICON_PX2;
+    image.width = ICON_PX3;
+    image.height = ICON_PX3;
     image.alt = "";
     image.draggable = false;
     span.append(image);

@@ -318,7 +318,7 @@ export function activateWebPath(
       const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
       // Rows another extension shows are its own. A child Web shows only as a copy among its
       // siblings is on the way there, not in its hidden branch.
-      const hidden = `[data-cx-ext-${api.id}-hidden]`;
+      const hidden = `[data-cx-ext-${api.id}-hidden], [data-cxh-hidden]`;
       const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
         const mount = branch.closest(MOUNT_SELECTOR);
         if (mount && mount.getAttribute(MOUNT_ATTRIBUTE) !== api.id) return false;
@@ -375,7 +375,7 @@ export function activateWebPath(
   };
 
   const sidebarObserver = createSidebarObserver(root, view, {
-    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE],
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden"],
     onMutations(mutations, attached) {
       if (disposed) return;
       if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();

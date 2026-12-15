@@ -106,11 +106,13 @@ function tree(
     claude: { sourceThreadId: "codex", createdAtMs: 5 },
   },
   parents: Record<string, string> = {},
+  handoffReturns: Record<string, { sourceThreadId: string; createdAtMs: number }> = {},
 ): ThreadTreeSnapshot {
   return threadTreeSnapshotSchema.parse({
     revision: 1,
     parents,
     handoffs,
+    ...(Object.keys(handoffReturns).length > 0 ? { handoffReturns } : {}),
     nodes: Object.fromEntries(
       Object.entries(nodes).map(([threadId, node]) => [
         threadId,
@@ -1352,14 +1354,37 @@ describe("the lists a Web handoff chain shows in", () => {
   const pinnedA: Listed = { id: "a", pinned: true };
   const pinnedB: Listed = { id: "b", pinned: true };
 
-  it("leaves Pinned alone when a pinned Thread hands off to one Recent lists, and folds it there", async () => {
+  /** What pressing a button of a copy does to Web's own button: the buttons that got a click. */
+  const presses = (branch: Element, ...labels: string[]): string[] => {
+    const got: string[] = [];
+    for (const label of labels)
+      branch
+        .querySelector(`[aria-label="${label}"]`)
+        ?.addEventListener("click", () => got.push(label));
+    return got;
+  };
+  const pressGlyph = (copy: Element, label: string): void => {
+    must(copy.querySelector(`[aria-label="${label}"] svg`), `${label}'s glyph`).dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }),
+    );
+  };
+
+  // Pinned shows a chain only where it lists the newest Thread, the one that received context last.
+
+  it("leaves Pinned alone when only the older Thread of a chain is pinned, and folds it under the newest Thread where Recent lists that", async () => {
     document.documentElement.lang = "zh-CN";
     const page = currentSidebar({ pinned: [pinnedA], recent: [{ id: "b" }, pinnedA] });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
     webApi(continued());
     await settle();
 
-    expect(page.pinned?.querySelector(MOUNT)).toBeNull();
+    // The pinned row is Web's own, with Web's way to unpin it, and nothing of the newest Thread is
+    // drawn or copied into Pinned.
+    expect(pinned.outerHTML).toBe(before);
+    expect(pinned.querySelector(MOUNT)).toBeNull();
     expect(marksOf(branchIn(page.pinned, "a"))).toEqual([]);
+    expect(pinned.querySelector("[data-handoff-fold], [data-cxh-row-key]")).toBeNull();
     // Recent holds the chain where the newest Thread stands; the pinned one folds under it.
     const group = must(
       branchIn(page.recent, "b").querySelector<HTMLElement>(".cxh-handoff"),
@@ -1371,7 +1396,7 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(foldIn(group, "a").textContent).toBe("1 个已转接会话");
   });
 
-  it("leaves Pinned alone when no list shows the Thread a pinned one handed off to, and draws it in Recent", async () => {
+  it("leaves Pinned alone when no list shows the newest Thread of a pinned older one, and draws it in Recent", async () => {
     const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "x" }] });
     const pinned = must(page.pinned, "Pinned");
     const before = pinned.outerHTML;
@@ -1387,36 +1412,233 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(shownIn(group)).toEqual(["handoff:b", "cxh-handoff-fold"]);
   });
 
-  it("shows a pinned Thread that continues one Pinned does not list as a plain row in Pinned", async () => {
-    const page = currentSidebar({ pinned: [pinnedB], recent: [pinnedB, { id: "a" }] });
+  it("leaves Pinned alone when the pinned Thread is the one that carried the work and the Thread handed the progress back is not pinned", async () => {
+    // a handed its context to b (5); b handed its progress back to a (9): a is the head again.
+    const handedBack = tree(
+      { a: { harnessId: "claude-code", title: "Plan a" }, b: { title: "Plan b" } },
+      { b: { sourceThreadId: "a", createdAtMs: 5 } },
+      {},
+      { a: { sourceThreadId: "b", createdAtMs: 9 } },
+    );
+    document.documentElement.lang = "zh-CN";
+    const page = currentSidebar({ pinned: [pinnedB], recent: [{ id: "a" }, pinnedB] });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
+    webApi(handedBack);
+    await settle();
+
+    expect(pinned.outerHTML).toBe(before);
+    expect(pinned.querySelector(MOUNT)).toBeNull();
+    // Recent: a heads the chain, b, which carried the work, folded under it.
+    const group = must(
+      branchIn(page.recent, "a").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Recent",
+    );
+    expect(group.getAttribute("data-mode")).toBe("root");
+    expect(hidden(branchIn(page.recent, "b"))).toBe(true);
+    expect(foldIn(group, "a").textContent).toBe("1 个已转接会话");
+  });
+
+  it("takes a list whose rows are all pinned for Pinned on a codexhost that does not mark it, and leaves it alone", async () => {
+    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "x" }], marked: false });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
     webApi(continued());
     await settle();
 
-    const own = branchIn(page.pinned, "b");
-    expect(marksOf(own)).toEqual([]);
-    expect(own.querySelector(MOUNT)).toBeNull();
-    expect(page.pinned?.querySelector("[data-handoff-fold]")).toBeNull();
-    expect(page.pinned?.querySelector('[data-cxh-row-key="handoff:a"]')).toBeNull();
-    // Recent lists both, and holds the chain.
-    expect(branchIn(page.recent, "b").querySelector('[data-handoff-fold="a"]')).not.toBeNull();
-    expect(hidden(branchIn(page.recent, "a"))).toBe(true);
+    expect(pinned.outerHTML).toBe(before);
+    expect(
+      shownIn(must(branchIn(page.recent, "a").querySelector(".cxh-handoff"), "group in Recent")),
+    ).toEqual(["handoff:b", "cxh-handoff-fold"]);
+    expect(marksOf(branchIn(page.recent, "x"))).toEqual([]);
   });
 
-  it("keeps a chain whose Threads are all pinned in Pinned, with Web's own rows only", async () => {
-    const page = currentSidebar({ pinned: [pinnedA, pinnedB], recent: [pinnedB, pinnedA] });
+  it("copies the pinned older Thread's row in Pinned into Recent's chain when Recent does not list it, and leaves Pinned as it is", async () => {
+    // A codexhost that does not list a pinned Thread in Recent too: Recent has the newest Thread.
+    const page = currentSidebar({ pinned: [pinnedA], recent: [{ id: "b" }, { id: "x" }] });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
     webApi(continued());
     await settle();
 
     const group = must(
+      branchIn(page.recent, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Recent",
+    );
+    expect(group.getAttribute("data-mode")).toBe("root");
+    foldIn(group, "a").click();
+    // The older Thread's row is Web's only in Pinned: Recent copies it, in place of one drawn, and
+    // its way to unpin acts on the row in Pinned, which stays as Web draws it.
+    expect(shownIn(group)).toEqual(["cxh-handoff-fold", "session:a"]);
+    const unpinned = presses(branchIn(page.pinned, "a"), "取消置顶");
+    pressGlyph(must(group.querySelector<HTMLElement>('[data-cxh-row-key="session:a"]'), "copy"), "取消置顶");
+    expect(unpinned).toEqual(["取消置顶"]);
+    expect(pinned.outerHTML).toBe(before);
+    expect(marksOf(branchIn(page.pinned, "a"))).toEqual([]);
+
+    // Nothing keeps the page busy.
+    const settled = document.body.innerHTML;
+    await settle();
+    await settle();
+    expect(document.body.innerHTML).toBe(settled);
+  });
+
+  it("shows the older Thread in Pinned under a pinned newest one, as a copy of Web's row of it", async () => {
+    document.documentElement.lang = "zh-CN";
+    const page = currentSidebar({ pinned: [pinnedB], recent: [pinnedB, { id: "a" }] });
+    webApi(continued());
+    await settle();
+
+    // The pinned newest Thread keeps its own row, with Web's way to unpin it, and the line follows.
+    const own = branchIn(page.pinned, "b");
+    expect(marksOf(own)).toEqual([]);
+    expect(hidden(own)).toBe(false);
+    const inPinned = must(own.querySelector<HTMLElement>(".cxh-handoff"), "group in Pinned");
+    expect(inPinned.getAttribute("data-mode")).toBe("root");
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold"]);
+    expect(foldIn(inPinned, "a").textContent).toBe("1 个已转接会话");
+    foldIn(inPinned, "a").click();
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold", "recent:a"]);
+    expect(page.pinned?.querySelector('[data-cxh-row-key^="handoff:"]')).toBeNull();
+    // Recent holds the chain too, the older Thread's own row hidden there.
+    const inRecent = must(
+      branchIn(page.recent, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Recent",
+    );
+    expect(hidden(branchIn(page.recent, "a"))).toBe(true);
+    expect(shownIn(inRecent)).toEqual(["cxh-handoff-fold", "recent:a"]);
+    // The older Thread is not pinned: its copy offers to pin it, on Web's row of it in Recent.
+    const pinsA = presses(branchIn(page.recent, "a"), "置顶会话");
+    pressGlyph(
+      must(inPinned.querySelector<HTMLElement>('[data-cxh-row-key="recent:a"]'), "copy of a"),
+      "置顶会话",
+    );
+    expect(pinsA).toEqual(["置顶会话"]);
+  });
+
+  it("draws an older Thread no list shows in the fold under a pinned newest one, without Web's buttons, and opens it when selected", async () => {
+    const page = currentSidebar({ pinned: [pinnedB], recent: [pinnedB] });
+    const { openThread } = webApi(continued());
+    await settle();
+
+    const inPinned = must(
+      branchIn(page.pinned, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Pinned",
+    );
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold"]);
+    foldIn(inPinned, "a").click();
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold", "handoff:a"]);
+    const drawn = must(inPinned.querySelector<HTMLElement>('[data-cxh-row-key="handoff:a"]'), "drawn row");
+    expect(drawn.querySelector("[data-row-actions]")).toBeNull();
+    expect(inPinned.querySelectorAll("button:not([data-handoff-fold])")).toHaveLength(0);
+    drawn.querySelector<HTMLElement>(".titleText")?.click();
+    expect(openThread).toHaveBeenCalledWith("a");
+  });
+
+  it("puts the chain where the pinned newest Thread stands when both Threads are pinned, the older one's row in the fold", async () => {
+    // Whichever of the two Pinned lists first.
+    for (const order of [[pinnedA, pinnedB], [pinnedB, pinnedA]]) {
+      const page = currentSidebar({ pinned: order, recent: [pinnedB, pinnedA] });
+      const { stop } = webApi(continued());
+      await settle();
+
+      const own = branchIn(page.pinned, "b");
+      expect(marksOf(own)).toEqual([]);
+      const group = must(own.querySelector<HTMLElement>(".cxh-handoff"), "group in Pinned");
+      expect(group.getAttribute("data-mode")).toBe("root");
+      expect(branchIn(page.pinned, "a").querySelector(MOUNT)).toBeNull();
+      expect(hidden(branchIn(page.pinned, "a"))).toBe(true);
+      expect(shownIn(group)).toEqual(["cxh-handoff-fold"]);
+      foldIn(group, "a").click();
+      // The older Thread's copy is Web's row of it in Pinned, not the one in Recent, and its way
+      // to unpin acts there.
+      expect(shownIn(group)).toEqual(["cxh-handoff-fold", "session:a"]);
+      const unpinned = presses(branchIn(page.pinned, "a"), "取消置顶");
+      const unpinnedInRecent = presses(branchIn(page.recent, "a"), "取消置顶");
+      pressGlyph(must(group.querySelector('[data-cxh-row-key="session:a"]'), "copy of a"), "取消置顶");
+      expect(unpinned).toEqual(["取消置顶"]);
+      expect(unpinnedInRecent).toEqual([]);
+      expect(page.pinned?.querySelector('[data-cxh-row-key^="handoff:"]')).toBeNull();
+      stop();
+      document.body.replaceChildren();
+      // The press that expanded the chain is remembered in this browser.
+      localStorage.removeItem(WEB_HANDOFF_FOLDS_KEY);
+    }
+  });
+
+  it("keeps the chain where its pinned newest Thread stands among the other pinned Threads, and leaves those as Web draws them", async () => {
+    const page = currentSidebar({
+      pinned: [{ id: "x", pinned: true }, pinnedB, { id: "y", pinned: true }],
+      recent: [pinnedB, { id: "a" }],
+    });
+    webApi(continued());
+    await settle();
+
+    expect(
+      [...(page.pinned?.querySelectorAll(":scope > [data-thread-branch]") ?? [])].map((branch) =>
+        branch.getAttribute("data-thread-branch"),
+      ),
+    ).toEqual(["x", "b", "y"]);
+    expect(marksOf(branchIn(page.pinned, "x"))).toEqual([]);
+    expect(marksOf(branchIn(page.pinned, "y"))).toEqual([]);
+    expect(branchIn(page.pinned, "x").querySelector(MOUNT)).toBeNull();
+    expect(branchIn(page.pinned, "y").querySelector(MOUNT)).toBeNull();
+    expect(branchIn(page.pinned, "b").querySelector(".cxh-handoff")).not.toBeNull();
+  });
+
+  it("keeps the Thread handed the progress back, pinned, as the head in Pinned, the one that carried the work folded under it", async () => {
+    document.documentElement.lang = "zh-CN";
+    // a handed its context to b (5); b handed its progress back to a (9): a is the main Thread again.
+    const handedBack = tree(
+      {
+        a: { harnessId: "claude-code", title: "Plan a" },
+        b: { title: "Plan b", updatedAtMs: NOW - 60_000 },
+      },
+      { b: { sourceThreadId: "a", createdAtMs: 5 } },
+      {},
+      { a: { sourceThreadId: "b", createdAtMs: 9 } },
+    );
+    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "b" }] });
+    webApi(handedBack);
+    await settle();
+
+    const inPinned = must(
       branchIn(page.pinned, "a").querySelector<HTMLElement>(".cxh-handoff"),
       "group in Pinned",
     );
-    expect(group.getAttribute("data-mode")).toBe("virtual");
-    expect(hidden(branchIn(page.pinned, "b"))).toBe(true);
-    expect(shownIn(group)).toEqual(["session:b", "cxh-handoff-fold"]);
-    foldIn(group, "a").click();
-    expect(shownIn(group)).toEqual(["session:b", "cxh-handoff-fold", "session:a"]);
-    expect(page.pinned?.querySelector('[data-cxh-row-key^="handoff:"]')).toBeNull();
+    expect(inPinned.getAttribute("data-mode")).toBe("root");
+    expect(foldIn(inPinned, "a").textContent).toBe("1 个已转接会话");
+    foldIn(inPinned, "a").click();
+    // b is not pinned, so Pinned shows a copy of Web's row of it in Recent.
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold", "recent:b"]);
+    expect(hidden(branchIn(page.recent, "b"))).toBe(true);
+  });
+
+  it("copies the older Thread's row from Recent into the chain under a newest Thread that only Pinned lists, and settles", async () => {
+    // A codexhost that does not list a pinned Thread in Recent too.
+    const page = currentSidebar({ pinned: [pinnedB], recent: [{ id: "a" }, { id: "x" }] });
+    webApi(continued());
+    await settle();
+
+    const inPinned = must(
+      branchIn(page.pinned, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Pinned",
+    );
+    expect(inPinned.getAttribute("data-mode")).toBe("root");
+    foldIn(inPinned, "a").click();
+    expect(shownIn(inPinned)).toEqual(["cxh-handoff-fold", "recent:a"]);
+    // Recent does not list the newest Thread, so it stays as Web draws it, the copy's buttons
+    // acting on its row there.
+    expect(page.recent?.querySelector(MOUNT)).toBeNull();
+    expect(marksOf(branchIn(page.recent, "a"))).toEqual([]);
+    const pinsA = presses(branchIn(page.recent, "a"), "置顶会话");
+    pressGlyph(must(inPinned.querySelector('[data-cxh-row-key="recent:a"]'), "copy of a"), "置顶会话");
+    expect(pinsA).toEqual(["置顶会话"]);
+
+    const settled = document.body.innerHTML;
+    await settle();
+    await settle();
+    expect(document.body.innerHTML).toBe(settled);
   });
 
   it("shows a chain only in the list of its newest Thread when two other lists hold its Threads", async () => {
@@ -1430,8 +1652,12 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(older.querySelector(MOUNT)).toBeNull();
     const group = must(branchIn(q, "b").querySelector<HTMLElement>(".cxh-handoff"), "group in Q");
     expect(group.getAttribute("data-mode")).toBe("root");
+    // The older Thread is a copy of Web's row of it in the other list, with Web's buttons.
     foldIn(group, "a").click();
-    expect(shownIn(group)).toEqual(["cxh-handoff-fold", "handoff:a"]);
+    expect(shownIn(group)).toEqual(["cxh-handoff-fold", "session:a"]);
+    const pinsA = presses(older, "置顶会话");
+    pressGlyph(must(group.querySelector('[data-cxh-row-key="session:a"]'), "copy of a"), "置顶会话");
+    expect(pinsA).toEqual(["置顶会话"]);
   });
 
   it("draws a row without Web's buttons, with its own time, neither pinned nor draggable, that opens its Thread", async () => {
@@ -1492,19 +1718,6 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(drawn.querySelectorAll("button")).toHaveLength(0);
     expect(drawn.querySelector(".rowActions")).toBeNull();
     expect(drawn.querySelector(".time")?.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
-  });
-
-  it("takes a list whose rows are all pinned for Pinned on a codexhost that does not mark it", async () => {
-    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "x" }], marked: false });
-    const pinned = must(page.pinned, "Pinned");
-    const before = pinned.outerHTML;
-    webApi(continued());
-    await settle();
-
-    expect(pinned.outerHTML).toBe(before);
-    expect(
-      shownIn(must(branchIn(page.recent, "a").querySelector(".cxh-handoff"), "group in Recent")),
-    ).toEqual(["handoff:b", "cxh-handoff-fold"]);
   });
 
   it("cleans group prefixes, Role badges, Role avatars, room ids and extension marks when copying a group member's row, and fills its own icon", async () => {
@@ -1962,5 +2175,228 @@ describe("the lists a Web handoff chain shows in", () => {
     expect(
       drawnBranchEl.querySelector("[data-cxh-row-key]")?.getAttribute("data-cxh-row-key"),
     ).toBe("handoff:b");
+  });
+});
+
+describe("pressing Web's buttons on the copy of a handed-off Thread", () => {
+  /** b continues a, which handed its context off to it. */
+  const continued = () =>
+    tree(
+      { a: { harnessId: "claude-code", title: "Plan a" }, b: { title: "Plan b" } },
+      { b: { sourceThreadId: "a", createdAtMs: 5 } },
+    );
+
+  /** In a browser a press on a button's glyph lands on the svg inside the button, not on the button. */
+  const press = (target: Element, type = "click", init: MouseEventInit = {}): boolean =>
+    target.dispatchEvent(
+      new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, ...init }),
+    );
+
+  /** Recent lists both Threads; the folded older one `a` is copied once its chain is expanded. */
+  async function expandedCopyOfA(listed: { a?: Listed } = {}) {
+    const page = currentSidebar({ recent: [{ id: "b" }, listed.a ?? { id: "a" }] });
+    webApi(continued());
+    await settle();
+    const group = must(
+      branchIn(page.recent, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Recent",
+    );
+    foldIn(group, "a").click();
+    return {
+      native: branchIn(page.recent, "a"),
+      copy: must(
+        group.querySelector<HTMLElement>('[data-cxh-row-key="recent:a"]'),
+        "the older Thread's copy",
+      ),
+    };
+  }
+
+  it("hands a press on the glyph of Web's pin button to Web's own button, so the older Thread can be pinned", async () => {
+    const { native, copy } = await expandedCopyOfA();
+    const presses: string[] = [];
+    for (const label of ["置顶会话", "归档会话"])
+      native
+        .querySelector(`[aria-label="${label}"]`)
+        ?.addEventListener("click", () => presses.push(label));
+
+    press(must(copy.querySelector('[aria-label="置顶会话"] svg'), "pin glyph"));
+    press(must(copy.querySelector('[aria-label="归档会话"] svg'), "archive glyph"));
+    // The button's own box works too.
+    press(must(copy.querySelector('[aria-label="置顶会话"]'), "pin button"));
+    expect(presses).toEqual(["置顶会话", "归档会话", "置顶会话"]);
+  });
+
+  it("hands a press on the glyph of Web's unpin button of a pinned older Thread to Web's own button", async () => {
+    const { native, copy } = await expandedCopyOfA({ a: { id: "a", pinned: true } });
+    const presses: string[] = [];
+    native.querySelector('[aria-label="取消置顶"]')?.addEventListener("click", () => presses.push("unpin"));
+    press(must(copy.querySelector('[aria-label="取消置顶"] svg'), "unpin glyph"));
+    expect(presses).toEqual(["unpin"]);
+  });
+
+  it("opens Web's own menu of the older Thread from a press on the glyph of its menu button and from a secondary press", async () => {
+    const { native, copy } = await expandedCopyOfA();
+    const menus: string[] = [];
+    must(native.querySelector("[data-row-key]"), "Web's row").addEventListener("contextmenu", (event) =>
+      menus.push(`menu@${String((event as MouseEvent).clientX)},${String((event as MouseEvent).clientY)}`),
+    );
+    press(must(copy.querySelector('[aria-haspopup="menu"] svg'), "menu glyph"));
+    press(must(copy.querySelector(".titleText"), "title"), "contextmenu", { clientX: 40, clientY: 50 });
+    expect(menus).toEqual(["menu@0,0", "menu@40,50"]);
+  });
+});
+
+describe("a Web handoff chain when the progress is handed back", () => {
+  const nodes = { o: { title: "Plan o" }, n: { title: "Plan n", harnessId: "claude-code" } };
+  /** o handed its context to n (5). */
+  const handedOff = () => tree(nodes, { n: { sourceThreadId: "o", createdAtMs: 5 } });
+  /** n handed its progress back to o (9): o is the main Thread again. */
+  const handedBack = () =>
+    tree(nodes, { n: { sourceThreadId: "o", createdAtMs: 5 } }, {}, { o: { sourceThreadId: "n", createdAtMs: 9 } });
+
+  it("makes the Thread handed the progress back the head when codexhost reports it, and keeps the chain as expanded as it was", async () => {
+    document.documentElement.lang = "zh-CN";
+    // Recent lists n above o, for n received context last.
+    const list = webSidebar();
+    const n = webRow(list, "n", "Plan n", "claude-code");
+    const o = webRow(list, "o", "Plan o", "codex");
+    const api = webApi(handedOff());
+    await settle();
+
+    const before = must(n.branch.querySelector<HTMLElement>(".cxh-handoff"), "group before");
+    expect(before.getAttribute("data-mode")).toBe("root");
+    expect(hidden(o.branch)).toBe(true);
+    foldIn(before, "o").click();
+    expect(shownIn(before)).toEqual(["cxh-handoff-fold", "recent:o"]);
+
+    api.push(handedBack());
+    await settle();
+
+    // o heads the chain now: its copy first, n's row gives way, and n, which carried the work,
+    // is the folded Thread. The chain is still named by where it started, so it stays expanded.
+    expect(hidden(o.branch)).toBe(true);
+    expect(marksOf(n.branch)).toEqual([`data-cx-ext-${ID}-anchor`]);
+    const after = must(n.branch.querySelector<HTMLElement>(".cxh-handoff"), "group after");
+    expect(after.getAttribute("data-mode")).toBe("virtual");
+    expect(shownIn(after)).toEqual(["recent:o", "cxh-handoff-fold", "recent:n"]);
+    expect(foldIn(after, "o").textContent).toBe("收起已转接会话");
+    foldIn(after, "o").click();
+    expect(foldIn(after, "o").textContent).toBe("1 个已转接会话");
+    expect(after.querySelector('[data-cxh-row-key="recent:n"]')).toBeNull();
+    // The folded Thread, n, is the one set back: its row stays behind o's, as every older Thread's.
+    foldIn(after, "o").click();
+    expect(
+      after.querySelector('[data-cxh-row-key="recent:n"]')?.hasAttribute("data-cxh-handed-off"),
+    ).toBe(true);
+    expect(
+      after.querySelector('[data-cxh-row-key="recent:o"]')?.hasAttribute("data-cxh-handed-off"),
+    ).toBe(false);
+
+    // And when codexhost reports the chain without the hand back, n heads it again.
+    api.push(handedOff());
+    await settle();
+    expect(hidden(n.branch)).toBe(false);
+    expect(hidden(o.branch)).toBe(true);
+    const again = must(n.branch.querySelector<HTMLElement>(".cxh-handoff"), "group again");
+    expect(again.getAttribute("data-mode")).toBe("root");
+  });
+
+  it("goes by a link from another extension that points back, as it goes by codexhost's hand back", async () => {
+    const list = webSidebar();
+    const n = webRow(list, "n", "Plan n", "claude-code");
+    const o = webRow(list, "o", "Plan o", "codex");
+    webApi(handedOff());
+    await settle();
+    expect(n.branch.querySelector<HTMLElement>(".cxh-handoff")?.getAttribute("data-mode")).toBe("root");
+
+    // An extension reports that o continues n: o received context last.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, {
+        detail: {
+          ...createEmptyThreadLinks("example-plugin"),
+          links: [{ target: "o", source: "n", createdAtMs: 9 }],
+          endpoints: { o: { status: "idle" }, n: { status: "idle" } },
+        } satisfies ThreadLinksV1,
+      }),
+    );
+    await settle();
+
+    expect(hidden(o.branch)).toBe(true);
+    const group = must(n.branch.querySelector<HTMLElement>(".cxh-handoff"), "group");
+    expect(group.getAttribute("data-mode")).toBe("virtual");
+    expect(shownIn(group)).toEqual(["recent:o", "cxh-handoff-fold"]);
+    // Both Threads received context by a handoff now, so the chain is named by the one after the head.
+    expect(foldIn(group, "n").textContent).toBe("1 handed-off session");
+
+    // Cleared, the chain is as codexhost reports it.
+    document.dispatchEvent(
+      new CustomEvent(THREAD_LINKS_EVENT, { detail: createEmptyThreadLinks("example-plugin") }),
+    );
+    await settle();
+    expect(n.branch.querySelector<HTMLElement>(".cxh-handoff")?.getAttribute("data-mode")).toBe("root");
+  });
+
+  it("keeps a chain whose progress went round to where it started in one group, headed by the Thread that received context last", async () => {
+    const list = webSidebar();
+    const rows = ["n2", "n", "o"].map((id) => webRow(list, id, `Plan ${id}`, "codex"));
+    webApi(
+      tree(
+        { o: { title: "Plan o" }, n: { title: "Plan n" }, n2: { title: "Plan n2" } },
+        { n: { sourceThreadId: "o", createdAtMs: 5 }, n2: { sourceThreadId: "n", createdAtMs: 6 } },
+        {},
+        { o: { sourceThreadId: "n2", createdAtMs: 9 } },
+      ),
+    );
+    await settle();
+
+    // o heads it: n2's row stands first in Recent, so the group stands there, o's copy first.
+    const [n2, n, o] = rows;
+    const host = must(n2, "n2's row").branch;
+    expect(marksOf(host)).toEqual([`data-cx-ext-${ID}-anchor`]);
+    expect(hidden(must(n, "n's row").branch)).toBe(true);
+    expect(hidden(must(o, "o's row").branch)).toBe(true);
+    const group = must(host.querySelector<HTMLElement>(".cxh-handoff"), "group");
+    expect(shownIn(group)).toEqual(["recent:o", "cxh-handoff-fold"]);
+    expect(foldIn(group, "o").textContent).toBe("2 handed-off sessions");
+    foldIn(group, "o").click();
+    // After the head, the Thread that received context last, then the one before it.
+    expect(shownIn(group)).toEqual(["recent:o", "cxh-handoff-fold", "recent:n2", "recent:n"]);
+  });
+
+  it("keeps hover time visible with opacity: 1 !important on drawn rows only, leaving native and mirrored rows untouched", async () => {
+    const timeRules = webCss((selector) => selector === "[data-cxh-time]");
+    expect(timeRules.some(({ body }) => /visibility:\s*inherit\s*!important/u.test(body))).toBe(true);
+    expect(timeRules.some(({ body }) => /opacity:\s*1\s*!important/u.test(body))).toBe(true);
+
+    const list = webSidebar();
+    const newer = webRow(list, "n", "Plan n", "codex");
+    const mirrored = webRow(list, "m", "Plan m", "codex");
+    webApi(
+      tree(
+        {
+          n: { title: "Plan n", updatedAtMs: 300 },
+          m: { title: "Plan m", updatedAtMs: 200 },
+          d: { title: "Plan d", updatedAtMs: 100 },
+        },
+        {
+          n: { sourceThreadId: "m", createdAtMs: 250 },
+          m: { sourceThreadId: "d", createdAtMs: 150 },
+        },
+      ),
+    );
+    await settle();
+
+    const group = must(newer.branch.querySelector<HTMLElement>(".cxh-handoff"), "group");
+    foldIn(group, "d").click();
+
+    // Only the drawn row carries [data-cxh-time]; native and mirrored rows keep Web's own time cell.
+    expect(newer.row.querySelector("[data-cxh-time]")).toBeNull();
+    expect(mirrored.row.querySelector("[data-cxh-time]")).toBeNull();
+    expect(
+      group.querySelector('[data-cxh-row-key="recent:m"] [data-cxh-time]'),
+    ).toBeNull();
+    expect(
+      group.querySelector('[data-cxh-row-key="handoff:d"] [data-cxh-time]'),
+    ).not.toBeNull();
   });
 });
