@@ -109,6 +109,7 @@
  */
 [role="group"][data-thread-guide]
   > [data-thread-branch]:is([data-cx-ext-sidebar-thread-tree-guide-end], [data-cxh-guide-end])::before {
+  --dsh-thread-guide-stem-end: 8px;
   bottom: calc(100% - var(--dsh-thread-icon-center-y, 16px));
   mask-size: 1px calc(100% - 8px), 100% 8px;
   -webkit-mask-size: 1px calc(100% - 8px), 100% 8px;
@@ -298,6 +299,27 @@
   font-size: 11px;
 }
 
+/* Generic session icon & title alignment on former-seat placeholder rows (drawn-row.ts). */
+[data-cxh-placeholder-icon] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: inherit;
+}
+
+[data-cxh-row-key][data-cxh-placeholder]:not(.cxh-drawn-row)
+  :has(> [data-slot$="identity"] [data-cxh-placeholder-icon]) {
+  width: 14px;
+  color: inherit;
+}
+
+[data-cxh-row-key][data-cxh-placeholder]:not(.cxh-drawn-row) [data-session-title] {
+  margin-inline-start: 8px;
+}
+
 /*
  * Group chats in Recent (group-web.ts). A group's member Threads fold under the group's row: Web's
  * own row of a member is hidden, and while the group is collapsed a summary line inside the group's
@@ -403,7 +425,6 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  margin-inline-start: -4px;
 }
 
 .cxh-group-drawn-stack {
@@ -419,24 +440,20 @@
   align-items: center;
   justify-content: center;
   border-radius: 30%;
-  padding: 1px;
-  background: rgb(255 255 255 / 92%);
-  box-shadow:
-    0 0 0 1.5px
-      var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1))),
-    0 3px 10px -4px rgb(15 23 42 / 16%);
+  padding: 0;
+  background: transparent;
+  box-shadow: 0 0 0 1.5px
+    var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1)));
 }
 
 body[data-ds-dark-theme] .cxh-group-drawn-avatar {
-  background: rgb(28 32 44 / 92%);
-  box-shadow:
-    0 0 0 1.5px
-      var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1))),
-    0 3px 10px -4px rgb(0 0 0 / 48%);
+  background: transparent;
+  box-shadow: 0 0 0 1.5px
+    var(--dsh-group-avatar-ring, var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1)));
 }
 
 .cxh-group-drawn-avatar + .cxh-group-drawn-avatar {
-  margin-inline-start: -9px;
+  margin-inline-start: -6px;
 }
 
 [data-cxh-group-drawn] [data-role-avatar] {
@@ -447,11 +464,22 @@ body[data-ds-dark-theme] .cxh-group-drawn-avatar {
   flex: none;
   box-sizing: border-box;
   overflow: hidden;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 28%;
   corner-shape: var(--dsw-corner-shape);
   background: var(--dsw-alias-bg-layer-2, rgb(128 128 128 / 12%));
+}
+
+[data-cxh-group-drawn] [data-role-avatar]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  corner-shape: inherit;
+  box-shadow: inset 0 0 0 1px
+    var(--role-avatar-ring, var(--group-accent, var(--dsw-alias-border-l2, rgb(128 128 128 / 24%))));
+  pointer-events: none;
 }
 
 [data-cxh-group-drawn] [data-role-avatar] img {
@@ -462,29 +490,28 @@ body[data-ds-dark-theme] .cxh-group-drawn-avatar {
 }
 
 .cxh-group-drawn-harness {
-  --group-accent: #7d95b5;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 28%;
   corner-shape: var(--dsw-corner-shape);
   flex: none;
   box-sizing: border-box;
   background: linear-gradient(
     148deg,
-    color-mix(in srgb, var(--group-accent) 13%, #ffffff) 0%,
-    color-mix(in srgb, var(--group-accent) 22%, #edf2fa) 100%
+    color-mix(in srgb, var(--group-accent, #7d95b5) 13%, #ffffff) 0%,
+    color-mix(in srgb, var(--group-accent, #7d95b5) 22%, #edf2fa) 100%
   );
-  color: color-mix(in srgb, var(--group-accent) 36%, #1e293b);
+  color: color-mix(in srgb, var(--group-accent, #7d95b5) 36%, #1e293b);
 }
 
 body[data-ds-dark-theme] .cxh-group-drawn-harness {
   background: linear-gradient(
     148deg,
-    color-mix(in srgb, var(--group-accent) 26%, #242a3a) 0%,
-    color-mix(in srgb, var(--group-accent) 18%, #161924) 100%
+    color-mix(in srgb, var(--group-accent, #7d95b5) 26%, #242a3a) 0%,
+    color-mix(in srgb, var(--group-accent, #7d95b5) 18%, #161924) 100%
   );
   color: rgb(232 238 248);
 }
@@ -493,13 +520,19 @@ body[data-ds-dark-theme] .cxh-group-drawn-harness {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   flex: none;
 }
 
-.cxh-group-drawn-harness svg,
-.cxh-group-drawn-harness img {
+.cxh-group-drawn-harness > :is(svg, img) {
+  display: block;
+  width: 11px;
+  height: 11px;
+  object-fit: contain;
+}
+
+.cxh-group-drawn-harness > :not(svg, img) :is(svg, img) {
   display: block;
   width: 100%;
   height: 100%;
@@ -509,8 +542,8 @@ body[data-ds-dark-theme] .cxh-group-drawn-harness {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 18px;
+  height: 18px;
   border-radius: 30%;
   flex: none;
   box-sizing: border-box;
@@ -552,28 +585,32 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   display: none !important;
 }
 
-[data-cx-ext-sidebar-thread-tree-group]
-  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
+[role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
   flex-wrap: wrap;
   row-gap: 0;
   padding-top: 5px;
 }
 
+[role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):has(> .cxh-group-summary-mount):has(
+    button[data-group-expand]
+  ) {
+  padding-top: 4px;
+}
+
 /*
- * Keep line 1 at Web's resting group-row vertical position (5px top pad + 24px line matches Web's
- * 34px single-line centering and its 24px hover menu trigger with no vertical jump, while keeping
- * the summary snug under the group name without negative margins), and give the group name
- * flex-basis: 0% so long names truncate on line 1 instead of wrapping ahead of the summary.
+ * Keep line 1 at Web's resting group-row vertical position (5px top pad + 24px line on 34px
+ * plugin-hosted rows; 4px top pad + 24px line on codexhost 0.47+/0.48's 32px native rows, with
+ * no vertical jump while keeping the summary snug under the group name without negative margins),
+ * and give the group name flex-basis: 0% so long names truncate on line 1 instead of wrapping ahead
+ * of the summary.
  */
-[data-cx-ext-sidebar-thread-tree-group]
-  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
-  [data-cx-ext-sidebar-thread-tree-group-avatars] {
+[role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+  > :is([data-cx-ext-sidebar-thread-tree-group-avatars], :not([title]):has(+ span[title])) {
   min-height: 24px;
 }
 
-[data-cx-ext-sidebar-thread-tree-group]
-  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
-  [data-cx-ext-sidebar-thread-tree-group-avatars]
+[role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+  > :not([title])
   + span[title] {
   flex: 1 1 0%;
 }
@@ -605,6 +642,7 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   font: inherit;
   font-size: 11px;
   font-weight: 430;
+  font-variant-numeric: tabular-nums;
   line-height: 18px;
   text-align: start;
   overflow-wrap: anywhere;
@@ -634,14 +672,12 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
     min-height: 42px;
   }
 
-  [data-cx-ext-sidebar-thread-tree-group]
-    [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount) {
     padding-top: 4px;
   }
 
-  [data-cx-ext-sidebar-thread-tree-group]
-    [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
-    [data-cx-ext-sidebar-thread-tree-group-avatars] {
+  [role="treeitem"][data-group-room-id]:has(> .cxh-group-summary-mount)
+    > :is([data-cx-ext-sidebar-thread-tree-group-avatars], :not([title]):has(+ span[title])) {
     min-height: 34px;
   }
 
@@ -655,16 +691,13 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   min-height: 42px;
 }
 
-[data-phone-drawer]
-  [data-cx-ext-sidebar-thread-tree-group]
-  [role="treeitem"][data-group-room-id]:has(> [data-cxh-group-summary]) {
+[data-phone-drawer] [role="treeitem"][data-group-room-id]:has(> [data-cxh-group-summary]) {
   padding-top: 4px;
 }
 
 [data-phone-drawer]
-  [data-cx-ext-sidebar-thread-tree-group]
   [role="treeitem"][data-group-room-id]:has(> [data-cxh-group-summary])
-  [data-cx-ext-sidebar-thread-tree-group-avatars] {
+  > :is([data-cx-ext-sidebar-thread-tree-group-avatars], :not([title]):has(+ span[title])) {
   min-height: 34px;
 }
 
@@ -813,13 +846,64 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
 
 .cxh-group-member [data-cxh-group-prefix],
 .cxh-group-former-row [data-cxh-group-prefix],
-[data-cxh-level="native-member"] [data-cxh-group-prefix] {
+[data-cxh-level="native-member"] [data-cxh-group-prefix],
+[data-cxh-level="child"] [data-cxh-group-prefix] {
   display: none;
 }
 
 /* Seat history mounted under codexhost 0.47+ native role rows aligns with role names (55px). */
 .cxh-handoff[data-cxh-level="native-member"] {
   --cxh-title-x: 55px;
+}
+
+/*
+ * Seat name badge on codexhost 0.48+ expanded group member rows without a native `[data-role-badge]`.
+ * Styled after codexhost's SessionRoleBadge.module.css and Rows.module.css title spacing.
+ */
+.cxh-seat-badge-mount {
+  display: contents;
+}
+
+.cxh-seat-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 72px;
+  margin-inline-start: 8px;
+  padding: 1.5px 6px;
+  border-radius: 5.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--role-accent, #8e8a84) 55%, #4b5563);
+  background: color-mix(in srgb, var(--role-accent, #8e8a84) 11%, rgb(15 23 42 / 3%));
+}
+
+body[data-ds-dark-theme] .cxh-seat-badge {
+  color: color-mix(in srgb, var(--role-accent, #8e8a84) 55%, #d1d5db);
+  background: color-mix(in srgb, var(--role-accent, #8e8a84) 18%, rgb(255 255 255 / 5%));
+}
+
+[role="treeitem"]:has([data-role-avatar]) [data-cxh-seat-badge] {
+  margin-inline-start: 10px;
+}
+
+:is(
+    [data-group-thread-branch] [role="treeitem"],
+    [role="treeitem"]:is(
+        [data-row-key^="recent-group:"],
+        [data-row-key^="group:"],
+        [data-row-key^="pinned-group:"]
+      )
+  ):has([data-cxh-seat-badge])
+  [data-session-title] {
+  margin-inline-start: 5px;
+}
+
+[data-phone-drawer] [role="treeitem"]:has(> [data-thread-summary]) [data-cxh-seat-badge] {
+  margin-inline-start: 0;
 }
 
 .cxh-group-member::before {
@@ -1028,9 +1112,13 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   clip-path: inset(0 0 0 1px);
 }
 
-/* Native group member lists have no left group guide stem; align footer summary with role names. */
+/* Native group member lists have no left group guide stem on the footer; align footer summary. */
 .cxh-native-group-former .cxh-group-former {
   --cxh-former-title-x: 55px;
+}
+
+.cxh-native-group-former[data-cxh-native-layout="thread-tree"] .cxh-group-former {
+  --cxh-former-title-x: 54px;
 }
 
 .cxh-native-group-former .cxh-group-former-fold::before,

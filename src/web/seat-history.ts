@@ -40,6 +40,8 @@ export interface SeatOlderEntry {
   readonly updatedAtMs: number | undefined;
   readonly historyOrder: number;
   readonly chainOrder: number;
+  /** True when the former seat is absent from both the sidebar and `watchTree` (renders as a placeholder). */
+  readonly placeholder?: boolean;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -185,11 +187,15 @@ export function resolveFormerSeatForList(
 }
 
 /**
- * Display order for a seat's folded sessions: most recently active first (`updatedAtMs`), breaking
- * ties (or missing timestamps) by seat history with later-replaced sessions on top, then newer
- * within a pulled handoff chain, then Thread ID.
+ * Display order for a seat's folded sessions: normal rows first, placeholder rows last; within
+ * each group, most recently active first (`updatedAtMs`), breaking ties (or missing timestamps)
+ * by seat history with later-replaced sessions on top, then newer within a pulled handoff chain,
+ * then Thread ID.
  */
 export function compareSeatOlder(left: SeatOlderEntry, right: SeatOlderEntry): number {
+  const leftPlaceholder = left.placeholder === true;
+  const rightPlaceholder = right.placeholder === true;
+  if (leftPlaceholder !== rightPlaceholder) return leftPlaceholder ? 1 : -1;
   if (left.updatedAtMs !== right.updatedAtMs) {
     if (left.updatedAtMs === undefined) return 1;
     if (right.updatedAtMs === undefined) return -1;

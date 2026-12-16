@@ -669,7 +669,7 @@ function leftovers(): string[] {
 }
 
 describe("cooperating with codexhost 0.47 native group expansion (S2)", () => {
-  it("Rule 1: adds no plugin expand arrow, member summary, or member copies on native-expandable group rows", async () => {
+  it("Rule 1: adds no plugin expand arrow or member copies on native-expandable group rows, and shows S6 summary only while collapsed", async () => {
     const page = nativeSidebar({
       recent: [
         {
@@ -709,10 +709,10 @@ describe("cooperating with codexhost 0.47 native group expansion (S2)", () => {
     await settle();
 
     const item = page.recentItemOf(DESIGN.id);
-    // Only codexhost's single expand button exists; no plugin toggle, no summary, no plugin fold.
+    // Only codexhost's single expand button exists; no plugin toggle or plugin fold, while collapsed Detailed row shows S6 summary.
     expect(item.querySelectorAll("button[data-group-expand]")).toHaveLength(1);
     expect(item.querySelector(".cxh-group-toggle")).toBeNull();
-    expect(item.querySelector(".cxh-group-summary")).toBeNull();
+    expect(item.querySelector(".cxh-group-summary")?.textContent).toBe("2 个成员会话");
     expect(item.querySelector(".cxh-group-fold")).toBeNull();
     expect(item.hasAttribute(`${MARK}group`)).toBe(false);
 
@@ -1430,9 +1430,9 @@ describe("cooperating with codexhost 0.47 native group expansion (S2)", () => {
     await settle();
     await settle();
 
-    // Recent uses native expand (no plugin arrow/summary).
+    // Recent uses native expand (no plugin arrow; S6 collapsed summary counts the seat).
     expect(page.recentItemOf(DESIGN.id).querySelector(".cxh-group-toggle")).toBeNull();
-    expect(page.recentItemOf(DESIGN.id).querySelector(".cxh-group-summary")).toBeNull();
+    expect(page.recentItemOf(DESIGN.id).querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话");
 
     // Project Folder still uses plugin group row + plugin summary + S1 seat folding!
     const folder = page.folderOf(FOLDER);

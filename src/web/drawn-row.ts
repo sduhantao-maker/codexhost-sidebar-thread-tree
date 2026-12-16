@@ -22,6 +22,42 @@ const PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
 const DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
 const THREAD_INDENT_PROPERTY = "--dsh-thread-indent";
 const ICON_PX = 14;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** Marks a former-seat placeholder row whose Thread is absent from both the sidebar and `watchTree`. */
+export const PLACEHOLDER_ROW_ATTRIBUTE = "data-cxh-placeholder";
+/** Marks the generic session icon rendered on a placeholder row. */
+export const PLACEHOLDER_ICON_ATTRIBUTE = "data-cxh-placeholder-icon";
+
+/** Localized label for a former-seat placeholder row when no title is available yet. */
+export function placeholderTitle(chinese: boolean): string {
+  return chinese ? "一个旧会话（暂时拿不到标题）" : "An earlier session (title not available yet)";
+}
+
+/** Generic 14px chat-bubble icon used when a former seat has no harness identity yet. */
+function genericSessionIcon(root: Document): HTMLElement {
+  const host = root.createElement("span");
+  host.setAttribute(PLACEHOLDER_ICON_ATTRIBUTE, "");
+  host.setAttribute("data-cxh-icon", "");
+  host.setAttribute("aria-hidden", "true");
+  const svg = root.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", String(ICON_PX));
+  svg.setAttribute("height", String(ICON_PX));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const bubble = root.createElementNS(SVG_NS, "path");
+  bubble.setAttribute(
+    "d",
+    "M3 4.5A2.25 2.25 0 0 1 5.25 2.25h5.5A2.25 2.25 0 0 1 13 4.5v4.25A2.25 2.25 0 0 1 10.75 11H6.6L3.6 13.4c-.36.28-.85.03-.85-.42V4.5Z",
+  );
+  svg.append(bubble);
+  host.append(svg);
+  return host;
+}
 
 /** Web's own relative time: "刚刚", "5分钟", "3小时"… or "now", "5min", "3h"… */
 export function webTimeLabel(at: number, now: number, chinese: boolean): string {
@@ -125,7 +161,9 @@ export function drawThreadBranch(
   chinese: boolean,
   threadId: string,
   info: HandoffThreadInfo,
+  options?: { readonly placeholder?: boolean },
 ): HTMLElement | null {
+  const placeholder = options?.placeholder === true;
   const template = templateRow(root);
   const templateBranch = template?.closest<HTMLElement>(BRANCH_SELECTOR);
   let branch: HTMLElement;
@@ -163,6 +201,10 @@ export function drawThreadBranch(
   row.setAttribute("aria-selected", "false");
   row.removeAttribute("aria-current");
   row.removeAttribute("aria-expanded");
+  if (placeholder) {
+    row.setAttribute(PLACEHOLDER_ROW_ATTRIBUTE, "");
+    row.setAttribute("tabindex", "0");
+  }
   for (const element of row.querySelectorAll(SUMMARY_SELECTOR)) element.remove();
   for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
   for (const element of row.querySelectorAll(TITLE_PREFIX_SLOT_SELECTOR))
@@ -170,54 +212,69 @@ export function drawThreadBranch(
   for (const element of mirror.querySelectorAll(NON_PLAIN_ROW_SELECTOR))
     if (element !== row) element.remove();
   const icon = row.querySelector(ICON_SELECTOR);
-  const agent = info.agent ?? "codex";
-  const sample = sampledIcon(root, agent);
-  let describedHarness: { name: string; icon?: string } | undefined;
-  const describeAgent = () => (describedHarness ??= api.harnesses?.describe(agent));
-  const fillFallbackIcon = (target: Element): void => {
-    const described = describeAgent();
-    const name = described?.name ?? agent;
-    target.setAttribute("data-harness-id", agent);
-    target.setAttribute("role", "img");
-    target.setAttribute("aria-label", name);
-    target.setAttribute("title", name);
-    const image = root.createElement("img");
-    image.src =
-      described?.icon ??
-      new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
-    image.width = ICON_PX;
-    image.height = ICON_PX;
-    image.alt = "";
-    image.draggable = false;
-    target.replaceChildren(image);
-  };
-  if (icon) {
-    if (sample) icon.replaceWith(sample.cloneNode(true));
-    else fillFallbackIcon(icon);
+  if (placeholder) {
+    const generic = genericSessionIcon(root);
+    if (icon) {
+      icon.replaceWith(generic);
+    } else {
+      const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
+      if (identity) identity.replaceChildren(generic);
+    }
   } else {
-    const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
-    if (identity) {
-      if (sample) identity.replaceChildren(sample.cloneNode(true));
-      else {
-        const badge = root.createElement("span");
-        badge.style.display = "inline-flex";
-        badge.style.alignItems = "center";
-        badge.style.justifyContent = "center";
-        badge.style.width = `${String(ICON_PX)}px`;
-        badge.style.height = `${String(ICON_PX)}px`;
-        badge.style.flexShrink = "0";
-        badge.style.color = "inherit";
-        fillFallbackIcon(badge);
-        identity.replaceChildren(badge);
+    const agent = info.agent ?? "codex";
+    const sample = sampledIcon(root, agent);
+    let describedHarness: { name: string; icon?: string } | undefined;
+    const describeAgent = () => (describedHarness ??= api.harnesses?.describe(agent));
+    const fillFallbackIcon = (target: Element): void => {
+      const described = describeAgent();
+      const name = described?.name ?? agent;
+      target.setAttribute("data-harness-id", agent);
+      target.setAttribute("role", "img");
+      target.setAttribute("aria-label", name);
+      target.setAttribute("title", name);
+      const image = root.createElement("img");
+      image.src =
+        described?.icon ??
+        new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
+      image.width = ICON_PX;
+      image.height = ICON_PX;
+      image.alt = "";
+      image.draggable = false;
+      target.replaceChildren(image);
+    };
+    if (icon) {
+      if (sample) icon.replaceWith(sample.cloneNode(true));
+      else fillFallbackIcon(icon);
+    } else {
+      const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
+      if (identity) {
+        if (sample) identity.replaceChildren(sample.cloneNode(true));
+        else {
+          const badge = root.createElement("span");
+          badge.style.display = "inline-flex";
+          badge.style.alignItems = "center";
+          badge.style.justifyContent = "center";
+          badge.style.width = `${String(ICON_PX)}px`;
+          badge.style.height = `${String(ICON_PX)}px`;
+          badge.style.flexShrink = "0";
+          badge.style.color = "inherit";
+          fillFallbackIcon(badge);
+          identity.replaceChildren(badge);
+        }
       }
     }
   }
   const title = row.querySelector<HTMLElement>(TITLE_SELECTOR);
   const titleText = title?.firstElementChild ?? title;
   if (titleText) {
-    const fallbackTitle =
-      info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
-    titleText.textContent = fallbackTitle;
+    if (placeholder) {
+      titleText.textContent = placeholderTitle(chinese);
+    } else {
+      const agent = info.agent ?? "codex";
+      const fallbackTitle =
+        info.title ?? api.harnesses?.describe(agent)?.name ?? (agent === "codex" ? "Codex" : agent);
+      titleText.textContent = fallbackTitle;
+    }
   }
   const actions = row.querySelector(ROW_ACTIONS_SELECTOR);
   const lead = actions?.parentElement?.firstElementChild;
@@ -230,10 +287,15 @@ export function drawThreadBranch(
   }
   for (const element of row.querySelectorAll(ROW_ACTIONS_SELECTOR)) element.remove();
   if (time) {
-    time.removeAttribute("data-session-status");
-    time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
-    time.textContent =
-      info.updatedAt === undefined ? "" : webTimeLabel(info.updatedAt, nowMs, chinese);
+    if (placeholder) {
+      time.textContent = "";
+      time.remove();
+    } else {
+      time.removeAttribute("data-session-status");
+      time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
+      time.textContent =
+        info.updatedAt === undefined ? "" : webTimeLabel(info.updatedAt, nowMs, chinese);
+    }
   }
   row.removeAttribute(PINNED_ROW_ATTRIBUTE);
   row.removeAttribute("data-thread-sortable");

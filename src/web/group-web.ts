@@ -1,8 +1,17 @@
 import type {
   ThreadGroupsSnapshot,
+  ThreadTreeSnapshot,
   WebExtensionApi,
   WebExtensionMount,
 } from "@codexhost/shared-contracts";
+import {
+  GROUP_AVATARS_KEY,
+  MAX_REMEMBERED_GROUP_AVATARS,
+  createGroupAvatarStore,
+  extractGroupAvatars,
+  groupAvatarsSignature,
+  type RememberedGroupAvatarItem,
+} from "./group-avatars.js";
 import {
   FORMER_MEMBER_ATTRIBUTE,
   FORMER_ROOM_ATTRIBUTE,
@@ -12,7 +21,11 @@ import {
   createGroupSeatHistory,
   formerGroupOf,
 } from "./group-seats.js";
-import { alignBranchThreadIndent, drawThreadBranch } from "./drawn-row.js";
+import {
+  PLACEHOLDER_ICON_ATTRIBUTE,
+  alignBranchThreadIndent,
+  drawThreadBranch,
+} from "./drawn-row.js";
 import { layoutOffset, threadIdOfRow } from "./handoff-web.js";
 import { handedOffCount, handedOffParts, type HandoffThreadInfo } from "../handoff.js";
 import {
@@ -27,7 +40,14 @@ import {
 } from "./mirror.js";
 import { SIDEBAR_REGION_SELECTOR, createSidebarObserver } from "./sidebar-observer.js";
 
-export { GROUP_SEATS_KEY, MAX_REMEMBERED_SEATS, SEAT_REFRESH_INTERVAL_MS, formerGroupOf };
+export {
+  GROUP_AVATARS_KEY,
+  GROUP_SEATS_KEY,
+  MAX_REMEMBERED_GROUP_AVATARS,
+  MAX_REMEMBERED_SEATS,
+  SEAT_REFRESH_INTERVAL_MS,
+  formerGroupOf,
+};
 
 /**
  * Group chats in codexhost Web's sidebar.
@@ -137,8 +157,9 @@ const DRAWN_TITLE_CLASS = "cxh-group-drawn-title";
 const ROLE_AVATAR_SELECTOR = "[data-role-avatar]";
 /** Compact group avatar stacks show up to three members, matching codexhost's GroupAvatarStack. */
 const MAX_STACKED_AVATARS = 3;
-const DRAWN_AVATAR_PX = 20;
-const DRAWN_HARNESS_ICON_PX = 12;
+const DRAWN_AVATAR_PX = 18;
+const DRAWN_HARNESS_ICON_PX = 11;
+const SVG_NS = "http://www.w3.org/2000/svg";
 const PREFIX_ATTRIBUTE = "data-group-prefix";
 const PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
 /** A copy's prefix: kept in its place, so presses find their way to Web's row, and hidden. */
@@ -149,6 +170,7 @@ const ICON_SELECTOR = "[data-harness-id]";
 /** Marks the stand-in of a former seat's copy without an agent icon so it fades with web.css. */
 const ICON_MARK_ATTRIBUTE = "data-cxh-icon";
 const ICON_STAND_INS = [
+  `[${PLACEHOLDER_ICON_ATTRIBUTE}]`,
   "[data-thread-icon-toggle]",
   "[data-role-avatar]",
   "[data-group-prefix]",
@@ -166,9 +188,18 @@ const NATIVE_EXPAND_SELECTOR = "button[data-group-expand]";
 const NATIVE_MEMBERS_ATTRIBUTE = "data-group-members-of";
 const NATIVE_MEMBER_ID_ATTRIBUTE = "data-group-member-id";
 const NATIVE_DELEGATED_ATTRIBUTE = "data-group-delegated-thread-id";
+/** codexhost 0.48+'s native group tree branch wrapper (`GroupThreadTreeBranch`). */
+const NATIVE_THREAD_BRANCH_ATTRIBUTE = "data-group-thread-branch";
 const NATIVE_FORMER_CLASS = "cxh-native-group-former";
-/** Aligns orphan former seats in a native group footer with native role rows (`8px + 25px = 33px`). */
+const NATIVE_LAYOUT_ATTRIBUTE = "data-cxh-native-layout";
+/** Aligns orphan former seats in a 0.47 native group footer with native role rows (`8px + 25px = 33px`). */
 const NATIVE_FORMER_INDENT = "25px";
+/** Aligns orphan former seats in a 0.48 native group footer with depth-1 member rows (`24px`). */
+const NATIVE_TREE_FORMER_INDENT = "24px";
+/** Seat name badge mounted before the title on 0.48 expanded member rows without `[data-role-badge]`. */
+const SEAT_BADGE_ATTRIBUTE = "data-cxh-seat-badge";
+const SEAT_BADGE_MOUNT_CLASS = "cxh-seat-badge-mount";
+const SEAT_BADGE_CLASS = "cxh-seat-badge";
 /**
  * What a group member's guide elbow turns into, in order: its agent icon, the agent icon mounted
  * for an expandable Role parent when Role avatars are hidden, its Role avatar, its fold button,
@@ -176,6 +207,7 @@ const NATIVE_FORMER_INDENT = "25px";
  */
 const MEMBER_ANCHOR_SELECTORS = [
   "[data-harness-id]",
+  `[${PLACEHOLDER_ICON_ATTRIBUTE}]`,
   "[data-cxh-role-agent]",
   "[data-role-avatar]",
   "[data-thread-icon-toggle]",
@@ -298,6 +330,9 @@ export interface FoldingRoomState {
   readonly revision: string;
 }
 
+/** Recognized codexhost native group expansion layout: 0.47 role rows, 0.48 thread tree, or unknown. */
+export type NativeGroupLayout = "role-rows" | "thread-tree" | "unknown";
+
 /** A group row that carries codexhost 0.47+'s native member-expand button (`GroupSidebarRow`). */
 export interface NativeGroupView {
   readonly roomId: string;
@@ -308,7 +343,16 @@ export interface NativeGroupView {
   /** True for `recent-group:` rows (whose `recent:` member rows stay hidden outside the group). */
   readonly isRecent: boolean;
   readonly groupRow: HTMLElement;
-  /** Expanded native `[role="group"][data-group-members-of]` container; null while collapsed. */
+  /** Which codexhost native expansion layout this row matches, or `"unknown"` when unrecognized. */
+  readonly layout: NativeGroupLayout;
+  /** Whether the native group row currently reports `aria-expanded="true"`. */
+  readonly expanded: boolean;
+  /**
+   * Expanded native members container:
+   * - `"role-rows"` (0.47): `[role="group"][data-group-members-of]`
+   * - `"thread-tree"` (0.48): `[data-group-thread-branch] > [role="group"]:not([hidden])`
+   * - `null` while collapsed or when `layout === "unknown"`.
+   */
   readonly membersContainer: HTMLElement | null;
 }
 
@@ -322,6 +366,8 @@ export interface GroupWatchContext {
   readonly foldingRooms: ReadonlyMap<Element, ReadonlyMap<string, FoldingRoomState>>;
   readonly nativeGroups: readonly NativeGroupView[];
   readonly nativeRecentMemberIds: ReadonlyMap<Element, ReadonlySet<string>>;
+  /** Native group `rowKey`s whose orphan footer could not be mounted (safety rule: do not hide). */
+  readonly failedNativeFooters: ReadonlySet<string>;
   readonly rememberedRoomOf: (threadId: string) => string | null;
 }
 
@@ -335,6 +381,7 @@ export interface OrphanFormerEntry {
     readonly info: HandoffThreadInfo;
     readonly busy: "running" | "waiting" | null;
     readonly open: boolean;
+    readonly placeholder?: boolean;
   } | null;
 }
 
@@ -347,6 +394,7 @@ const EMPTY_GROUP_CONTEXT: GroupWatchContext = {
   foldingRooms: new Map(),
   nativeGroups: [],
   nativeRecentMemberIds: new Map(),
+  failedNativeFooters: new Set(),
   rememberedRoomOf: () => null,
 };
 
@@ -420,7 +468,8 @@ function sameContext(a: GroupWatchContext, b: GroupWatchContext): boolean {
     a.seatHistoryVersion !== b.seatHistoryVersion ||
     a.foldingRooms.size !== b.foldingRooms.size ||
     a.nativeGroups.length !== b.nativeGroups.length ||
-    a.nativeRecentMemberIds.size !== b.nativeRecentMemberIds.size
+    a.nativeRecentMemberIds.size !== b.nativeRecentMemberIds.size ||
+    a.failedNativeFooters.size !== b.failedNativeFooters.size
   )
     return false;
   for (const [list, nextRooms] of b.foldingRooms) {
@@ -442,6 +491,8 @@ function sameContext(a: GroupWatchContext, b: GroupWatchContext): boolean {
       left.list !== right.list ||
       left.isRecent !== right.isRecent ||
       left.groupRow !== right.groupRow ||
+      left.layout !== right.layout ||
+      left.expanded !== right.expanded ||
       left.membersContainer !== right.membersContainer
     )
       return false;
@@ -451,6 +502,7 @@ function sameContext(a: GroupWatchContext, b: GroupWatchContext): boolean {
     if (!prevIds || prevIds.size !== nextIds.size) return false;
     for (const id of nextIds) if (!prevIds.has(id)) return false;
   }
+  for (const key of b.failedNativeFooters) if (!a.failedNativeFooters.has(key)) return false;
   return true;
 }
 
@@ -571,6 +623,7 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
         nativeRecentMemberIds: new Map(
           [...next.nativeRecentMemberIds].map(([list, ids]) => [list, new Set(ids)]),
         ),
+        failedNativeFooters: new Set(next.failedNativeFooters),
       };
       for (const listener of [...contextListeners]) listener();
     },
@@ -627,6 +680,7 @@ interface FormerSeat {
     info: HandoffThreadInfo;
     busy: "running" | "waiting" | null;
     open: boolean;
+    placeholder?: boolean;
   } | null;
 }
 
@@ -729,15 +783,35 @@ interface Fold {
   formerSection: HTMLElement | null;
 }
 
-/** Orphan former-seat footer mounted at the bottom of an expanded native `[data-group-members-of]`. */
+/** Collapsed in-row summary mounted inside a codexhost native-expandable group row. */
+interface NativeSummary {
+  key: string;
+  row: HTMLElement;
+  mount: WebExtensionMount;
+  abort: AbortController;
+}
+
+/** Orphan former-seat footer mounted at the bottom of an expanded native group member list. */
 interface NativeFooter {
   key: string;
   roomId: string;
+  layout: NativeGroupLayout;
   membersContainer: HTMLElement;
   mount: WebExtensionMount;
   formerSection: HTMLElement | null;
   formerWrappers: Map<string, HTMLElement>;
   formerNatives: Map<string, HTMLElement>;
+}
+
+/** Seat name badge mounted before `[data-session-title]` on a 0.48 expanded member row. */
+interface SeatBadge {
+  row: HTMLElement;
+  parent: HTMLElement;
+  titleEl: HTMLElement;
+  mount: WebExtensionMount;
+  badge: HTMLSpanElement;
+  label: string;
+  accent: string;
 }
 
 /** What the group's former-seat line counts. */
@@ -852,12 +926,17 @@ function avatarsOf(row: Element): HTMLElement | null {
   return slot?.querySelector('[aria-hidden="true"]') ? (slot as HTMLElement) : null;
 }
 
+/** codexhost 0.47+'s own member-expand button inside `row`, skipping extension mounts. */
+function nativeExpandButtonOf(row: Element): HTMLButtonElement | null {
+  for (const button of row.querySelectorAll<HTMLButtonElement>(NATIVE_EXPAND_SELECTOR)) {
+    if (!button.closest(MOUNT_SELECTOR)) return button;
+  }
+  return null;
+}
+
 /** Whether a native group row carries codexhost 0.47+'s own member-expand button. */
 function hasNativeGroupExpand(row: Element): boolean {
-  for (const button of row.querySelectorAll(NATIVE_EXPAND_SELECTOR)) {
-    if (!button.closest(MOUNT_SELECTOR)) return true;
-  }
-  return false;
+  return nativeExpandButtonOf(row) !== null;
 }
 
 /**
@@ -886,8 +965,14 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const folds = new Map<string, Fold>();
   /** The copies of a group's row the extension draws, by the fold they hold. */
   const seats = new Map<string, Seat>();
-  /** Orphan former-seat footers mounted inside expanded native `[data-group-members-of]` blocks. */
+  /** Orphan former-seat footers mounted inside expanded native group member containers. */
   const nativeFooters = new Map<string, NativeFooter>();
+  /** Collapsed summary lines mounted inside codexhost native-expandable group rows. */
+  const nativeSummaries = new Map<string, NativeSummary>();
+  /** Seat name badges mounted on 0.48 expanded member rows without native `[data-role-badge]`. */
+  const seatBadges = new Map<HTMLElement, SeatBadge>();
+  /** Drawn rows whose remembered avatar stack hit an image load error, keyed by `room.key -> sig`. */
+  const failedRememberedAvatars = new Map<string, string>();
   const marks = new Map<Element, Mark>();
   const { storage: settings } = api as WebExtensionApi & SettingsApi;
   const readsSettings =
@@ -932,8 +1017,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   /** For each fold, the open former seat its former-seat drawer was already expanded for. */
   const formerRevealedFor = new Map<string, string>();
   const seatHistory = createGroupSeatHistory(local);
+  const groupAvatars = createGroupAvatarStore(local);
   let hasWatchGroups = false;
   let groupsSnapshot: ThreadGroupsSnapshot | null = null;
+  let treeSnapshot: ThreadTreeSnapshot | null = null;
   let snapshotVersion = 0;
   let seatHistoryVersion = 0;
   const openThread = (threadId: string): void => {
@@ -1219,18 +1306,126 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return JSON.stringify([scope, roomId]);
   };
 
-  /** Expanded native `[role="group"][data-group-members-of]` container immediately after `row`. */
-  const nativeMembersOf = (row: HTMLElement, roomId: string): HTMLElement | null => {
+  /**
+   * Detects codexhost's native group expansion structure on a group row carrying
+   * `button[data-group-expand]`:
+   * - `"thread-tree"` (codexhost 0.48+ `GroupThreadTreeBranch`): `[data-group-thread-branch="<rowKey>"]`
+   *   holding a `[role="group"]` that renders `[data-thread-branch]` member rows with
+   *   `data-row-key="<rowKey>:<threadId>"` when expanded (or carries `hidden` while collapsed).
+   * - `"role-rows"` (codexhost 0.47 `GroupSidebarMemberRows`): a leading direct-child
+   *   `button[data-group-expand]` (without `data-thread-icon-toggle`) before avatars while collapsed,
+   *   and a sibling `[role="group"][data-group-members-of="<roomId>"]` with `[data-group-member-id]`
+   *   role rows when expanded.
+   * - `"unknown"`: any unrecognized collapsed or expanded structure (safety rule: hide nothing).
+   */
+  const detectNativeGroup = (
+    row: HTMLElement,
+    roomId: string,
+    rowKey: string,
+    expandButton: HTMLButtonElement,
+  ): { layout: NativeGroupLayout; expanded: boolean; membersContainer: HTMLElement | null } => {
+    const expanded =
+      row.getAttribute("aria-expanded") === "true" ||
+      expandButton.getAttribute("aria-expanded") === "true";
+
+    // Check 0.48 GroupThreadTreeBranch layout.
+    const branchAncestor = row.closest<HTMLElement>(`[${NATIVE_THREAD_BRANCH_ATTRIBUTE}]`);
+    const groupBranch =
+      branchAncestor &&
+      !branchAncestor.closest(MOUNT_SELECTOR) &&
+      branchAncestor.getAttribute(NATIVE_THREAD_BRANCH_ATTRIBUTE) === rowKey
+        ? branchAncestor
+        : null;
+    let treeGroup: HTMLElement | null = null;
+    if (groupBranch) {
+      for (const child of groupBranch.children) {
+        if (
+          child instanceof view.HTMLElement &&
+          !child.matches(MOUNT_SELECTOR) &&
+          child.getAttribute("role") === "group" &&
+          !child.hasAttribute(NATIVE_MEMBERS_ATTRIBUTE)
+        ) {
+          treeGroup = child;
+          break;
+        }
+      }
+    } else if (expanded) {
+      const slotOrRow =
+        row.parentElement && row.parentElement.hasAttribute("data-slot") ? row.parentElement : row;
+      const sibling = slotOrRow.nextElementSibling;
+      if (
+        sibling instanceof view.HTMLElement &&
+        !sibling.matches(MOUNT_SELECTOR) &&
+        sibling.getAttribute("role") === "group" &&
+        !sibling.hasAttribute(NATIVE_MEMBERS_ATTRIBUTE) &&
+        !sibling.hasAttribute("hidden")
+      ) {
+        treeGroup = sibling;
+      }
+    }
+    if (treeGroup) {
+      if (!expanded) {
+        if (groupBranch !== null) {
+          return { layout: "thread-tree", expanded: false, membersContainer: null };
+        }
+      } else if (!treeGroup.hasAttribute("hidden")) {
+        const keyPrefix = `${rowKey}:`;
+        const hasMemberBranch = [...treeGroup.children].some((child) => {
+          if (
+            !(child instanceof view.HTMLElement) ||
+            child.matches(MOUNT_SELECTOR) ||
+            !child.hasAttribute("data-thread-branch")
+          )
+            return false;
+          const memberRow = ownRowOfBranch(child);
+          if (!memberRow || memberRow.getAttribute("role") !== "treeitem") return false;
+          const memberKey = memberRow.getAttribute(ROW_KEY_ATTRIBUTE) ?? "";
+          return (
+            memberKey.startsWith(keyPrefix) ||
+            memberRow.getAttribute("data-thread-parent") === rowKey
+          );
+        });
+        if (hasMemberBranch) {
+          return { layout: "thread-tree", expanded: true, membersContainer: treeGroup };
+        }
+      }
+    }
+
+    // Check 0.47 GroupSidebarMemberRows layout.
     const next = row.nextElementSibling;
-    if (
+    const roleContainer =
       next instanceof view.HTMLElement &&
       next.getAttribute("role") === "group" &&
       next.getAttribute(NATIVE_MEMBERS_ATTRIBUTE) === roomId &&
       !next.closest(MOUNT_SELECTOR)
-    ) {
-      return next;
+        ? next
+        : null;
+    if (expanded) {
+      if (roleContainer) {
+        const hasRoleRow = [...roleContainer.children].some(
+          (child) =>
+            child instanceof view.HTMLElement &&
+            !child.matches(MOUNT_SELECTOR) &&
+            Boolean(child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim()),
+        );
+        if (hasRoleRow) {
+          return { layout: "role-rows", expanded: true, membersContainer: roleContainer };
+        }
+      }
+      return { layout: "unknown", expanded: true, membersContainer: null };
     }
-    return null;
+
+    const avatars = avatarsOf(row);
+    const is047Collapsed =
+      groupBranch === null &&
+      expandButton.parentElement === row &&
+      !expandButton.hasAttribute("data-thread-icon-toggle") &&
+      avatars !== null &&
+      (expandButton.compareDocumentPosition(avatars) & 4) !== 0;
+    if (is047Collapsed) {
+      return { layout: "role-rows", expanded: false, membersContainer: null };
+    }
+    return { layout: "unknown", expanded: false, membersContainer: null };
   };
 
   /** The sidebar section container holding a native group row (`Recent`, `Group chats`, `Pinned`). */
@@ -1293,10 +1488,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       let named = roomsNamed.get(name);
       if (!named) roomsNamed.set(name, (named = new Set()));
       named.add(roomId);
-      if (hasNativeGroupExpand(row)) {
+      const expandButton = nativeExpandButtonOf(row);
+      if (expandButton) {
         const isRecent = rowKey.startsWith(RECENT_KEY);
         const list = sectionListOf(row, isRecent);
         if (list) {
+          const detected = detectNativeGroup(row, roomId, rowKey, expandButton);
           nativeGroups.push({
             roomId,
             rowKey,
@@ -1304,9 +1501,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
             list,
             isRecent,
             groupRow: row,
-            membersContainer: nativeMembersOf(row, roomId),
+            layout: detected.layout,
+            expanded: detected.expanded,
+            membersContainer: detected.membersContainer,
           });
-          if (isRecent) {
+          // Safety rule: only hide Recent member rows outside the group when its expansion
+          // structure is recognized (0.47 role rows or 0.48 thread tree).
+          if (isRecent && detected.layout !== "unknown") {
             let byRoom = nativeRecentRoomsByList.get(list);
             if (!byRoom) nativeRecentRoomsByList.set(list, (byRoom = new Map()));
             byRoom.set(roomId, name);
@@ -1315,6 +1516,22 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       }
     }
     recordObservedSeats(scope);
+    const observedAvatars = new Map<string, readonly RememberedGroupAvatarItem[]>();
+    for (const [roomId, rows] of rowsOfRoom) {
+      for (const keyPrefix of COPY_KEYS) {
+        const candidate = rows.find((row) =>
+          (row.getAttribute(ROW_KEY_ATTRIBUTE) ?? "").startsWith(keyPrefix),
+        );
+        const avatars = candidate ? avatarsOf(candidate) : null;
+        if (!avatars) continue;
+        const extracted = extractGroupAvatars(avatars);
+        if (extracted.length > 0) {
+          observedAvatars.set(roomId, extracted);
+          break;
+        }
+      }
+    }
+    groupAvatars.record(observedAvatars, now());
     const members = new Map<Element, Member[]>();
     const nativeHiddenBranches: HTMLElement[] = [];
     const nativeRecentMemberIds = new Map<Element, Set<string>>();
@@ -1521,7 +1738,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
               ownTopBranch: entry.ownTopBranch,
               status: entry.status,
               drawn: entry.drawn
-                ? { info: entry.drawn.info, busy: entry.drawn.busy, open: entry.drawn.open }
+                ? {
+                    info: entry.drawn.info,
+                    busy: entry.drawn.busy,
+                    open: entry.drawn.open,
+                    ...(entry.drawn.placeholder ? { placeholder: true } : {}),
+                  }
                 : null,
             });
             if (room.openFormer === null) {
@@ -1696,9 +1918,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           }
         } else if (former.drawn) {
           const drawnInfo = former.drawn;
-          const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
-            Math.floor(now() / 60_000),
-          )}:${indent ?? "pad"}`;
+          const isPlaceholder = drawnInfo.placeholder === true;
+          const signature = isPlaceholder
+            ? `placeholder:${chinese ? "zh" : "en"}:${indent ?? "pad"}`
+            : `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
+                Math.floor(now() / 60_000),
+              )}:${indent ?? "pad"}`;
           if (wrapper.dataset.signature !== signature) {
             const copy = drawThreadBranch(
               root,
@@ -1706,7 +1931,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
               now(),
               chinese,
               former.threadId,
-              drawnInfo.info,
+              isPlaceholder ? {} : drawnInfo.info,
+              { placeholder: isPlaceholder },
             );
             if (copy) {
               const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
@@ -1723,7 +1949,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           if (drawnRow) {
             setAttribute(drawnRow, "aria-selected", String(drawnInfo.open));
             setAttribute(drawnRow, "aria-current", drawnInfo.open ? "page" : null);
-            setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, drawnInfo.busy ?? null);
+            setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, isPlaceholder ? null : (drawnInfo.busy ?? null));
           }
         }
         nextFormerWrappers.set(former.threadId, wrapper);
@@ -2089,12 +2315,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     container.addEventListener(
       "keydown",
       (event) => {
-        const formerButton = formerFoldAt(event.target);
-        if (!formerButton) return;
         if (event.key !== "Enter" && event.key !== " ") return;
+        const formerButton = formerFoldAt(event.target);
+        if (formerButton) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) toggleFormer(fold.key, formerButton);
+          return;
+        }
+        const member = memberAt(event.target);
+        if (!member || member.native) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) toggleFormer(fold.key, formerButton);
+        if (!event.repeat) openThread(member.threadId);
       },
       { signal },
     );
@@ -2129,6 +2362,273 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const disposeNativeFooter = (footer: NativeFooter): void => {
     nativeFooters.delete(footer.key);
     footer.mount.dispose();
+  };
+
+  const disposeNativeSummary = (entry: NativeSummary): void => {
+    nativeSummaries.delete(entry.key);
+    entry.abort.abort();
+    entry.mount.dispose();
+  };
+
+  /** Presses and Enter/Space on a native group row's summary toggle `[data-group-expand]` without opening the group. */
+  const wireNativeSummary = (
+    row: HTMLElement,
+    container: HTMLElement,
+    signal: AbortSignal,
+  ): void => {
+    const summaryAt = (target: EventTarget | null): HTMLElement | null => {
+      const summary = closestElement(target, ".cxh-group-summary");
+      return summary && container.contains(summary) ? summary : null;
+    };
+    const triggerExpand = (summary: HTMLElement): void => {
+      if (disposed || api.signal.aborted) return;
+      const expandButton = nativeExpandButtonOf(row);
+      if (!expandButton) return;
+      if (root.activeElement !== null && summary.contains(root.activeElement)) {
+        expandButton.focus({ preventScroll: true });
+      }
+      expandButton.click();
+    };
+    for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"]) {
+      container.addEventListener(
+        type,
+        (event) => {
+          if (summaryAt(event.target)) event.stopPropagation();
+        },
+        { signal },
+      );
+    }
+    container.addEventListener(
+      "click",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        event.preventDefault();
+        event.stopPropagation();
+        triggerExpand(summary);
+      },
+      { signal },
+    );
+    container.addEventListener(
+      "keydown",
+      (event) => {
+        const summary = summaryAt(event.target);
+        if (!summary) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) triggerExpand(summary);
+      },
+      { signal },
+    );
+  };
+
+  /** Collects live per-Thread status and delegation parent hints from native sidebar rows. */
+  const collectDomThreadInfo = (
+    scope: Element | null,
+  ): {
+    statuses: Map<string, "running" | "waiting" | "idle">;
+    parents: Map<string, string>;
+  } => {
+    const statuses = new Map<string, "running" | "waiting" | "idle">();
+    const parents = new Map<string, string>();
+    if (!scope) return { statuses, parents };
+    const rank = (state: "running" | "waiting" | "idle"): number =>
+      state === "waiting" ? 2 : state === "running" ? 1 : 0;
+    for (const row of scope.querySelectorAll<HTMLElement>(
+      `[role="treeitem"][${ROW_KEY_ATTRIBUTE}]:not([${ROOM_ATTRIBUTE}])`,
+    )) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const branch = row.closest<HTMLElement>(BRANCH_SELECTOR);
+      const threadId = threadIdOfRow(row, branch);
+      if (!threadId) continue;
+      let statusAttr: string | null = null;
+      for (const node of row.querySelectorAll(`[${STATUS_ATTRIBUTE}]`)) {
+        if (!node.closest(MOUNT_SELECTOR)) {
+          statusAttr = node.getAttribute(STATUS_ATTRIBUTE);
+          break;
+        }
+      }
+      const nextState: "running" | "waiting" | "idle" =
+        statusAttr === "warning" ? "waiting" : statusAttr === "ongoing" ? "running" : "idle";
+      const prevState = statuses.get(threadId);
+      if (prevState === undefined || rank(nextState) > rank(prevState)) {
+        statuses.set(threadId, nextState);
+      }
+      const rawParent = row.getAttribute("data-thread-parent")?.trim() ?? "";
+      if (
+        rawParent &&
+        rawParent !== threadId &&
+        !COPY_KEYS.some((prefix) => rawParent.startsWith(prefix)) &&
+        !parents.has(threadId)
+      ) {
+        parents.set(threadId, rawParent);
+      }
+    }
+    return { statuses, parents };
+  };
+
+  /**
+   * Derives `(total, running, waiting)` for a collapsed native group row following codexhost's
+   * `deriveRoomActivity()` (`GroupSidebarRow.tsx` / `derive.ts` / `subsessions.ts`):
+   * - `total`: non-removed seats (`status !== "removed"`) in `watchGroups` (`activeCount`).
+   * - `running` / `waiting`: active (non-muted) seats + recursive delegated descendants of any
+   *   non-removed seat (excluding threads that are themselves seats of the room).
+   */
+  const deriveNativeGroupCounts = (
+    roomId: string,
+    domStatuses: ReadonlyMap<string, "running" | "waiting" | "idle">,
+    domParents: ReadonlyMap<string, string>,
+  ): { total: number; running: number; waiting: number } | null => {
+    const memberships = groupsSnapshot?.memberships;
+    if (!memberships || typeof memberships !== "object") return null;
+    const activeSeatThreads: string[] = [];
+    const seatThreadIds = new Set<string>();
+    const seenMemberIds = new Set<string>();
+    let activeCount = 0;
+    for (const [threadId, entries] of Object.entries(memberships)) {
+      if (!threadId || !Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object" || entry.roomId !== roomId) continue;
+        if (entry.status === "removed") continue;
+        const memberId = typeof entry.memberId === "string" ? entry.memberId.trim() : "";
+        if (memberId) {
+          if (seenMemberIds.has(memberId)) continue;
+          seenMemberIds.add(memberId);
+        }
+        activeCount += 1;
+        seatThreadIds.add(threadId);
+        if (entry.status === "active") activeSeatThreads.push(threadId);
+      }
+    }
+    if (activeCount === 0) return null;
+
+    const nodes = treeSnapshot?.nodes as
+      | Readonly<Record<string, { readonly status?: unknown; readonly archived?: unknown }>>
+      | undefined;
+    const activityOf = (threadId: string): "running" | "waiting" | "idle" => {
+      const node =
+        nodes && typeof nodes === "object" && Object.hasOwn(nodes, threadId)
+          ? nodes[threadId]
+          : undefined;
+      const isArchived = node?.archived === true;
+      if (!isArchived && domStatuses.has(threadId)) return domStatuses.get(threadId)!;
+      if (node?.status === "waiting") return "waiting";
+      if (node?.status === "running") return "running";
+      return "idle";
+    };
+
+    let running = 0;
+    let waiting = 0;
+    for (const threadId of activeSeatThreads) {
+      const state = activityOf(threadId);
+      if (state === "waiting") waiting += 1;
+      else if (state === "running") running += 1;
+    }
+
+    const parents = new Map<string, string>();
+    const treeParents = treeSnapshot?.parents;
+    if (treeParents && typeof treeParents === "object") {
+      for (const [child, parent] of Object.entries(treeParents)) {
+        if (child && typeof parent === "string" && parent) parents.set(child, parent);
+      }
+    }
+    for (const [child, parent] of domParents) {
+      if (!parents.has(child)) parents.set(child, parent);
+    }
+
+    for (const candidateId of parents.keys()) {
+      if (seatThreadIds.has(candidateId)) continue;
+      const visited = new Set<string>([candidateId]);
+      let cursor = parents.get(candidateId);
+      let ownedByRoom = false;
+      while (cursor !== undefined && !visited.has(cursor)) {
+        visited.add(cursor);
+        if (seatThreadIds.has(cursor)) {
+          ownedByRoom = true;
+          break;
+        }
+        cursor = parents.get(cursor);
+      }
+      if (!ownedByRoom) continue;
+      const state = activityOf(candidateId);
+      if (state === "waiting") waiting += 1;
+      else if (state === "running") running += 1;
+    }
+
+    return { total: activeCount, running, waiting };
+  };
+
+  /** Mounts or updates the collapsed summary line inside a codexhost native group row. */
+  const renderNativeSummary = (
+    nativeGroup: NativeGroupView,
+    counts: { total: number; running: number; waiting: number },
+  ): NativeSummary | null => {
+    let entry = nativeSummaries.get(nativeGroup.rowKey);
+    if (
+      entry &&
+      (entry.row !== nativeGroup.groupRow ||
+        !entry.mount.container.isConnected ||
+        entry.mount.container.parentElement !== nativeGroup.groupRow)
+    ) {
+      disposeNativeSummary(entry);
+      entry = undefined;
+    }
+    if (!entry) {
+      const mount = api.dom.mount(nativeGroup.groupRow, "append");
+      if (!mount) return null;
+      mount.container.classList.add("cxh-group-summary-mount");
+      mount.container.setAttribute("data-cxh-group-summary", "");
+      const abort = new AbortController();
+      wireNativeSummary(nativeGroup.groupRow, mount.container, abort.signal);
+      entry = { key: nativeGroup.rowKey, row: nativeGroup.groupRow, mount, abort };
+      nativeSummaries.set(nativeGroup.rowKey, entry);
+    }
+    const container = entry.mount.container;
+    const chinese = chineseLocale();
+    const labels = groupFoldLabels(chinese);
+    const signature = JSON.stringify([chinese, counts.total, counts.running, counts.waiting]);
+    let summary = container.querySelector<HTMLButtonElement>(":scope > .cxh-group-summary");
+    if (!summary) {
+      summary = root.createElement("button");
+      summary.type = "button";
+      summary.className = "cxh-group-summary";
+      summary.setAttribute("aria-expanded", "false");
+    }
+    if (summary.dataset.signature !== signature) {
+      const parts: Node[] = [root.createTextNode(labels.members(counts.total))];
+      for (const [state, count, label] of [
+        ["running", counts.running, labels.running],
+        ["waiting", counts.waiting, labels.waiting],
+      ] as const) {
+        if (count === 0) continue;
+        const span = root.createElement("span");
+        span.setAttribute("data-cxh-activity", state);
+        span.textContent = ` · ${label(count)}`;
+        parts.push(span);
+      }
+      summary.replaceChildren(...parts);
+      summary.setAttribute("aria-label", labels.expand(counts.total));
+      summary.dataset.signature = signature;
+    }
+    if (container.firstElementChild !== summary || container.childElementCount !== 1) {
+      container.replaceChildren(summary);
+    }
+    if (nativeGroup.groupRow.lastElementChild !== container) {
+      nativeGroup.groupRow.append(container);
+    }
+    return entry;
+  };
+
+  /** Aligns a native group row's collapsed summary line under the group's title. */
+  const measureNativeSummary = (entry: NativeSummary): void => {
+    const name = entry.row.querySelector<HTMLElement>(":scope > span[title]");
+    const container = entry.mount.container;
+    if (!name || container.offsetParent === null) return;
+    const value = `${String(Math.round((layoutOffset(name).x - layoutOffset(container).x) * 2) / 2)}px`;
+    if (container.style.getPropertyValue("--cxh-group-title-x") !== value) {
+      container.style.setProperty("--cxh-group-title-x", value);
+    }
   };
 
   /** Presses in a native group's orphan former-seat footer: toggle or forward/open rows. */
@@ -2175,12 +2675,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     container.addEventListener(
       "keydown",
       (event) => {
-        const formerButton = formerFoldAt(event.target);
-        if (!formerButton) return;
         if (event.key !== "Enter" && event.key !== " ") return;
+        const formerButton = formerFoldAt(event.target);
+        if (formerButton) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) toggleFormer(footer.key, formerButton);
+          return;
+        }
+        const entry = formerRowAt(event.target);
+        if (!entry || entry.native) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) toggleFormer(footer.key, formerButton);
+        if (!event.repeat) openThread(entry.threadId);
       },
       { signal },
     );
@@ -2269,7 +2776,9 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         if (former.native) {
           mirrored.add(former.native);
           footer.formerNatives.set(former.threadId, former.native);
-          const signature = `mirror:${mirrors.signature(former.native)}:${NATIVE_FORMER_INDENT}`;
+          const layoutIndent =
+            footer.layout === "thread-tree" ? NATIVE_TREE_FORMER_INDENT : NATIVE_FORMER_INDENT;
+          const signature = `mirror:${mirrors.signature(former.native)}:${footer.layout}:${layoutIndent}`;
           if (wrapper.dataset.signature !== signature) {
             const copy = mirrorOf(former.native);
             const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
@@ -2278,8 +2787,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
               prefix.removeAttribute(PREFIX_ATTRIBUTE);
               prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE, "");
             }
-            alignBranchThreadIndent(copy, "0px");
-            copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+            if (footer.layout === "thread-tree") {
+              alignBranchThreadIndent(copy, NATIVE_TREE_FORMER_INDENT);
+              copy.style.removeProperty(INDENT_PROPERTY);
+            } else {
+              alignBranchThreadIndent(copy, "0px");
+              copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+            }
             const previous = wrapper.querySelector(":scope > [data-thread-branch]");
             if (previous) previous.replaceWith(copy);
             else wrapper.prepend(copy);
@@ -2287,9 +2801,14 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           }
         } else if (former.drawn) {
           const drawnInfo = former.drawn;
-          const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
-            Math.floor(now() / 60_000),
-          )}:${NATIVE_FORMER_INDENT}`;
+          const isPlaceholder = drawnInfo.placeholder === true;
+          const layoutIndent =
+            footer.layout === "thread-tree" ? NATIVE_TREE_FORMER_INDENT : NATIVE_FORMER_INDENT;
+          const signature = isPlaceholder
+            ? `placeholder:${chinese ? "zh" : "en"}:${footer.layout}:${layoutIndent}`
+            : `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
+                Math.floor(now() / 60_000),
+              )}:${footer.layout}:${layoutIndent}`;
           if (wrapper.dataset.signature !== signature) {
             const copy = drawThreadBranch(
               root,
@@ -2297,12 +2816,18 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
               now(),
               chinese,
               former.threadId,
-              drawnInfo.info,
+              isPlaceholder ? {} : drawnInfo.info,
+              { placeholder: isPlaceholder },
             );
             if (copy) {
               const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
               if (row) row.setAttribute(FORMER_SEAT_ATTRIBUTE, "");
-              copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+              if (footer.layout === "thread-tree") {
+                alignBranchThreadIndent(copy, NATIVE_TREE_FORMER_INDENT);
+                copy.style.removeProperty(INDENT_PROPERTY);
+              } else {
+                copy.style.setProperty(INDENT_PROPERTY, NATIVE_FORMER_INDENT);
+              }
               const previous = wrapper.querySelector(":scope > [data-thread-branch]");
               if (previous) previous.replaceWith(copy);
               else wrapper.prepend(copy);
@@ -2313,7 +2838,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           if (drawnRow) {
             setAttribute(drawnRow, "aria-selected", String(drawnInfo.open));
             setAttribute(drawnRow, "aria-current", drawnInfo.open ? "page" : null);
-            setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, drawnInfo.busy ?? null);
+            setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, isPlaceholder ? null : (drawnInfo.busy ?? null));
           }
         }
         nextFormerWrappers.set(former.threadId, wrapper);
@@ -2331,7 +2856,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       container.replaceChildren(section);
   };
 
-  /** Aligns a native group footer summary with the role names and marks stand-in icons. */
+  /** Aligns a native group footer summary with the role/member titles and marks stand-in icons. */
   const measureNativeFooter = (footer: NativeFooter): void => {
     const section = footer.formerSection;
     if (!section || !section.isConnected) return;
@@ -2340,13 +2865,51 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       element.offsetHeight > 0 &&
       view.getComputedStyle(element).visibility !== "hidden";
     const px = (value: number) => `${String(Math.round(value * 2) / 2)}px`;
-    const roleName = footer.membersContainer.querySelector<HTMLElement>(
-      `:scope > [${NATIVE_MEMBER_ID_ATTRIBUTE}] > span:nth-of-type(2)`,
-    );
-    if (roleName && visible(roleName)) {
-      const value = px(layoutOffset(roleName).x - layoutOffset(section).x);
-      if (section.style.getPropertyValue("--cxh-former-title-x") !== value)
-        section.style.setProperty("--cxh-former-title-x", value);
+    if (footer.layout === "thread-tree") {
+      const firstMemberBranch = [...footer.membersContainer.children].find(
+        (child): child is HTMLElement =>
+          child instanceof view.HTMLElement &&
+          !child.matches(MOUNT_SELECTOR) &&
+          child.hasAttribute("data-thread-branch") &&
+          visible(child),
+      );
+      const memberRow = firstMemberBranch ? ownRowOfBranch(firstMemberBranch) : null;
+      let startX: number | null = null;
+      if (memberRow) {
+        const summary = memberRow.querySelector<HTMLElement>(SUMMARY_SELECTOR);
+        if (summary && visible(summary)) {
+          const padding = Number.parseFloat(view.getComputedStyle(summary).paddingLeft);
+          startX = layoutOffset(summary).x + (Number.isFinite(padding) ? padding : 0);
+        } else {
+          for (const selector of [`[${SEAT_BADGE_ATTRIBUTE}]`, "[data-role-badge]"]) {
+            for (const badge of memberRow.querySelectorAll<HTMLElement>(selector)) {
+              if (visible(badge)) {
+                startX = layoutOffset(badge).x;
+                break;
+              }
+            }
+            if (startX !== null) break;
+          }
+          if (startX === null) {
+            const title = memberRow.querySelector<HTMLElement>(TITLE_SELECTOR);
+            if (title && visible(title)) startX = layoutOffset(title).x;
+          }
+        }
+      }
+      if (startX !== null) {
+        const value = px(startX - layoutOffset(section).x);
+        if (section.style.getPropertyValue("--cxh-former-title-x") !== value)
+          section.style.setProperty("--cxh-former-title-x", value);
+      }
+    } else {
+      const roleName = footer.membersContainer.querySelector<HTMLElement>(
+        `:scope > [${NATIVE_MEMBER_ID_ATTRIBUTE}] > span:nth-of-type(2)`,
+      );
+      if (roleName && visible(roleName)) {
+        const value = px(layoutOffset(roleName).x - layoutOffset(section).x);
+        if (section.style.getPropertyValue("--cxh-former-title-x") !== value)
+          section.style.setProperty("--cxh-former-title-x", value);
+      }
     }
     const standInOf = (row: Element): HTMLElement | null => {
       for (const selector of ICON_STAND_INS)
@@ -2614,11 +3177,80 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return empty;
   };
 
+  /** Reconstructs a group's remembered avatar stack using DOM methods only (never `innerHTML`). */
+  const buildRememberedAvatarStack = (
+    items: readonly RememberedGroupAvatarItem[],
+    onImageError: () => void,
+  ): HTMLElement => {
+    const stack = root.createElement("span");
+    stack.className = DRAWN_STACK_CLASS;
+    stack.setAttribute("aria-hidden", "true");
+    items.forEach((entry, index) => {
+      const item = root.createElement("span");
+      item.className = DRAWN_AVATAR_CLASS;
+      item.style.zIndex = String(items.length - index);
+      if (entry.accent) item.style.setProperty("--group-accent", entry.accent);
+      if (entry.kind === "role" && entry.src) {
+        const role = root.createElement("span");
+        role.setAttribute("data-role-avatar", "");
+        role.setAttribute("aria-hidden", "true");
+        role.style.width = `${String(DRAWN_AVATAR_PX)}px`;
+        role.style.height = `${String(DRAWN_AVATAR_PX)}px`;
+        if (entry.accent) role.style.setProperty("--role-avatar-ring", entry.accent);
+        const img = root.createElement("img");
+        img.setAttribute("src", entry.src);
+        img.width = DRAWN_AVATAR_PX;
+        img.height = DRAWN_AVATAR_PX;
+        img.alt = "";
+        img.draggable = false;
+        img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+        role.append(img);
+        item.append(role);
+      } else {
+        const chip = root.createElement("span");
+        chip.className = DRAWN_HARNESS_CLASS;
+        chip.setAttribute("aria-hidden", "true");
+        if (entry.accent) chip.style.setProperty("--group-accent", entry.accent);
+        if (entry.src) {
+          const img = root.createElement("img");
+          img.setAttribute("src", entry.src);
+          img.width = DRAWN_HARNESS_ICON_PX;
+          img.height = DRAWN_HARNESS_ICON_PX;
+          img.alt = "";
+          img.draggable = false;
+          img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+          chip.append(img);
+        } else if (entry.vector) {
+          const svg = root.createElementNS(SVG_NS, "svg");
+          svg.setAttribute("viewBox", entry.vector.viewBox);
+          svg.setAttribute("width", String(DRAWN_HARNESS_ICON_PX));
+          svg.setAttribute("height", String(DRAWN_HARNESS_ICON_PX));
+          svg.setAttribute("aria-hidden", "true");
+          svg.setAttribute("focusable", "false");
+          if (entry.vector.fill) svg.style.fill = entry.vector.fill;
+          for (const pathSpec of entry.vector.paths) {
+            const pathEl = root.createElementNS(SVG_NS, "path");
+            pathEl.setAttribute("d", pathSpec.d);
+            if (pathSpec.fill) pathEl.setAttribute("fill", pathSpec.fill);
+            if (pathSpec.fillRule) pathEl.setAttribute("fill-rule", pathSpec.fillRule);
+            svg.append(pathEl);
+          }
+          chip.append(svg);
+        }
+        item.append(chip);
+      }
+      stack.append(item);
+    });
+    return stack;
+  };
+
   /** Builds a group row in the look of Web's GroupSidebarRow when no native group row exists. */
   const buildDrawnRow = (
     room: Room,
     templateClass: string,
-    sources: readonly AvatarSource[],
+    avatarContent:
+      | { readonly kind: "remembered"; readonly items: readonly RememberedGroupAvatarItem[]; readonly onImageError: () => void }
+      | { readonly kind: "members"; readonly sources: readonly AvatarSource[] },
   ): { row: HTMLElement; avatars: HTMLElement } => {
     const row = root.createElement("div");
     if (templateClass) row.className = templateClass;
@@ -2631,9 +3263,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
 
     const avatars = root.createElement("span");
     avatars.className = DRAWN_AVATARS_CLASS;
-    if (sources.length === 0) {
+    if (avatarContent.kind === "remembered") {
+      avatars.append(buildRememberedAvatarStack(avatarContent.items, avatarContent.onImageError));
+    } else if (avatarContent.sources.length === 0) {
       avatars.append(emptyGroupIcon());
     } else {
+      const { sources } = avatarContent;
       const stack = root.createElement("span");
       stack.className = DRAWN_STACK_CLASS;
       stack.setAttribute("aria-hidden", "true");
@@ -2738,18 +3373,48 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       }
     } else {
       const templateClass = templateClassForDrawn(scope);
-      const sources: AvatarSource[] = [];
-      for (const member of room.members) {
-        const found = memberAvatarSource(member.row);
-        if (found) sources.push(found);
-        if (sources.length >= MAX_STACKED_AVATARS) break;
-      }
-      const signature = `drawn:${templateClass}:${sources.map((item) => item.sig).join("|")}`;
-      if (!seat.place || seat.source !== null || seat.signature !== signature) {
-        const { row, avatars } = buildDrawnRow(room, templateClass, sources);
-        replaceRow(row, avatars);
-        seat.source = null;
-        seat.signature = signature;
+      const rememberedItems = groupAvatars.get(room.roomId);
+      const rememberedSig = rememberedItems ? groupAvatarsSignature(rememberedItems) : null;
+      const useRemembered =
+        rememberedItems !== null &&
+        rememberedItems.length > 0 &&
+        rememberedSig !== null &&
+        failedRememberedAvatars.get(room.key) !== rememberedSig;
+      if (useRemembered) {
+        const signature = `drawn:remembered:${templateClass}:${rememberedSig}`;
+        if (!seat.place || seat.source !== null || seat.signature !== signature) {
+          const onImageError = (): void => {
+            if (disposed || api.signal.aborted) return;
+            if (failedRememberedAvatars.get(room.key) === rememberedSig) return;
+            failedRememberedAvatars.set(room.key, rememberedSig);
+            schedule();
+          };
+          const { row, avatars } = buildDrawnRow(room, templateClass, {
+            kind: "remembered",
+            items: rememberedItems,
+            onImageError,
+          });
+          replaceRow(row, avatars);
+          seat.source = null;
+          seat.signature = signature;
+        }
+      } else {
+        const sources: AvatarSource[] = [];
+        for (const member of room.members) {
+          const found = memberAvatarSource(member.row);
+          if (found) sources.push(found);
+          if (sources.length >= MAX_STACKED_AVATARS) break;
+        }
+        const signature = `drawn:members:${templateClass}:${sources.map((item) => item.sig).join("|")}`;
+        if (!seat.place || seat.source !== null || seat.signature !== signature) {
+          const { row, avatars } = buildDrawnRow(room, templateClass, {
+            kind: "members",
+            sources,
+          });
+          replaceRow(row, avatars);
+          seat.source = null;
+          seat.signature = signature;
+        }
       }
     }
     // Web may add elements of its own; the container stays last in the branch.
@@ -2887,9 +3552,118 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     for (const fold of [...folds.values()]) if (!live.has(fold.key)) disposeFold(fold);
     for (const seat of [...seats.values()]) if (!live.has(seat.key)) disposeSeat(seat);
+    const failedNativeFooters = new Set<string>();
+    // Rule 4: mount seat name badges on 0.48 expanded member rows (including nested seat rows)
+    // that have no native `[data-role-badge]`, using `watchGroups` `displayName`.
+    const liveSeatRows = new Set<HTMLElement>();
+    if (enabled === true && groupsSnapshot && typeof groupsSnapshot.memberships === "object") {
+      const seatNameOf = (roomId: string, threadId: string): string | null => {
+        const entries = groupsSnapshot?.memberships?.[threadId];
+        if (!Array.isArray(entries)) return null;
+        for (const entry of entries) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            entry.roomId === roomId &&
+            (entry.status === "active" || entry.status === "muted") &&
+            typeof entry.displayName === "string"
+          ) {
+            const label = entry.displayName.trim();
+            if (label) return label;
+          }
+        }
+        return null;
+      };
+      for (const nativeGroup of nativeGroups) {
+        if (
+          nativeGroup.layout !== "thread-tree" ||
+          !nativeGroup.expanded ||
+          !nativeGroup.membersContainer ||
+          !nativeGroup.membersContainer.isConnected
+        )
+          continue;
+        for (const branch of nativeGroup.membersContainer.querySelectorAll<HTMLElement>(
+          BRANCH_SELECTOR,
+        )) {
+          if (branch.closest(MOUNT_SELECTOR)) continue;
+          const row = ownRowOfBranch(branch);
+          if (!row || row.getAttribute("role") !== "treeitem") continue;
+          const threadId = threadIdOfRow(row, branch);
+          if (!threadId) continue;
+          const label = seatNameOf(nativeGroup.roomId, threadId);
+          if (!label) continue;
+          const hasNativeRoleBadge = [...row.querySelectorAll("[data-role-badge]")].some(
+            (badge) => !badge.closest(MOUNT_SELECTOR),
+          );
+          if (hasNativeRoleBadge) continue;
+          const titleEl =
+            [...row.querySelectorAll<HTMLElement>(TITLE_SELECTOR)].find(
+              (el) => !el.closest(MOUNT_SELECTOR),
+            ) ?? null;
+          const parent = titleEl?.parentElement ?? null;
+          if (!titleEl || !parent) continue;
+          const roleAvatar =
+            [...row.querySelectorAll<HTMLElement>(ROLE_AVATAR_SELECTOR)].find(
+              (el) => !el.closest(MOUNT_SELECTOR),
+            ) ?? null;
+          const accent = roleAvatar?.style.getPropertyValue("--role-avatar-ring").trim() ?? "";
+          let entry = seatBadges.get(row);
+          if (
+            entry &&
+            (entry.parent !== parent ||
+              entry.titleEl !== titleEl ||
+              !entry.mount.container.isConnected)
+          ) {
+            entry.mount.dispose();
+            seatBadges.delete(row);
+            entry = undefined;
+          }
+          if (!entry) {
+            const mount = api.dom.mount(parent, "prepend");
+            if (!mount) continue;
+            mount.container.classList.add(SEAT_BADGE_MOUNT_CLASS);
+            if (mount.container.nextElementSibling !== titleEl) titleEl.before(mount.container);
+            const badge = root.createElement("span");
+            badge.className = SEAT_BADGE_CLASS;
+            badge.setAttribute(SEAT_BADGE_ATTRIBUTE, "");
+            badge.textContent = label;
+            badge.setAttribute("title", label);
+            if (accent) badge.style.setProperty("--role-accent", accent);
+            mount.container.append(badge);
+            entry = { row, parent, titleEl, mount, badge, label, accent };
+            seatBadges.set(row, entry);
+          } else {
+            if (entry.label !== label) {
+              entry.badge.textContent = label;
+              entry.badge.setAttribute("title", label);
+              entry.label = label;
+            }
+            if (entry.accent !== accent) {
+              if (accent) entry.badge.style.setProperty("--role-accent", accent);
+              else entry.badge.style.removeProperty("--role-accent");
+              entry.accent = accent;
+            }
+            if (entry.mount.container.nextElementSibling !== titleEl)
+              titleEl.before(entry.mount.container);
+          }
+          liveSeatRows.add(row);
+        }
+      }
+    }
+    for (const [row, entry] of [...seatBadges]) {
+      if (!liveSeatRows.has(row)) {
+        entry.mount.dispose();
+        seatBadges.delete(row);
+      }
+    }
     for (const nativeGroup of nativeGroups) {
       const membersContainer = nativeGroup.membersContainer;
-      if (!membersContainer || !membersContainer.isConnected) {
+      if (
+        nativeGroup.layout === "unknown" ||
+        !nativeGroup.expanded ||
+        !membersContainer ||
+        !membersContainer.isConnected
+      ) {
         formerRevealedFor.delete(nativeGroup.rowKey);
         continue;
       }
@@ -2925,18 +3699,25 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       let footer = nativeFooters.get(nativeGroup.rowKey);
       if (
         footer &&
-        (footer.membersContainer !== membersContainer || !footer.mount.container.isConnected)
+        (footer.membersContainer !== membersContainer ||
+          footer.layout !== nativeGroup.layout ||
+          !footer.mount.container.isConnected)
       ) {
         disposeNativeFooter(footer);
         footer = undefined;
       }
       if (!footer) {
         const mount = api.dom.mount(membersContainer, "append");
-        if (!mount) continue;
+        if (!mount) {
+          failedNativeFooters.add(nativeGroup.rowKey);
+          continue;
+        }
         mount.container.classList.add("cxh-group-fold", NATIVE_FORMER_CLASS);
+        mount.container.setAttribute(NATIVE_LAYOUT_ATTRIBUTE, nativeGroup.layout);
         footer = {
           key: nativeGroup.rowKey,
           roomId: nativeGroup.roomId,
+          layout: nativeGroup.layout,
           membersContainer,
           mount,
           formerSection: null,
@@ -2953,12 +3734,34 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     for (const footer of [...nativeFooters.values()])
       if (!liveNativeFooters.has(footer.key)) disposeNativeFooter(footer);
+    // S6 Rule 1: mount collapsed in-row summary on codexhost native-expandable group rows
+    // (`recent-group:`, `group:`, `pinned-group:`) in Detailed style when enabled.
+    const liveNativeSummaries = new Set<string>();
+    if (enabled === true && style === "summary" && nativeGroups.some((group) => !group.expanded)) {
+      const { statuses: domStatuses, parents: domParents } = collectDomThreadInfo(scope);
+      const countsByRoom = new Map<string, { total: number; running: number; waiting: number } | null>();
+      for (const nativeGroup of nativeGroups) {
+        if (nativeGroup.expanded || !nativeGroup.groupRow.isConnected) continue;
+        let counts = countsByRoom.get(nativeGroup.roomId);
+        if (counts === undefined) {
+          counts = deriveNativeGroupCounts(nativeGroup.roomId, domStatuses, domParents);
+          countsByRoom.set(nativeGroup.roomId, counts);
+        }
+        if (!counts) continue;
+        const mounted = renderNativeSummary(nativeGroup, counts);
+        if (mounted) liveNativeSummaries.add(mounted.key);
+      }
+    }
+    for (const entry of [...nativeSummaries.values()]) {
+      if (!liveNativeSummaries.has(entry.key)) disposeNativeSummary(entry);
+    }
     const watched = new Set<Element>();
     for (const room of rooms) {
       const fold = folds.get(room.key);
       if (fold) watched.add(fold.row).add(fold.mount.container);
     }
     for (const footer of nativeFooters.values()) watched.add(footer.mount.container);
+    for (const entry of nativeSummaries.values()) watched.add(entry.row);
     for (const element of resized) {
       if (watched.has(element)) continue;
       resizeObserver?.unobserve(element);
@@ -2976,6 +3779,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       if (fold) measure(fold);
     }
     for (const footer of nativeFooters.values()) measureNativeFooter(footer);
+    for (const entry of nativeSummaries.values()) measureNativeSummary(entry);
     mirrors.release(mirrored);
     if (options.groupHandoffs) {
       const nextSlots = new Map<Element, Map<string, GroupHandoffSlot>>();
@@ -3064,6 +3868,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         foldingRooms: nextFoldingRooms,
         nativeGroups,
         nativeRecentMemberIds,
+        failedNativeFooters,
         rememberedRoomOf: (threadId) => seatHistory.roomOf(threadId),
       });
     }
@@ -3127,7 +3932,14 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       NATIVE_MEMBERS_ATTRIBUTE,
       NATIVE_MEMBER_ID_ATTRIBUTE,
       NATIVE_DELEGATED_ATTRIBUTE,
+      NATIVE_THREAD_BRANCH_ATTRIBUTE,
+      "hidden",
+      "data-thread-parent",
+      "data-thread-depth",
+      "data-role-badge",
+      "data-role-avatar",
       "data-group-status",
+      "src",
     ],
     onMutations(mutations, attached) {
       if (!disposed && attached && mutations.some(concerns)) schedule();
@@ -3149,6 +3961,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const stopClaims = options.claims?.subscribe(schedule);
   const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
   const stopOrphans = options.groupHandoffs?.subscribeOrphanFormer(schedule);
+  let stopWatchTree: (() => void) | undefined;
+  const watchTree = api.threads?.watchTree;
+  if (typeof watchTree === "function") {
+    try {
+      stopWatchTree = watchTree((snapshot) => {
+        if (disposed) return;
+        treeSnapshot = snapshot;
+        schedule();
+      });
+    } catch (error) {
+      warn("codexhost could not watch the Thread tree", error);
+    }
+  }
   let stopWatchGroups: (() => void) | undefined;
   const watchGroups = api.threads?.watchGroups;
   if (typeof watchGroups === "function") {
@@ -3165,12 +3990,49 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       warn("codexhost could not watch group chat memberships", error);
     }
   }
+  // Rule 3: clicking the avatar stack on a native-expandable group row toggles `[data-group-expand]`
+  // without opening the group chat; clicks on the group name or rest of the row stay codexhost's.
+  const onNativeAvatarClick = (event: MouseEvent): void => {
+    if (disposed || enabled !== true) return;
+    if (closestElement(event.target, MOUNT_SELECTOR)) return;
+    const row = closestElement(
+      event.target,
+      `[role="treeitem"][${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR})`,
+    );
+    if (!row || !row.closest(SIDEBAR_REGION_SELECTOR)) return;
+    const expandButton = nativeExpandButtonOf(row);
+    if (!expandButton) return;
+    const avatars = avatarsOf(row);
+    if (!avatars || !(event.target instanceof view.Node) || !avatars.contains(event.target)) return;
+    const clickedButton = closestElement(event.target, "button");
+    if (clickedButton && row.contains(clickedButton)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    expandButton.click();
+  };
+  root.addEventListener("click", onNativeAvatarClick, true);
+
   const onStorage = (event: StorageEvent): void => {
-    if (disposed || (event.key !== null && event.key !== GROUP_SEATS_KEY)) return;
-    if (seatHistory.reload()) {
+    if (disposed) return;
+    const key = event.key;
+    if (
+      key !== null &&
+      key !== GROUP_SEATS_KEY &&
+      key !== GROUP_AVATARS_KEY &&
+      key !== WEB_PREFERENCES_KEY
+    )
+      return;
+    let changed = false;
+    if ((key === null || key === GROUP_SEATS_KEY) && seatHistory.reload()) {
       seatHistoryVersion += 1;
-      schedule();
+      changed = true;
     }
+    if ((key === null || key === GROUP_AVATARS_KEY) && groupAvatars.reload()) {
+      failedRememberedAvatars.clear();
+      changed = true;
+    }
+    if (key === null || key === WEB_PREFERENCES_KEY) changed = true;
+    if (changed) schedule();
   };
   view.addEventListener("storage", onStorage);
   const setEnabled = (next: boolean): void => {
@@ -3210,7 +4072,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     stopClaims?.();
     stopOpens?.();
     stopOrphans?.();
+    root.removeEventListener("click", onNativeAvatarClick, true);
     view.removeEventListener("storage", onStorage);
+    try {
+      stopWatchTree?.();
+    } catch {
+      // The host is unloading the extension and reclaims the subscription itself.
+    }
     try {
       stopWatchGroups?.();
     } catch {
@@ -3230,6 +4098,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     for (const fold of [...folds.values()]) disposeFold(fold);
     for (const seat of [...seats.values()]) disposeSeat(seat);
     for (const footer of [...nativeFooters.values()]) disposeNativeFooter(footer);
+    for (const entry of [...nativeSummaries.values()]) disposeNativeSummary(entry);
+    failedRememberedAvatars.clear();
+    for (const entry of seatBadges.values()) entry.mount.dispose();
+    seatBadges.clear();
     // After an abort, the host takes its marks away itself.
     if (!api.signal.aborted) for (const element of [...marks.keys()]) setMark(element, null);
     marks.clear();

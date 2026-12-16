@@ -30,7 +30,12 @@ import {
   mirrorOf,
   watchMirrors,
 } from "./mirror.js";
-import { alignBranchThreadIndent, drawThreadBranch, webTimeLabel } from "./drawn-row.js";
+import {
+  PLACEHOLDER_ICON_ATTRIBUTE,
+  alignBranchThreadIndent,
+  drawThreadBranch,
+  webTimeLabel,
+} from "./drawn-row.js";
 import { repaintsGuide } from "./path-web.js";
 import {
   compareSeatOlder,
@@ -107,6 +112,7 @@ const ICON_SELECTOR = "[data-harness-id]";
  * to try: its icon button, its Role's round avatar, its group's prefix, its Role's label.
  */
 const ICON_STAND_INS = [
+  `[${PLACEHOLDER_ICON_ATTRIBUTE}]`,
   "[data-thread-icon-toggle]",
   "[data-role-avatar]",
   "[data-group-prefix]",
@@ -116,9 +122,9 @@ const ICON_STAND_INS = [
 const ICON_MARK_ATTRIBUTE = "data-cxh-icon";
 /**
  * What Web sets before a title, where a summary line under the row starts: a group's name, a Role's
- * label.
+ * label, or a 0.48 seat name badge.
  */
-const TITLE_PREFIXES = ["[data-group-prefix]", "[data-role-badge]"] as const;
+const TITLE_PREFIXES = ["[data-group-prefix]", "[data-role-badge]", "[data-cxh-seat-badge]"] as const;
 const TITLE_SELECTOR = "[data-session-title]";
 const SUMMARY_SELECTOR = "[data-thread-summary]";
 const PREFIX_ATTRIBUTE = "data-group-prefix";
@@ -154,6 +160,8 @@ const NATIVE_MEMBERS_ATTRIBUTE = "data-group-members-of";
 const NATIVE_MEMBER_ID_ATTRIBUTE = "data-group-member-id";
 const NATIVE_DELEGATED_ATTRIBUTE = "data-group-delegated-thread-id";
 const NATIVE_DELEGATED_GUIDE_ATTRIBUTE = "data-delegated-guide";
+/** codexhost 0.48+ native group tree branch wrapper (`GroupThreadTreeBranch`). */
+const NATIVE_THREAD_BRANCH_ATTRIBUTE = "data-group-thread-branch";
 /** Aligns expanded former seats under a native role row with delegated rows (`8px + 48px = 56px`). */
 const NATIVE_MEMBER_INDENT = "48px";
 /**
@@ -207,6 +215,8 @@ interface Unit {
   native: HTMLElement | null;
   /** An older Thread of the chain, set behind the newest one. */
   older: boolean;
+  /** True when the former seat is absent from both the sidebar and `watchTree`. */
+  placeholder?: boolean;
 }
 
 /** The line under the newest Thread of a chain: what it counts, and the title it reads out. */
@@ -239,6 +249,8 @@ interface Group {
   indent: string | null;
   /** Target `--dsh-thread-indent` for older copies (aligns cross-level seat history with the host). */
   threadIndent: string | null;
+  /** Strip `[data-group-prefix]` on mirrored copies (inside plugin folds and native groups). */
+  stripGroupPrefix: boolean;
   mount: WebExtensionMount;
   /** The rendered wrapper of each unit, by its Thread. */
   wrappers: Map<string, HTMLElement>;
@@ -262,8 +274,9 @@ export interface WebHandoffOptions {
 }
 
 /**
- * The Thread of a Web row key such as `recent:<id>`, `session:<id>`, or `linked:<group.key>:<id>`
- * (where `<group.key>` may itself contain colons).
+ * The Thread of a Web row key such as `recent:<id>`, `session:<id>`, `linked:<group.key>:<id>`
+ * (where `<group.key>` may itself contain colons), or codexhost 0.48+'s group member rows
+ * `recent-group:<roomId>:<id>`, `group:<roomId>:<id>`, `pinned-group:<roomId>:<id>`.
  */
 export function threadIdOfRowKey(key: string | null): string | null {
   if (!key) return null;
@@ -275,12 +288,26 @@ export function threadIdOfRowKey(key: string | null): string | null {
     kind === "section" ||
     kind === "host" ||
     kind === "overflow" ||
-    kind === "search" ||
-    kind === "group" ||
-    kind === "recent-group" ||
-    kind === "pinned-group"
+    kind === "search"
   ) {
     return null;
+  }
+  if (kind === "group" || kind === "recent-group" || kind === "pinned-group") {
+    const secondColon = key.indexOf(":", colon + 1);
+    if (secondColon <= colon + 1) return null;
+    const roomId = key.slice(colon + 1, secondColon);
+    const tail = key.slice(secondColon + 1);
+    if (
+      !roomId.trim() ||
+      !tail.trim() ||
+      tail.startsWith("overflow-children:") ||
+      tail.startsWith("member:") ||
+      tail.startsWith("more:") ||
+      tail.startsWith("delegated:")
+    ) {
+      return null;
+    }
+    return tail;
   }
   if (kind === "linked") {
     const lastColon = key.lastIndexOf(":");
@@ -579,9 +606,17 @@ export function activateWebHandoffs(
     const lists = new Map<Element, { branch: HTMLElement; threadId: string }[]>();
     for (const branch of scope.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)) {
       if (branch.closest(MOUNT_SELECTOR)) continue;
+      if (branch.closest(`[${NATIVE_THREAD_BRANCH_ATTRIBUTE}]`)) continue;
       const list = branch.parentElement;
       if (!list || list.closest(BRANCH_SELECTOR)) continue;
       const row = ownRowOfBranch(branch);
+      const rowKey = row?.getAttribute("data-row-key") ?? "";
+      if (
+        rowKey.startsWith("group:") ||
+        rowKey.startsWith("recent-group:") ||
+        rowKey.startsWith("pinned-group:")
+      )
+        continue;
       const threadId = row ? threadIdOfRow(row, branch) : null;
       if (!row || !threadId) continue;
       let entries = lists.get(list);
@@ -620,8 +655,12 @@ export function activateWebHandoffs(
     /^zh\b/iu.test(root.documentElement.lang || view.navigator.language || "");
 
   /** A row for a Thread Web shows nowhere in the sidebar, in the look of Web's rows. */
-  const drawnBranch = (threadId: string, info: HandoffThreadInfo): HTMLElement | null =>
-    drawThreadBranch(root, api, now(), chineseLocale(), threadId, info);
+  const drawnBranch = (
+    threadId: string,
+    info: HandoffThreadInfo,
+    placeholder = false,
+  ): HTMLElement | null =>
+    drawThreadBranch(root, api, now(), chineseLocale(), threadId, info, { placeholder });
 
   const unitOf = (group: Group, wrapper: HTMLElement): Unit | undefined =>
     group.units.find((unit) => group.wrappers.get(unit.threadId) === wrapper);
@@ -697,14 +736,23 @@ export function activateWebHandoffs(
     container.addEventListener(
       "keydown",
       (event) => {
-        const fold = closestElement(event.target, `[${FOLD_ATTRIBUTE}]`);
-        if (!fold || !container.contains(fold)) return;
         if (event.key !== "Enter" && event.key !== " ") return;
         if (event.repeat) return;
+        const fold = closestElement(event.target, `[${FOLD_ATTRIBUTE}]`);
+        if (fold && container.contains(fold)) {
+          event.preventDefault();
+          event.stopPropagation();
+          const chainKey = fold.getAttribute(FOLD_ATTRIBUTE);
+          if (chainKey) toggleHandoff(chainKey, container);
+          return;
+        }
+        const wrapper = closestElement(event.target, `.${UNIT_CLASS}`);
+        const group = groupOf(container);
+        const unit = wrapper && group ? unitOf(group, wrapper) : undefined;
+        if (!wrapper || !unit || unit.native) return;
         event.preventDefault();
         event.stopPropagation();
-        const chainKey = fold.getAttribute(FOLD_ATTRIBUTE);
-        if (chainKey) toggleHandoff(chainKey, container);
+        openThread(unit.threadId);
       },
       { signal },
     );
@@ -982,7 +1030,7 @@ export function activateWebHandoffs(
         signature = `mirror:${mirrors.signature(unit.native)}:${indentTag}`;
         if (wrapper.dataset.signature !== signature || wrapper.dataset.native !== "1") {
           const copy = mirrorOf(unit.native);
-          if (group.level === "group" || group.level === "native-member") {
+          if (group.level === "group" || group.level === "native-member" || group.stripGroupPrefix) {
             const copyRow = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
             for (const prefix of copyRow?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
               prefix.removeAttribute(PREFIX_ATTRIBUTE);
@@ -992,6 +1040,21 @@ export function activateWebHandoffs(
           alignBranchThreadIndent(copy, group.threadIndent);
           wrapper.replaceChildren(copy);
           wrapper.dataset.native = "1";
+        }
+      } else if (unit.placeholder) {
+        signature = `placeholder:${chineseLocale() ? "zh" : "en"}:${indentTag}`;
+        if (wrapper.dataset.signature !== signature || wrapper.dataset.native !== "0") {
+          const drawn = drawnBranch(unit.threadId, {}, true);
+          if (drawn) alignBranchThreadIndent(drawn, group.threadIndent);
+          wrapper.replaceChildren(...(drawn ? [drawn] : []));
+          wrapper.dataset.native = "0";
+        }
+        const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        if (row) {
+          const open = unit.threadId === activeThreadId;
+          setAttribute(row, "aria-selected", String(open));
+          setAttribute(row, "aria-current", open ? "page" : null);
+          setAttribute(row, DRAWN_STATE_ATTRIBUTE, null);
         }
       } else {
         const described = info(unit.threadId) ?? {};
@@ -1323,6 +1386,7 @@ export function activateWebHandoffs(
           foldContainer: null,
           indent: null,
           threadIndent: null,
+          stripGroupPrefix: false,
           mount,
           wrappers: new Map(),
           units,
@@ -1419,6 +1483,7 @@ export function activateWebHandoffs(
           foldContainer: slot.foldContainer,
           indent: slot.indent,
           threadIndent: "0px",
+          stripGroupPrefix: true,
           mount,
           wrappers: new Map(),
           units,
@@ -1525,6 +1590,10 @@ export function activateWebHandoffs(
 
     const suppressedChainsByList = new Map<Element, Set<string>>();
     const consumedByList = new Map<Element, Set<string>>();
+    /** Suppressed chain heads inside each expanded 0.48 group `[role="group"]` container. */
+    const seatSuppressedByContainer = new Map<HTMLElement, Set<string>>();
+    /** Expanded 0.48 group `[role="group"]` containers that host an orphan former-seat footer. */
+    const nativeFooterContainers = new Set<HTMLElement>();
     const listedByList = new Map(listed.map((entry) => [entry.list, entry]));
     const emptyBranchMap = new Map<string, HTMLElement>();
     const emptyNestedNative = new Map<
@@ -1542,6 +1611,12 @@ export function activateWebHandoffs(
       set.add(headId);
     };
 
+    const addContainerSuppressed = (container: HTMLElement, threadId: string): void => {
+      let set = seatSuppressedByContainer.get(container);
+      if (!set) seatSuppressedByContainer.set(container, (set = new Set()));
+      set.add(threadId);
+    };
+
     const addConsumed = (list: Element, threadId: string): void => {
       let set = consumedByList.get(list);
       if (!set) consumedByList.set(list, (set = new Set()));
@@ -1549,11 +1624,11 @@ export function activateWebHandoffs(
     };
 
     /**
-     * Suppresses member handoff chains outside native-expandable groups in Recent (collapsed or
-     * expanded), even before `watchGroups` arrives: active member rows stay hidden in Recent and
-     * their chains never draw virtual heads or standalone groups outside the group.
+     * Suppresses member handoff chains outside recognized native-expandable groups in Recent
+     * only while waiting for the first `watchGroups` snapshot. Once `seatHistoryActive` is live,
+     * hiding and suppression are gated by layout recognition, reachability, and mount success.
      */
-    if (groupContext?.enabled) {
+    if (groupContext?.enabled && groupContext.hasWatchGroups && !seatHistoryActive) {
       for (const [list, memberIds] of groupContext.nativeRecentMemberIds) {
         const entry = listedByList.get(list);
         for (const chain of allChains) {
@@ -1590,6 +1665,7 @@ export function activateWebHandoffs(
         foldContainer: HTMLElement | null;
         indent: string | null;
         threadIndent: string | null;
+        stripGroupPrefix?: boolean;
         anchor?: HTMLElement | null;
         memberRow?: HTMLElement | null;
         titleOverride?: string | null;
@@ -1598,14 +1674,17 @@ export function activateWebHandoffs(
           threadId: string,
           native: HTMLElement | null,
         ) => "running" | "pending" | "unread" | null;
+        placeholders?: ReadonlySet<string>;
       },
     ): Group | undefined => {
-      liveGroups.add(groupKey);
-      hosts.add(level === "native-member" ? (layout.memberRow ?? host) : host);
       const resolveInfo = layout.infoOverride ?? info;
       const resolveState = layout.stateOverride ?? stateOf;
+      const placeholders = layout.placeholders;
       const counts = { running: 0, pending: 0, unread: 0 };
+      const countable: string[] = [];
       for (const threadId of older) {
+        if (placeholders?.has(threadId)) continue;
+        countable.push(threadId);
         const state = resolveState(threadId, copyOf(threadId));
         if (state) counts[state] += 1;
       }
@@ -1614,14 +1693,18 @@ export function activateWebHandoffs(
         expanded: isFoldExpanded(chainKey),
         count: older.length,
         ...counts,
-        children: busyBelow(older),
+        children: busyBelow(countable),
         title: layout.titleOverride?.trim() || titleOf(head, headNative, resolveInfo),
       };
-      const units: Unit[] = (fold.expanded ? older : []).map((threadId) => ({
-        threadId,
-        native: copyOf(threadId),
-        older: true,
-      }));
+      const units: Unit[] = (fold.expanded ? older : []).map((threadId) => {
+        const isPlaceholder = placeholders?.has(threadId) === true;
+        return {
+          threadId,
+          native: isPlaceholder ? null : copyOf(threadId),
+          older: true,
+          placeholder: isPlaceholder,
+        };
+      });
       let group = groups.get(groupKey);
       if (
         group &&
@@ -1656,6 +1739,7 @@ export function activateWebHandoffs(
           foldContainer: layout.foldContainer,
           indent: layout.indent,
           threadIndent: layout.threadIndent,
+          stripGroupPrefix: layout.stripGroupPrefix ?? false,
           mount,
           wrappers: new Map(),
           units,
@@ -1664,6 +1748,8 @@ export function activateWebHandoffs(
         };
         groups.set(groupKey, group);
       }
+      liveGroups.add(groupKey);
+      hosts.add(level === "native-member" ? (layout.memberRow ?? host) : host);
       group.anchor = layout.anchor ?? null;
       group.memberRow = layout.memberRow ?? null;
       group.guides = layout.guides;
@@ -1671,6 +1757,7 @@ export function activateWebHandoffs(
       group.foldContainer = layout.foldContainer;
       group.indent = layout.indent;
       group.threadIndent = layout.threadIndent;
+      group.stripGroupPrefix = layout.stripGroupPrefix ?? false;
       group.units = units;
       group.fold = fold;
       renderUnits(group, resolveInfo, mirrored);
@@ -1694,11 +1781,29 @@ export function activateWebHandoffs(
         for (const member of chain) chainByMember.set(member, chain);
       }
 
+      // Safety rule: only native groups with a recognized layout (0.47 role-rows or 0.48 thread-tree)
+      // participate in seat folding and hiding. Unrecognized native groups stay untouched and never
+      // fall back to hiding former seats under top-level member rows.
       const nativeGroupsByList = new Map<Element, Map<string, NativeGroupView>>();
+      const unknownNativeRoomsByList = new Map<Element, Set<string>>();
+      const emptyStringSet = new Set<string>();
       for (const nativeGroup of groupContext.nativeGroups) {
+        if (nativeGroup.layout === "unknown") {
+          let unknownRooms = unknownNativeRoomsByList.get(nativeGroup.list);
+          if (!unknownRooms)
+            unknownNativeRoomsByList.set(nativeGroup.list, (unknownRooms = new Set()));
+          unknownRooms.add(nativeGroup.roomId);
+          continue;
+        }
         let byRoom = nativeGroupsByList.get(nativeGroup.list);
         if (!byRoom) nativeGroupsByList.set(nativeGroup.list, (byRoom = new Map()));
         byRoom.set(nativeGroup.roomId, nativeGroup);
+      }
+
+      interface TreeBranchInfo {
+        readonly branch: HTMLElement;
+        readonly row: HTMLElement;
+        readonly parentGroup: HTMLElement;
       }
 
       const sectionLists: Element[] = [];
@@ -1724,34 +1829,68 @@ export function activateWebHandoffs(
           ? new Map<string, FoldingRoomState>()
           : (groupContext.foldingRooms.get(list) ?? new Map<string, FoldingRoomState>());
         const nativeRooms = nativeGroupsByList.get(list) ?? new Map<string, NativeGroupView>();
+        const unknownNativeRooms = unknownNativeRoomsByList.get(list) ?? emptyStringSet;
         const sectionRoomIds = new Set<string>([...foldingRooms.keys(), ...nativeRooms.keys()]);
 
-        // Map native role rows and delegated rows across expanded native groups in this section.
+        // Map 0.47 native role/delegated rows and 0.48 native thread branches across expanded groups.
         const nativeRoleRowBySeat = new Map<string, HTMLElement>();
         const delegatedRowById = new Map<string, HTMLElement>();
+        const treeBranchesByRoom = new Map<string, Map<string, TreeBranchInfo>>();
         for (const nativeGroup of nativeRooms.values()) {
           const membersEl = nativeGroup.membersContainer;
-          if (!membersEl || !membersEl.isConnected) continue;
-          for (const child of membersEl.children) {
-            if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
-            const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
-            if (memberId) nativeRoleRowBySeat.set(seatKeyOf(nativeGroup.roomId, memberId), child);
-          }
-          for (const delegatedRow of membersEl.querySelectorAll<HTMLElement>(
-            `[${NATIVE_DELEGATED_ATTRIBUTE}]`,
-          )) {
-            if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
-            const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
-            if (threadId && !delegatedRowById.has(threadId)) delegatedRowById.set(threadId, delegatedRow);
+          if (!nativeGroup.expanded || !membersEl || !membersEl.isConnected) continue;
+          if (nativeGroup.layout === "role-rows") {
+            for (const child of membersEl.children) {
+              if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
+              const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
+              if (memberId) nativeRoleRowBySeat.set(seatKeyOf(nativeGroup.roomId, memberId), child);
+            }
+            for (const delegatedRow of membersEl.querySelectorAll<HTMLElement>(
+              `[${NATIVE_DELEGATED_ATTRIBUTE}]`,
+            )) {
+              if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
+              const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
+              if (threadId && !delegatedRowById.has(threadId))
+                delegatedRowById.set(threadId, delegatedRow);
+            }
+          } else if (nativeGroup.layout === "thread-tree") {
+            const byId = new Map<string, TreeBranchInfo>();
+            for (const branch of membersEl.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)) {
+              if (branch.closest(MOUNT_SELECTOR)) continue;
+              const row = ownRowOfBranch(branch);
+              const threadId = row ? threadIdOfRow(row, branch) : null;
+              const parentGroup = branch.parentElement;
+              if (
+                !row ||
+                !threadId ||
+                byId.has(threadId) ||
+                !parentGroup ||
+                parentGroup.getAttribute("role") !== "group"
+              )
+                continue;
+              byId.set(threadId, { branch, row, parentGroup });
+            }
+            treeBranchesByRoom.set(nativeGroup.roomId, byId);
           }
         }
 
+        const treeBranchInSection = (threadId: string): HTMLElement | null => {
+          for (const byId of treeBranchesByRoom.values()) {
+            const found = byId.get(threadId);
+            if (found) return found.branch;
+          }
+          return null;
+        };
         const nativeInList = (threadId: string): HTMLElement | null =>
           branchOf.get(threadId) ?? nestedNative.get(threadId)?.branch ?? null;
         const copyOf = (threadId: string): HTMLElement | null =>
           isPinnedSection
-            ? (branchElsewhere(threadId, list) ?? nativeInList(threadId))
-            : (nativeInList(threadId) ?? branchElsewhere(threadId, list));
+            ? (branchElsewhere(threadId, list) ??
+              treeBranchInSection(threadId) ??
+              nativeInList(threadId))
+            : (nativeInList(threadId) ??
+              treeBranchInSection(threadId) ??
+              branchElsewhere(threadId, list));
 
         const sectionInfo = (threadId: string): HandoffThreadInfo | undefined => {
           const base = info(threadId);
@@ -1789,6 +1928,52 @@ export function activateWebHandoffs(
           return null;
         };
 
+        /**
+         * Whether `threadId` is directly rendered in a 0.48 expanded group or reachable by
+         * expanding a collapsed/paginated ancestor branch currently rendered in that group.
+         */
+        const isReachableInTreeGroup = (
+          threadId: string,
+          treeBranches: ReadonlyMap<string, TreeBranchInfo>,
+        ): boolean => {
+          if (treeBranches.has(threadId)) return true;
+          const nodes: unknown = latestTree?.nodes;
+          const node = isRecord(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
+          if (isRecord(node) && node.archived === true) return false;
+          const seen = new Set<string>([threadId]);
+          let current = parentOf(threadId);
+          while (current !== undefined && !seen.has(current) && seen.size <= MAX_ANCESTRY) {
+            seen.add(current);
+            const anc = treeBranches.get(current);
+            if (anc) {
+              if (anc.row.getAttribute("aria-expanded") === "false") return true;
+              if (
+                [...anc.branch.querySelectorAll("[data-thread-children-more]")].some(
+                  (btn) => !btn.closest(MOUNT_SELECTOR),
+                )
+              )
+                return true;
+              return false;
+            }
+            const ancNode =
+              isRecord(nodes) && Object.hasOwn(nodes, current) ? nodes[current] : undefined;
+            if (isRecord(ancNode) && ancNode.archived === true) return false;
+            current = parentOf(current);
+          }
+          return false;
+        };
+
+        const containsActiveIncumbent = (branch: HTMLElement, roomId: string): boolean => {
+          for (const desc of branch.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)) {
+            if (desc.closest(MOUNT_SELECTOR)) continue;
+            const descId = threadOfBranch(desc);
+            if (!descId) continue;
+            const seats = parsed.seatsOfIncumbent.get(descId);
+            if (seats?.some((seat) => seat.roomId === roomId)) return true;
+          }
+          return false;
+        };
+
         const findIncumbentInList = (roomId: string, memberId: string): string | null => {
           if (isPinnedSection) return null;
           const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, memberId)) ?? [];
@@ -1807,14 +1992,26 @@ export function activateWebHandoffs(
         const hasNativeSeatIncumbent = (roomId: string, memberId: string): boolean => {
           const nativeGroup = nativeRooms.get(roomId);
           if (!nativeGroup) return false;
-          if (nativeGroup.membersContainer && nativeGroup.membersContainer.isConnected)
+          const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, memberId)) ?? [];
+          if (!nativeGroup.expanded || !nativeGroup.membersContainer?.isConnected) {
+            return incumbents.length > 0;
+          }
+          if (nativeGroup.layout === "role-rows") {
             return nativeRoleRowBySeat.has(seatKeyOf(roomId, memberId));
-          return (parsed.incumbentsBySeat.get(seatKeyOf(roomId, memberId))?.length ?? 0) > 0;
+          }
+          if (nativeGroup.layout === "thread-tree") {
+            const treeBranches = treeBranchesByRoom.get(roomId);
+            if (!treeBranches) return false;
+            return incumbents.some((inc) => isReachableInTreeGroup(inc, treeBranches));
+          }
+          return false;
         };
-        const hasVisibleIncumbent = (roomId: string, memberId: string): boolean =>
-          nativeRooms.has(roomId)
+        const hasVisibleIncumbent = (roomId: string, memberId: string): boolean => {
+          if (unknownNativeRooms.has(roomId)) return false;
+          return nativeRooms.has(roomId)
             ? hasNativeSeatIncumbent(roomId, memberId)
             : findIncumbentInList(roomId, memberId) !== null;
+        };
 
         // Standalone handoff chains whose newest Thread is neither an active member nor a former seat.
         const ownedByPlainChain = new Set<string>();
@@ -1836,16 +2033,24 @@ export function activateWebHandoffs(
         }
 
         const consumed = new Set<string>();
+        const placedConsumed = new Set<string>();
         const seatOlderByIncumbent = new Map<
           string,
-          { roomId: string; memberId: string; entries: SeatOlderEntry[] }
+          { roomId: string; memberId: string; entries: SeatOlderEntry[]; suppressedHeads: Set<string> }
         >();
         const nativeSeatOlderBySeat = new Map<
           string,
-          { roomId: string; memberId: string; incumbent: string | null; entries: SeatOlderEntry[] }
+          {
+            roomId: string;
+            memberId: string;
+            incumbent: string | null;
+            entries: SeatOlderEntry[];
+            suppressedHeads: Set<string>;
+          }
         >();
         const orphanByRoom = new Map<string, SeatOlderEntry[]>();
         const nativeOrphanByRoom = new Map<string, SeatOlderEntry[]>();
+        const nativeOrphanSuppressedByRoom = new Map<string, Set<string>>();
 
         const historyOrderFor = (threadId: string, fallbackOrder: number, roomId: string): number => {
           const refs = parsed.formerRefsByThread.get(threadId);
@@ -1881,7 +2086,7 @@ export function activateWebHandoffs(
             hasVisibleIncumbent,
             groupContext.rememberedRoomOf(threadId),
           );
-          if (!target) continue;
+          if (!target || unknownNativeRooms.has(target.roomId)) continue;
           const chain = chainByHead.get(threadId);
           const rawPull = chain ?? [threadId];
           const candidates = rawPull.filter(
@@ -1891,11 +2096,17 @@ export function activateWebHandoffs(
 
           const nativeGroup = nativeRooms.get(target.roomId);
           if (nativeGroup) {
-            const showable = candidates.filter(
-              (id) => copyOf(id) !== null || sectionDescribable(id),
-            );
+            const showable = candidates
+              .map((id) => {
+                const normal = copyOf(id) !== null || sectionDescribable(id);
+                const placeholder =
+                  !normal &&
+                  parsed.formerRefsByThread.has(id) &&
+                  sectionInfo(id)?.archived !== true;
+                return normal || placeholder ? { id, placeholder } : null;
+              })
+              .filter((item): item is { id: string; placeholder: boolean } => item !== null);
             if (showable.length === 0) continue;
-            if (chain && nativeGroup.isRecent) addSuppressed(list, threadId);
             if (hasNativeSeatIncumbent(target.roomId, target.memberId)) {
               const seatKey = seatKeyOf(target.roomId, target.memberId);
               let bucket = nativeSeatOlderBySeat.get(seatKey);
@@ -1906,28 +2117,37 @@ export function activateWebHandoffs(
                   memberId: target.memberId,
                   incumbent,
                   entries: [],
+                  suppressedHeads: new Set(),
                 };
                 nativeSeatOlderBySeat.set(seatKey, bucket);
               }
-              showable.forEach((id, idx) => {
+              if (chain) bucket.suppressedHeads.add(threadId);
+              showable.forEach(({ id, placeholder }, idx) => {
                 consumed.add(id);
                 bucket.entries.push({
                   threadId: id,
-                  updatedAtMs: updatedAtOf(id),
+                  updatedAtMs: placeholder ? undefined : updatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
+                  placeholder,
                 });
               });
             } else {
               let listForRoom = nativeOrphanByRoom.get(target.roomId);
               if (!listForRoom) nativeOrphanByRoom.set(target.roomId, (listForRoom = []));
-              showable.forEach((id, idx) => {
+              if (chain) {
+                let heads = nativeOrphanSuppressedByRoom.get(target.roomId);
+                if (!heads) nativeOrphanSuppressedByRoom.set(target.roomId, (heads = new Set()));
+                heads.add(threadId);
+              }
+              showable.forEach(({ id, placeholder }, idx) => {
                 consumed.add(id);
                 listForRoom.push({
                   threadId: id,
-                  updatedAtMs: updatedAtOf(id),
+                  updatedAtMs: placeholder ? undefined : updatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
+                  placeholder,
                 });
               });
             }
@@ -1937,21 +2157,34 @@ export function activateWebHandoffs(
           if (isPinnedSection) continue;
           const incumbent = findIncumbentInList(target.roomId, target.memberId);
           if (incumbent !== null) {
-            const showable = candidates.filter((id) => copyOf(id) !== null || describable(id));
+            const showable = candidates
+              .map((id) => {
+                const normal = copyOf(id) !== null || describable(id);
+                const placeholder =
+                  !normal && parsed.formerRefsByThread.has(id) && info(id)?.archived !== true;
+                return normal || placeholder ? { id, placeholder } : null;
+              })
+              .filter((item): item is { id: string; placeholder: boolean } => item !== null);
             if (showable.length === 0) continue;
-            if (chain) addSuppressed(list, threadId);
             let bucket = seatOlderByIncumbent.get(incumbent);
             if (!bucket) {
-              bucket = { roomId: target.roomId, memberId: target.memberId, entries: [] };
+              bucket = {
+                roomId: target.roomId,
+                memberId: target.memberId,
+                entries: [],
+                suppressedHeads: new Set(),
+              };
               seatOlderByIncumbent.set(incumbent, bucket);
             }
-            showable.forEach((id, idx) => {
+            if (chain) bucket.suppressedHeads.add(threadId);
+            showable.forEach(({ id, placeholder }, idx) => {
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: placeholder ? undefined : updatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
+                placeholder,
               });
             });
           } else {
@@ -1970,18 +2203,27 @@ export function activateWebHandoffs(
               if (headRowKey.startsWith("linked:")) continue;
             }
             if (hasAnyIncumbent && !hasBranchInList) continue;
-            const showable = candidates.filter((id) => copyOf(id) !== null || describable(id));
+            const showable = candidates
+              .map((id) => {
+                const normal = copyOf(id) !== null || describable(id);
+                const placeholder =
+                  !normal && parsed.formerRefsByThread.has(id) && info(id)?.archived !== true;
+                return normal || placeholder ? { id, placeholder } : null;
+              })
+              .filter((item): item is { id: string; placeholder: boolean } => item !== null);
             if (showable.length === 0) continue;
             if (chain) addSuppressed(list, threadId);
             let listForRoom = orphanByRoom.get(target.roomId);
             if (!listForRoom) orphanByRoom.set(target.roomId, (listForRoom = []));
-            showable.forEach((id, idx) => {
+            showable.forEach(({ id, placeholder }, idx) => {
               consumed.add(id);
+              placedConsumed.add(id);
               listForRoom.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: placeholder ? undefined : updatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
+                placeholder,
               });
             });
           }
@@ -1998,7 +2240,6 @@ export function activateWebHandoffs(
           for (const incumbent of incumbents) {
             const ownChain = chainByHead.get(incumbent);
             if (!ownChain) continue;
-            if (nativeGroup.isRecent) addSuppressed(list, incumbent);
             const ownOlder = ownChain
               .slice(1)
               .filter(
@@ -2007,12 +2248,25 @@ export function activateWebHandoffs(
                   !consumed.has(id) &&
                   (copyOf(id) !== null || sectionDescribable(id)),
               );
-            if (ownOlder.length === 0) continue;
+            if (ownOlder.length === 0) {
+              // Incumbent's older chain members may already be in `nativeSeatOlderBySeat` from
+              // `formerMemberships`; record the incumbent head for suppression on that bucket.
+              const existing = nativeSeatOlderBySeat.get(seatKey);
+              if (existing) existing.suppressedHeads.add(incumbent);
+              continue;
+            }
             let bucket = nativeSeatOlderBySeat.get(seatKey);
             if (!bucket) {
-              bucket = { roomId, memberId, incumbent, entries: [] };
+              bucket = {
+                roomId,
+                memberId,
+                incumbent,
+                entries: [],
+                suppressedHeads: new Set(),
+              };
               nativeSeatOlderBySeat.set(seatKey, bucket);
             }
+            bucket.suppressedHeads.add(incumbent);
             ownOlder.forEach((id, idx) => {
               consumed.add(id);
               bucket.entries.push({
@@ -2029,7 +2283,7 @@ export function activateWebHandoffs(
         for (const [incumbent, bucket] of seatOlderByIncumbent) {
           const ownChain = chainByHead.get(incumbent);
           if (!ownChain) continue;
-          addSuppressed(list, incumbent);
+          bucket.suppressedHeads.add(incumbent);
           const ownOlder = ownChain
             .slice(1)
             .filter(
@@ -2065,29 +2319,159 @@ export function activateWebHandoffs(
           holding.add(threadId);
         };
 
-        // Render and hide seat history for codexhost 0.47+ native-expandable group rows.
+        // Render and hide seat history for codexhost 0.47 (role-rows) & 0.48 (thread-tree) native groups.
+        // Safety rule: only hide a former session when its group expansion structure is recognized
+        // AND its mount succeeds (or its host is currently collapsed inside a recognized group).
         for (const nativeGroup of nativeRooms.values()) {
-          const { roomId, rowKey, isRecent, membersContainer } = nativeGroup;
-          for (const bucket of nativeSeatOlderBySeat.values()) {
-            if (bucket.roomId !== roomId) continue;
-            const sorted = [...bucket.entries].sort(compareSeatOlder);
-            const older = sorted.map((item) => item.threadId);
-            if (older.length === 0) continue;
-            const chainKey = seatFoldKey(roomId, bucket.memberId);
-            reveal(chainKey, older);
+          const { roomId, rowKey, isRecent, layout, expanded, membersContainer } = nativeGroup;
+          const hiddenInGroup = new Set<string>();
+          const commitSeatHide = (
+            older: readonly string[],
+            suppressedHeads: ReadonlySet<string>,
+          ): void => {
+            for (const threadId of older) {
+              placedConsumed.add(threadId);
+              hiddenInGroup.add(threadId);
+              if (isRecent) hideThreadInList(threadId);
+            }
             if (isRecent) {
-              for (const threadId of older) hideThreadInList(threadId);
+              for (const head of suppressedHeads) addSuppressed(list, head);
+            }
+            if (membersContainer) {
+              for (const head of suppressedHeads) addContainerSuppressed(membersContainer, head);
+              for (const threadId of older) addContainerSuppressed(membersContainer, threadId);
+            }
+          };
+
+          if (!expanded || !membersContainer || !membersContainer.isConnected) {
+            for (const bucket of nativeSeatOlderBySeat.values()) {
+              if (bucket.roomId !== roomId) continue;
+              const sorted = [...bucket.entries].sort(compareSeatOlder);
+              const older = sorted.map((item) => item.threadId);
+              if (older.length === 0) continue;
+              reveal(seatFoldKey(roomId, bucket.memberId), older);
+              commitSeatHide(older, bucket.suppressedHeads);
+            }
+          } else if (layout === "role-rows") {
+            // 0.47: mount one "N 个已转接会话" fold after each native role row (and its delegated block).
+            for (const child of [...membersContainer.children]) {
+              if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
+              const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
+              if (!memberId) continue;
+              const bucket = nativeSeatOlderBySeat.get(seatKeyOf(roomId, memberId));
+              if (!bucket || bucket.entries.length === 0) continue;
+              const sorted = [...bucket.entries].sort(compareSeatOlder);
+              const older = sorted.map((item) => item.threadId);
+              const placeholders = new Set(
+                sorted.filter((item) => item.placeholder === true).map((item) => item.threadId),
+              );
+              if (older.length === 0) continue;
+              const chainKey = seatFoldKey(roomId, memberId);
+              reveal(chainKey, older);
+              let anchor: HTMLElement = child;
+              for (let next = child.nextElementSibling; next; next = next.nextElementSibling) {
+                if (next.matches(MOUNT_SELECTOR)) continue;
+                if (next.hasAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)) break;
+                if (next instanceof view.HTMLElement) anchor = next;
+              }
+              const roleTitle =
+                child.getAttribute("aria-label")?.trim() ||
+                child.querySelector(":scope > span:nth-of-type(2)")?.textContent?.trim() ||
+                null;
+              const mounted = mountSeatFold(
+                `native-member\u0000${rowKey}\u0000${memberId}`,
+                membersContainer,
+                "native-member",
+                chainKey,
+                bucket.incumbent ?? memberId,
+                bucket.incumbent ? copyOf(bucket.incumbent) : null,
+                older,
+                copyOf,
+                {
+                  guides: false,
+                  followed: false,
+                  foldContainer: null,
+                  indent: NATIVE_MEMBER_INDENT,
+                  threadIndent: "0px",
+                  stripGroupPrefix: true,
+                  anchor,
+                  memberRow: child,
+                  titleOverride: roleTitle,
+                  infoOverride: sectionInfo,
+                  stateOverride: sectionStateOf,
+                  placeholders,
+                },
+              );
+              if (mounted) commitSeatHide(older, bucket.suppressedHeads);
+            }
+          } else if (layout === "thread-tree") {
+            // 0.48: mount one "N 个已转接会话" fold after each seat incumbent's own content
+            // (both depth-1 member rows and nested delegated seat rows).
+            const treeBranches = treeBranchesByRoom.get(roomId) ?? new Map<string, TreeBranchInfo>();
+            for (const bucket of nativeSeatOlderBySeat.values()) {
+              if (bucket.roomId !== roomId) continue;
+              const sorted = [...bucket.entries].sort(compareSeatOlder);
+              const older = sorted.map((item) => item.threadId);
+              const placeholders = new Set(
+                sorted.filter((item) => item.placeholder === true).map((item) => item.threadId),
+              );
+              if (older.length === 0) continue;
+              const chainKey = seatFoldKey(roomId, bucket.memberId);
+              reveal(chainKey, older);
+              const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, bucket.memberId)) ?? [];
+              const matchedIncumbent = incumbents.find((id) => treeBranches.has(id)) ?? null;
+              const hostEntry = matchedIncumbent ? treeBranches.get(matchedIncumbent) : undefined;
+              if (hostEntry && matchedIncumbent) {
+                const threadIndent =
+                  hostEntry.row.style.getPropertyValue(THREAD_INDENT_PROPERTY).trim() || null;
+                const mounted = mountSeatFold(
+                  `native-tree\u0000${rowKey}\u0000${bucket.memberId}`,
+                  hostEntry.branch,
+                  "child",
+                  chainKey,
+                  matchedIncumbent,
+                  hostEntry.branch,
+                  older,
+                  copyOf,
+                  {
+                    guides: false,
+                    followed: false,
+                    foldContainer: null,
+                    indent: null,
+                    threadIndent,
+                    stripGroupPrefix: true,
+                    infoOverride: sectionInfo,
+                    stateOverride: sectionStateOf,
+                    placeholders,
+                  },
+                );
+                if (mounted) {
+                  touchChildGroup(hostEntry.parentGroup, mounted);
+                  addContainerSuppressed(membersContainer, matchedIncumbent);
+                  commitSeatHide(older, bucket.suppressedHeads);
+                }
+              } else if (incumbents.some((inc) => isReachableInTreeGroup(inc, treeBranches))) {
+                // Incumbent sits under a currently collapsed or paginated ancestor inside this
+                // expanded group: expanding that ancestor reveals the incumbent and its fold.
+                commitSeatHide(older, bucket.suppressedHeads);
+              }
             }
           }
+
+          // Orphan former seats -> group footer ("群里还有 N 个已转接会话"), gated by safety rule.
           const roomOrphans = nativeOrphanByRoom.get(roomId) ?? [];
-          if (roomOrphans.length > 0) {
+          const footerFailed = groupContext.failedNativeFooters.has(rowKey);
+          if (roomOrphans.length > 0 && !footerFailed) {
             const sorted = [...roomOrphans].sort(compareSeatOlder);
-            if (isRecent) {
-              for (const item of sorted) hideThreadInList(item.threadId);
-            }
+            const orphanSuppressed = nativeOrphanSuppressedByRoom.get(roomId) ?? new Set<string>();
+            commitSeatHide(
+              sorted.map((item) => item.threadId),
+              orphanSuppressed,
+            );
             const mapped: OrphanFormerEntry[] = sorted.map((item) => {
-              const native = copyOf(item.threadId);
-              const state = sectionStateOf(item.threadId, native);
+              const isPlaceholder = item.placeholder === true;
+              const native = isPlaceholder ? null : copyOf(item.threadId);
+              const state = isPlaceholder ? null : sectionStateOf(item.threadId, native);
               const status =
                 state === "running"
                   ? "ongoing"
@@ -2099,20 +2483,22 @@ export function activateWebHandoffs(
               return {
                 threadId: item.threadId,
                 native,
-                ownTopBranch: isRecent ? (branchOf.get(item.threadId) ?? null) : null,
+                ownTopBranch: isRecent && !isPlaceholder ? (branchOf.get(item.threadId) ?? null) : null,
                 status,
                 drawn:
                   native === null
                     ? {
-                        info: sectionInfo(item.threadId) ?? {},
-                        busy:
-                          busyStateOf(item.threadId) ??
-                          (state === "running" || state === "pending"
-                            ? state === "running"
-                              ? "running"
-                              : "waiting"
-                            : null),
+                        info: isPlaceholder ? {} : (sectionInfo(item.threadId) ?? {}),
+                        busy: isPlaceholder
+                          ? null
+                          : (busyStateOf(item.threadId) ??
+                            (state === "running" || state === "pending"
+                              ? state === "running"
+                                ? "running"
+                                : "waiting"
+                              : null)),
                         open: item.threadId === opened,
+                        ...(isPlaceholder ? { placeholder: true } : {}),
                       }
                     : null,
               };
@@ -2124,89 +2510,61 @@ export function activateWebHandoffs(
             let byRoom = nextOrphanFormer.get(list);
             if (!byRoom) nextOrphanFormer.set(list, (byRoom = new Map()));
             byRoom.set(roomId, mapped);
-          }
-
-          if (!membersContainer || !membersContainer.isConnected) continue;
-
-          // Mount one "N 个已转接会话" fold after each native role row (and its delegated block).
-          for (const child of [...membersContainer.children]) {
-            if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
-            const memberId = child.getAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)?.trim();
-            if (!memberId) continue;
-            const bucket = nativeSeatOlderBySeat.get(seatKeyOf(roomId, memberId));
-            if (!bucket || bucket.entries.length === 0) continue;
-            const sorted = [...bucket.entries].sort(compareSeatOlder);
-            const older = sorted.map((item) => item.threadId);
-            if (older.length === 0) continue;
-            let anchor: HTMLElement = child;
-            for (let next = child.nextElementSibling; next; next = next.nextElementSibling) {
-              if (next.matches(MOUNT_SELECTOR)) continue;
-              if (next.hasAttribute(NATIVE_MEMBER_ID_ATTRIBUTE)) break;
-              if (next instanceof view.HTMLElement) anchor = next;
-            }
-            const roleTitle =
-              child.getAttribute("aria-label")?.trim() ||
-              child.querySelector(":scope > span:nth-of-type(2)")?.textContent?.trim() ||
-              null;
-            mountSeatFold(
-              `native-member\u0000${rowKey}\u0000${memberId}`,
-              membersContainer,
-              "native-member",
-              seatFoldKey(roomId, memberId),
-              bucket.incumbent ?? memberId,
-              bucket.incumbent ? copyOf(bucket.incumbent) : null,
-              older,
-              copyOf,
-              {
-                guides: false,
-                followed: false,
-                foldContainer: null,
-                indent: NATIVE_MEMBER_INDENT,
-                threadIndent: "0px",
-                anchor,
-                memberRow: child,
-                titleOverride: roleTitle,
-                infoOverride: sectionInfo,
-                stateOverride: sectionStateOf,
-              },
-            );
-          }
-
-          // Hide delegated rows inside `[data-group-members-of]` that were folded into any seat/footer.
-          const touchedGuides = new Set<HTMLElement>();
-          for (const delegatedRow of membersContainer.querySelectorAll<HTMLElement>(
-            `[${NATIVE_DELEGATED_ATTRIBUTE}]`,
-          )) {
-            if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
-            const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
-            if (!threadId || !consumed.has(threadId)) continue;
-            const branch = delegatedRow.parentElement;
-            const guide = branch?.parentElement;
-            if (branch && guide && guide.hasAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE)) {
-              nextMarks.set(branch, "hidden");
-              touchedGuides.add(guide);
-            } else {
-              nextMarks.set(delegatedRow, "hidden");
+            if (layout === "thread-tree" && expanded && membersContainer?.isConnected) {
+              nativeFooterContainers.add(membersContainer);
+              touchChildGroup(membersContainer);
             }
           }
-          // Process nested guides before outer guides so empty nested guides hide cleanly first.
-          const orderedGuides = [...touchedGuides].sort((a, b) => {
-            const aNested = a.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
-            const bNested = b.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
-            return aNested - bNested;
-          });
-          for (const guide of orderedGuides) {
-            const directBranches = [...guide.children].filter(
-              (el): el is HTMLElement =>
-                el instanceof view.HTMLElement && !el.matches(MOUNT_SELECTOR),
-            );
-            const visibleBranches = directBranches.filter((b) => nextMarks.get(b) !== "hidden");
-            if (visibleBranches.length === 0 && directBranches.length > 0) {
-              nextMarks.set(guide, "hidden");
-            } else if (visibleBranches.length > 0) {
-              const lastVisible = visibleBranches.at(-1);
-              if (lastVisible && lastVisible !== directBranches.at(-1))
-                nextGuideEnds.add(lastVisible);
+
+          if (!expanded || !membersContainer || !membersContainer.isConnected) continue;
+
+          if (layout === "role-rows") {
+            // 0.47: hide delegated rows inside `[data-group-members-of]` that were safely placed.
+            const touchedGuides = new Set<HTMLElement>();
+            for (const delegatedRow of membersContainer.querySelectorAll<HTMLElement>(
+              `[${NATIVE_DELEGATED_ATTRIBUTE}]`,
+            )) {
+              if (delegatedRow.closest(MOUNT_SELECTOR)) continue;
+              const threadId = delegatedRow.getAttribute(NATIVE_DELEGATED_ATTRIBUTE)?.trim();
+              if (!threadId || !hiddenInGroup.has(threadId)) continue;
+              const branch = delegatedRow.parentElement;
+              const guide = branch?.parentElement;
+              if (branch && guide && guide.hasAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE)) {
+                nextMarks.set(branch, "hidden");
+                touchedGuides.add(guide);
+              } else {
+                nextMarks.set(delegatedRow, "hidden");
+              }
+            }
+            // Process nested guides before outer guides so empty nested guides hide cleanly first.
+            const orderedGuides = [...touchedGuides].sort((a, b) => {
+              const aNested = a.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
+              const bNested = b.getAttribute(NATIVE_DELEGATED_GUIDE_ATTRIBUTE) === "nested" ? 0 : 1;
+              return aNested - bNested;
+            });
+            for (const guide of orderedGuides) {
+              const directBranches = [...guide.children].filter(
+                (el): el is HTMLElement =>
+                  el instanceof view.HTMLElement && !el.matches(MOUNT_SELECTOR),
+              );
+              const visibleBranches = directBranches.filter((b) => nextMarks.get(b) !== "hidden");
+              if (visibleBranches.length === 0 && directBranches.length > 0) {
+                nextMarks.set(guide, "hidden");
+              } else if (visibleBranches.length > 0) {
+                const lastVisible = visibleBranches.at(-1);
+                if (lastVisible && lastVisible !== directBranches.at(-1))
+                  nextGuideEnds.add(lastVisible);
+              }
+            }
+          } else if (layout === "thread-tree") {
+            // 0.48: hide former-seat branches rendered inside the group tree (e.g. under a base
+            // member) once they are safely shown under their own seat or in the group footer.
+            const treeBranches = treeBranchesByRoom.get(roomId) ?? new Map<string, TreeBranchInfo>();
+            for (const threadId of hiddenInGroup) {
+              const target = treeBranches.get(threadId);
+              if (!target || containsActiveIncumbent(target.branch, roomId)) continue;
+              nextMarks.set(target.branch, "hidden");
+              touchChildGroup(target.parentGroup);
             }
           }
         }
@@ -2214,10 +2572,19 @@ export function activateWebHandoffs(
         for (const [incumbent, bucket] of seatOlderByIncumbent) {
           const sorted = [...bucket.entries].sort(compareSeatOlder);
           const older = sorted.map((item) => item.threadId);
+          const placeholders = new Set(
+            sorted.filter((item) => item.placeholder === true).map((item) => item.threadId),
+          );
           if (older.length === 0) continue;
           const chainKey = seatFoldKey(bucket.roomId, bucket.memberId);
           reveal(chainKey, older);
-          for (const threadId of older) hideThreadInList(threadId);
+          const commitPluginSeat = (): void => {
+            for (const head of bucket.suppressedHeads) addSuppressed(list, head);
+            for (const threadId of older) {
+              placedConsumed.add(threadId);
+              hideThreadInList(threadId);
+            }
+          };
           const slot = options.groupHandoffs?.slot(list, incumbent);
           if (slot && slot.kind === "member") {
             groupHostedHeads.add(incumbent);
@@ -2229,7 +2596,7 @@ export function activateWebHandoffs(
                 openInFolds.set(slot.foldKey, { threadId: opened, former: false });
             }
             if (slot.wrapper && slot.wrapper.isConnected) {
-              mountSeatFold(
+              const mounted = mountSeatFold(
                 `group\u0000${listKey(list)}\u0000${slot.roomId}\u0000${incumbent}`,
                 slot.wrapper,
                 "group",
@@ -2244,8 +2611,13 @@ export function activateWebHandoffs(
                   foldContainer: slot.foldContainer,
                   indent: slot.indent,
                   threadIndent: "0px",
+                  stripGroupPrefix: true,
+                  placeholders,
                 },
               );
+              if (mounted) commitPluginSeat();
+            } else {
+              commitPluginSeat();
             }
             continue;
           }
@@ -2280,9 +2652,16 @@ export function activateWebHandoffs(
                     foldContainer: null,
                     indent: null,
                     threadIndent,
+                    stripGroupPrefix: true,
+                    placeholders,
                   },
                 );
-                if (group) touchChildGroup(mirroredHost.parentGroup, group);
+                if (group) {
+                  touchChildGroup(mirroredHost.parentGroup, group);
+                  commitPluginSeat();
+                }
+              } else {
+                commitPluginSeat();
               }
             } else if (nested.branch.isConnected) {
               const headRow = ownRowOfBranch(nested.branch);
@@ -2303,15 +2682,19 @@ export function activateWebHandoffs(
                   foldContainer: null,
                   indent: null,
                   threadIndent,
+                  placeholders,
                 },
               );
-              if (group) touchChildGroup(nested.parentGroup, group);
+              if (group) {
+                touchChildGroup(nested.parentGroup, group);
+                commitPluginSeat();
+              }
             }
             continue;
           }
           const topBranch = branchOf.get(incumbent);
           if (topBranch && topBranch.isConnected) {
-            mountSeatFold(
+            const mounted = mountSeatFold(
               `seat-top\u0000${listKey(list)}\u0000${incumbent}`,
               topBranch,
               "top",
@@ -2326,8 +2709,10 @@ export function activateWebHandoffs(
                 foldContainer: null,
                 indent: null,
                 threadIndent: "0px",
+                placeholders,
               },
             );
+            if (mounted) commitPluginSeat();
           }
         }
 
@@ -2336,19 +2721,20 @@ export function activateWebHandoffs(
           if (!roomState || entries.length === 0) continue;
           const sorted = [...entries].sort(compareSeatOlder);
           const mapped: OrphanFormerEntry[] = sorted.map((item) => {
-            const native = copyOf(item.threadId);
-            const ownTopBranch = branchOf.get(item.threadId) ?? null;
-            const nested = nestedNative.get(item.threadId);
+            const isPlaceholder = item.placeholder === true;
+            const native = isPlaceholder ? null : copyOf(item.threadId);
+            const ownTopBranch = isPlaceholder ? null : (branchOf.get(item.threadId) ?? null);
+            const nested = isPlaceholder ? undefined : nestedNative.get(item.threadId);
             if (nested) {
               nextMarks.set(nested.branch, "hidden");
               touchChildGroup(nested.parentGroup);
             }
-            const mirroredEntry = mirroredNested.get(item.threadId);
+            const mirroredEntry = isPlaceholder ? undefined : mirroredNested.get(item.threadId);
             if (mirroredEntry) {
               nextMirrorHidden.add(mirroredEntry.branch);
               touchChildGroup(mirroredEntry.parentGroup);
             }
-            const state = stateOf(item.threadId, native);
+            const state = isPlaceholder ? null : stateOf(item.threadId, native);
             const status =
               state === "running"
                 ? "ongoing"
@@ -2365,9 +2751,10 @@ export function activateWebHandoffs(
               drawn:
                 native === null
                   ? {
-                      info: info(item.threadId) ?? {},
-                      busy: busyStateOf(item.threadId) ?? null,
+                      info: isPlaceholder ? {} : (info(item.threadId) ?? {}),
+                      busy: isPlaceholder ? null : (busyStateOf(item.threadId) ?? null),
                       open: item.threadId === opened,
+                      ...(isPlaceholder ? { placeholder: true } : {}),
                     }
                   : null,
             };
@@ -2382,7 +2769,7 @@ export function activateWebHandoffs(
         }
 
         if (!isPinnedSection) {
-          for (const id of consumed) addConsumed(list, id);
+          for (const id of placedConsumed) addConsumed(list, id);
         }
       }
     }
@@ -2449,13 +2836,22 @@ export function activateWebHandoffs(
       const parentId = parentOf(chain[0] ?? "");
       if (parentId === undefined) continue;
       for (const parentBranch of branchesOf.get(parentId) ?? []) {
+        const chainHead = chain[0] ?? "";
         const ownerList = ownerListOf(parentBranch);
         if (
           ownerList &&
-          (suppressedChainsByList.get(ownerList)?.has(chain[0] ?? "") ||
-            consumedByList.get(ownerList)?.has(chain[0] ?? ""))
+          (suppressedChainsByList.get(ownerList)?.has(chainHead) ||
+            consumedByList.get(ownerList)?.has(chainHead))
         )
           continue;
+        let suppressedInNativeGroup = false;
+        for (const [container, suppressed] of seatSuppressedByContainer) {
+          if (container.contains(parentBranch) && suppressed.has(chainHead)) {
+            suppressedInNativeGroup = true;
+            break;
+          }
+        }
+        if (suppressedInNativeGroup) continue;
         const children = parentBranch.querySelector<HTMLElement>(':scope > [role="group"]');
         if (!children) continue;
         const position = new Map<string, number>();
@@ -2516,7 +2912,8 @@ export function activateWebHandoffs(
         if (isMirroredGroup) nextMirrorGuideEnds.add(element);
         else nextGuideEnds.add(element);
       };
-      if (guides && last && last !== children.lastElementChild) addGuideEnd(last);
+      if (guides && last && (last !== children.lastElementChild || nativeFooterContainers.has(children)))
+        addGuideEnd(last);
       for (const group of placed) {
         group.guides = guides;
         group.followed = shown.indexOf(group.host) < shown.length - 1;
@@ -2583,6 +2980,13 @@ export function activateWebHandoffs(
       NATIVE_MEMBERS_ATTRIBUTE,
       NATIVE_MEMBER_ID_ATTRIBUTE,
       NATIVE_DELEGATED_ATTRIBUTE,
+      NATIVE_THREAD_BRANCH_ATTRIBUTE,
+      "hidden",
+      "data-thread-parent",
+      "data-thread-depth",
+      "data-thread-children-more",
+      "data-role-badge",
+      "data-cxh-seat-badge",
       "data-group-status",
     ],
     onMutations(mutations, attached) {
