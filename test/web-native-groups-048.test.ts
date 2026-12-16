@@ -865,10 +865,12 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
     await settle();
     await settle();
 
-    // Collapsed 0.48 group: no plugin arrow, shows S6 collapsed summary; Recent member and former rows stay hidden outside the group.
+    // Collapsed 0.48 group: no plugin arrow, shows S6/S7 collapsed summary (including former seats' running/waiting); Recent member and former rows stay hidden outside the group.
     const groupCtrl = page.groupOf(`recent-group:${DESIGN.id}`);
     expect(groupCtrl.branchEl.querySelector(".cxh-group-toggle")).toBeNull();
-    expect(groupCtrl.branchEl.querySelector(".cxh-group-summary")?.textContent).toBe("2 个成员会话");
+    expect(groupCtrl.branchEl.querySelector(".cxh-group-summary")?.textContent).toBe(
+      "2 个成员会话 · 1 运行中 · 1 待处理",
+    );
     expect(grouped(page.branchOf("base-cur"))).toBe(true);
     expect(grouped(page.branchOf("polish-cur"))).toBe(true);
     expect(hidden(page.branchOf("polish-handoff-old"))).toBe(true);

@@ -27,7 +27,18 @@ import {
   drawThreadBranch,
 } from "./drawn-row.js";
 import { layoutOffset, threadIdOfRow } from "./handoff-web.js";
-import { handedOffCount, handedOffParts, type HandoffThreadInfo } from "../handoff.js";
+import {
+  EMPTY_MERGED_HANDOFFS,
+  HANDED_OFF_SEPARATOR,
+  handedOffCount,
+  handedOffParts,
+  handoffChains,
+  mergeHandoffs,
+  sameHandoffs,
+  type HandoffThreadInfo,
+  type MergedHandoffSnapshot,
+} from "../handoff.js";
+import { parseGroupSeats, seatKeyOf, type ParsedGroupSeats } from "./seat-history.js";
 import {
   MIRROR_KEY_ATTRIBUTE,
   MOUNT_SELECTOR,
@@ -200,6 +211,14 @@ const NATIVE_TREE_FORMER_INDENT = "24px";
 const SEAT_BADGE_ATTRIBUTE = "data-cxh-seat-badge";
 const SEAT_BADGE_MOUNT_CLASS = "cxh-seat-badge-mount";
 const SEAT_BADGE_CLASS = "cxh-seat-badge";
+/** Plugin status dot mounted on native group rows when host dot is idle/unread but former/delegated work is active. */
+const STATUS_DOT_ATTRIBUTE = "data-cxh-group-status";
+const STATUS_MOUNT_CLASS = "cxh-group-status-mount";
+const STATUS_MOUNT_ATTRIBUTE = "data-cxh-group-status-mount";
+const STATUS_CLASS = "cxh-group-status";
+const ADOPTED_CHILDREN_CLASS = "cxh-adopted-children";
+const ADOPTED_CHILD_CLASS = "cxh-adopted-child";
+const MAX_ANCESTRY = 64;
 /**
  * What a group member's guide elbow turns into, in order: its agent icon, the agent icon mounted
  * for an expandable Role parent when Role avatars are hidden, its Role avatar, its fold button,
@@ -246,6 +265,10 @@ interface SettingsApi {
     get(): Promise<Record<string, unknown>>;
     onChange(listener: (values: Record<string, unknown>) => void): () => void;
   }>;
+  readonly session?: {
+    getActive(): { readonly id: string } | null;
+    onChange(listener: (session: { readonly id: string } | null) => void): () => void;
+  };
 }
 
 /** The groups the user expanded, by id, in this browser's local storage. */
@@ -324,9 +347,15 @@ export interface FoldingRoomState {
   readonly expanded: boolean;
   /** True in Recent (native group row); false in folders, custom sections and Activity view. */
   readonly isRecent: boolean;
+  /** True in Activity view (`ActivityViewList`). */
+  readonly isActivity: boolean;
+  /** Native branch hosting `.cxh-group-seat` (`group-host`), which `handoff-web` must never mark `hidden`. */
+  readonly hostBranch: HTMLElement | null;
   readonly foldContainer: HTMLElement | null;
   readonly indent: string | null;
   readonly memberWrappers: ReadonlyMap<string, HTMLElement>;
+  /** Top-level Activity descendant branches adopted by drawn former-seat ancestors (`ancestorId -> branches`). */
+  readonly adoptedByAncestor: ReadonlyMap<string, readonly HTMLElement[]>;
   readonly revision: string;
 }
 
@@ -418,12 +447,15 @@ export interface GroupHandoffBridge {
   subscribeContext(listener: () => void): () => void;
   orphanFormerOf(list: Element, roomId: string): readonly OrphanFormerEntry[];
   subscribeOrphanFormer(listener: () => void): () => void;
+  handoffs(): MergedHandoffSnapshot;
+  subscribeHandoffs(listener: () => void): () => void;
   publishSlots(slots: ReadonlyMap<Element, ReadonlyMap<string, GroupHandoffSlot>>): void;
   publishOpens(openByFold: ReadonlyMap<string, GroupHandoffOpen>): void;
   publishContext(context: GroupWatchContext): void;
   publishOrphanFormer(
     orphans: ReadonlyMap<Element, ReadonlyMap<string, readonly OrphanFormerEntry[]>>,
   ): void;
+  publishHandoffs(next: MergedHandoffSnapshot): void;
 }
 
 function sameSlot(a: GroupHandoffSlot | undefined, b: GroupHandoffSlot): boolean {
@@ -448,14 +480,24 @@ function sameFoldingRoom(a: FoldingRoomState | undefined, b: FoldingRoomState): 
     a.name !== b.name ||
     a.expanded !== b.expanded ||
     a.isRecent !== b.isRecent ||
+    a.isActivity !== b.isActivity ||
+    a.hostBranch !== b.hostBranch ||
     a.foldContainer !== b.foldContainer ||
     a.indent !== b.indent ||
     a.revision !== b.revision ||
-    a.memberWrappers.size !== b.memberWrappers.size
+    a.memberWrappers.size !== b.memberWrappers.size ||
+    a.adoptedByAncestor.size !== b.adoptedByAncestor.size
   )
     return false;
   for (const [threadId, wrapper] of b.memberWrappers) {
     if (a.memberWrappers.get(threadId) !== wrapper) return false;
+  }
+  for (const [ancestorId, branches] of b.adoptedByAncestor) {
+    const prev = a.adoptedByAncestor.get(ancestorId);
+    if (!prev || prev.length !== branches.length) return false;
+    for (let i = 0; i < branches.length; i += 1) {
+      if (prev[i] !== branches[i]) return false;
+    }
   }
   return true;
 }
@@ -534,10 +576,12 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
   let opens = new Map<string, GroupHandoffOpen>();
   let context: GroupWatchContext = EMPTY_GROUP_CONTEXT;
   let orphanFormer = new Map<Element, Map<string, readonly OrphanFormerEntry[]>>();
+  let mergedHandoffs: MergedHandoffSnapshot = EMPTY_MERGED_HANDOFFS;
   const slotListeners = new Set<() => void>();
   const openListeners = new Set<() => void>();
   const contextListeners = new Set<() => void>();
   const orphanListeners = new Set<() => void>();
+  const handoffListeners = new Set<() => void>();
   return {
     slot: (list, threadId) => slots.get(list)?.get(threadId),
     subscribeSlots(listener) {
@@ -565,6 +609,13 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
       orphanListeners.add(listener);
       return () => {
         orphanListeners.delete(listener);
+      };
+    },
+    handoffs: () => mergedHandoffs,
+    subscribeHandoffs(listener) {
+      handoffListeners.add(listener);
+      return () => {
+        handoffListeners.delete(listener);
       };
     },
     publishSlots(next) {
@@ -614,7 +665,13 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
             new Map(
               [...rooms].map(([roomId, room]) => [
                 roomId,
-                { ...room, memberWrappers: new Map(room.memberWrappers) },
+                {
+                  ...room,
+                  memberWrappers: new Map(room.memberWrappers),
+                  adoptedByAncestor: new Map(
+                    [...room.adoptedByAncestor].map(([id, branches]) => [id, [...branches]]),
+                  ),
+                },
               ]),
             ),
           ]),
@@ -654,6 +711,18 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
       );
       for (const listener of [...orphanListeners]) listener();
     },
+    publishHandoffs(next) {
+      if (
+        sameHandoffs(
+          { links: mergedHandoffs.links, threads: mergedHandoffs.threads },
+          { links: next.links, threads: next.threads },
+        ) &&
+        JSON.stringify(mergedHandoffs.statuses) === JSON.stringify(next.statuses)
+      )
+        return;
+      mergedHandoffs = next;
+      for (const listener of [...handoffListeners]) listener();
+    },
   };
 }
 
@@ -684,16 +753,27 @@ interface FormerSeat {
   } | null;
 }
 
-/** A member Thread's row in a list of Web's: Recent, a project folder or a custom section. */
+/** A member Thread's row in a list of Web's: Recent, a project folder, custom section, or Activity view. */
 interface Member {
   threadId: string;
-  branch: HTMLElement;
-  row: HTMLElement;
+  /** Native branch to mirror (in this list or copied from another list); null when drawn from `watchTree`. */
+  branch: HTMLElement | null;
+  /** Native top-level branch in THIS list (marked `group-host` / `grouped`); null if copied elsewhere or drawn. */
+  ownTopBranch: HTMLElement | null;
+  row: HTMLElement | null;
   /** Web's state mark on the row: "ongoing", "warning", "done", or none. */
   status: string | null;
   /** The group its prefix names: by id from codexhost 0.34.0 on, and by name. */
   roomId: string | null;
   name: string;
+  /** Tree metadata & live state when drawn from `watchTree` (`branch === null`). */
+  drawn?: {
+    info: HandoffThreadInfo;
+    busy: "running" | "waiting" | null;
+    open: boolean;
+  } | null;
+  /** Top-level Activity descendant branches whose ancestor is this drawn member. */
+  adoptedChildren?: HTMLElement[];
 }
 
 /** A group's row in a list, Web's own or the extension's copy, and what hangs from it. */
@@ -732,6 +812,14 @@ interface Room {
   open: string | null;
   /** The former seat Web shows open (or whose tree holds the open Thread), if any. */
   openFormer: string | null;
+  /** Non-null in Activity view when active former/descendant items require window-only auto-expand. */
+  activityActiveFormerKey?: string | null;
+  /** Non-null in Activity view when active orphan former seats require window-only footer auto-expand. */
+  activityActiveOrphanKey?: string | null;
+  /** Top-level Activity descendant branches belonging to this room (hidden unless hosting `.cxh-group-seat`). */
+  adoptedBranches?: HTMLElement[];
+  /** Top-level Activity descendant branches keyed by drawn former-seat ancestor Thread ID. */
+  adoptedByAncestor?: Map<string, HTMLElement[]>;
   /**
    * How many member Threads the line counts: those this list shows when their prefixes carry the
    * group's id, else the group's size where the page shows it.
@@ -776,6 +864,8 @@ interface Fold {
   /** The copy of each member's branch, by its Thread, and Web's own branch. */
   wrappers: Map<string, HTMLElement>;
   natives: Map<string, HTMLElement>;
+  /** Adopted top-level Activity descendant wrappers mapped to their native branch. */
+  adoptedNatives: Map<HTMLElement, HTMLElement>;
   /** The copy of each expanded former seat's branch, by its Thread, and Web's own branch. */
   formerWrappers: Map<string, HTMLElement>;
   formerNatives: Map<string, HTMLElement>;
@@ -789,6 +879,15 @@ interface NativeSummary {
   row: HTMLElement;
   mount: WebExtensionMount;
   abort: AbortController;
+}
+
+/** Plugin status dot mounted inside a codexhost native-expandable group row's trailing slot. */
+interface NativeStatusDot {
+  key: string;
+  row: HTMLElement;
+  slot: HTMLElement;
+  layout: NativeGroupLayout;
+  mount: WebExtensionMount;
 }
 
 /** Orphan former-seat footer mounted at the bottom of an expanded native group member list. */
@@ -820,10 +919,12 @@ export interface FormerSeatCounts {
   running: number;
   pending: number;
   unread: number;
+  children?: { pending: number; running: number };
 }
 
 /** A segment of that line; one that counts a state says which. */
 export interface FormerSeatPart {
+  lead?: string;
   text: string;
   activity?: "running" | "pending" | "unread";
 }
@@ -834,12 +935,15 @@ function formerSeatCount(count: number, chinese: boolean): string {
     : `${String(count)} more handed-off session${count === 1 ? "" : "s"} in this group`;
 }
 
-/** The handoff summary under the group's members counts only the former seats themselves. */
+/** The handoff summary under the group's members counts the former seats and their active descendants. */
 export function formerSeatParts(
   fold: FormerSeatCounts & { expanded: boolean },
   chinese: boolean,
 ): FormerSeatPart[] {
-  const parts = handedOffParts({ ...fold, children: { pending: 0, running: 0 } }, chinese);
+  const parts = handedOffParts(
+    { ...fold, children: fold.children ?? { pending: 0, running: 0 } },
+    chinese,
+  );
   if (!fold.expanded) parts[0] = { text: formerSeatCount(fold.count, chinese) };
   return parts;
 }
@@ -853,15 +957,28 @@ export function formerSeatLabel(
   const said = fold.expanded
     ? formerSeatCount(fold.count, chinese)
     : formerSeatParts(fold, chinese)
-        .map((part) => part.text)
-        .join(" · ");
+        .map((part) => `${part.lead ?? ""}${part.text}`)
+        .join(HANDED_OFF_SEPARATOR);
   return chinese
     ? `${name}，${said}，${fold.expanded ? "收起" : "展开"}`
     : `${name}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
 }
 
+/** Tooltip / aria-label for the plugin status dot on native group rows, matching codexhost's locales. */
+export function groupStatusDotLabel(
+  state: "warning" | "ongoing",
+  count: number,
+  chinese: boolean,
+): string {
+  if (state === "warning")
+    return chinese ? `${String(count)} 待处理` : `${String(count)} needs you`;
+  return chinese ? `${String(count)} 工作中` : `${String(count)} working`;
+}
+
 /** The wording of a group's fold, in the language of Web's page. */
 export function groupFoldLabels(chinese: boolean) {
+  const known = (total: number | null): number | null =>
+    total !== null && total > 0 ? total : null;
   return {
     members: (total: number | null): string =>
       total === null
@@ -877,23 +994,29 @@ export function groupFoldLabels(chinese: boolean) {
       chinese ? `${String(count)} 待处理` : `${String(count)} waiting`,
     expandSummary: (name: string, summary: string): string =>
       chinese ? `${name}，${summary}，展开` : `${name}, ${summary}, expand`,
-    expand: (total: number | null): string =>
-      chinese
-        ? `展开${total === null ? "" : ` ${String(total)} 个`}成员会话`
-        : `Expand ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`,
-    collapse: (total: number | null): string =>
-      chinese
-        ? `收起${total === null ? "" : ` ${String(total)} 个`}成员会话`
-        : `Collapse ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`,
+    expand: (total: number | null): string => {
+      const count = known(total);
+      return chinese
+        ? `展开${count === null ? "" : ` ${String(count)} 个`}成员会话`
+        : `Expand ${count === null ? "member sessions" : groupFoldLabels(false).members(count)}`;
+    },
+    collapse: (total: number | null): string => {
+      const count = known(total);
+      return chinese
+        ? `收起${count === null ? "" : ` ${String(count)} 个`}成员会话`
+        : `Collapse ${count === null ? "member sessions" : groupFoldLabels(false).members(count)}`;
+    },
     drawnRowTitle: (name: string, total: number | null, expanded: boolean): string => {
+      const count = known(total);
       const action = chinese
-        ? `${expanded ? "点击收起" : "点击展开"}${total === null ? "" : ` ${String(total)} 个`}成员会话`
-        : `Click to ${expanded ? "collapse" : "expand"} ${total === null ? "member sessions" : groupFoldLabels(false).members(total)}`;
+        ? `${expanded ? "点击收起" : "点击展开"}${count === null ? "" : ` ${String(count)} 个`}成员会话`
+        : `Click to ${expanded ? "collapse" : "expand"} ${count === null ? "member sessions" : groupFoldLabels(false).members(count)}`;
       return name ? `${name} · ${action}` : action;
     },
     drawnRowLabel: (name: string, total: number | null, expanded: boolean): string => {
       const labels = groupFoldLabels(chinese);
-      const action = expanded ? labels.collapse(total) : labels.expand(total);
+      const count = known(total);
+      const action = expanded ? labels.collapse(count) : labels.expand(count);
       return name ? (chinese ? `${name}，${action}` : `${name}, ${action}`) : action;
     },
   };
@@ -969,6 +1092,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const nativeFooters = new Map<string, NativeFooter>();
   /** Collapsed summary lines mounted inside codexhost native-expandable group rows. */
   const nativeSummaries = new Map<string, NativeSummary>();
+  /** Plugin status dots mounted inside codexhost native-expandable group rows' trailing slots. */
+  const nativeStatusDots = new Map<string, NativeStatusDot>();
   /** Seat name badges mounted on 0.48 expanded member rows without native `[data-role-badge]`. */
   const seatBadges = new Map<HTMLElement, SeatBadge>();
   /** Drawn rows whose remembered avatar stack hit an image load error, keyed by `room.key -> sig`. */
@@ -1010,17 +1135,22 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const revealed = new Set<string>();
   /** For each fold, the open member or former seat it was already expanded for. */
   const revealedFor = new Map<string, string>();
+  /** For each Activity view fold, the active former-seat set it was already expanded for. */
+  const activityRevealedFor = new Map<string, string>();
   /** The former-seat drawers expanded by hand in this window, by fold key. */
   const formerExpanded = new Set<string>();
   /** The former-seat drawers expanded only to show the open former seat, for this window. */
   const formerRevealed = new Set<string>();
   /** For each fold, the open former seat its former-seat drawer was already expanded for. */
   const formerRevealedFor = new Map<string, string>();
+  /** For each Activity view fold, the active orphan former-seat set it was already expanded for. */
+  const formerActivityRevealedFor = new Map<string, string>();
   const seatHistory = createGroupSeatHistory(local);
   const groupAvatars = createGroupAvatarStore(local);
   let hasWatchGroups = false;
   let groupsSnapshot: ThreadGroupsSnapshot | null = null;
   let treeSnapshot: ThreadTreeSnapshot | null = null;
+  let activeThreadId: string | null = null;
   let snapshotVersion = 0;
   let seatHistoryVersion = 0;
   const openThread = (threadId: string): void => {
@@ -1194,7 +1324,16 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       // Only a Thread at the top of the list folds; a member below another Thread stays in its tree.
       if (branch.parentElement !== list || branch.querySelector(ROW_SELECTOR) !== row) continue;
       const status = row.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE);
-      members.push({ threadId, branch, row, status: status ?? null, roomId, name });
+      members.push({
+        threadId,
+        branch,
+        ownTopBranch: branch,
+        row,
+        status: status ?? null,
+        roomId,
+        name,
+        drawn: null,
+      });
     }
     return members;
   };
@@ -1262,6 +1401,79 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         lists.add(list);
     }
     return [...lists];
+  };
+
+  /** Activity view lists (`ActivityViewList`) in `scope`, even when none of their rows carry a group prefix. */
+  const activityListsIn = (scope: Element): HTMLElement[] => {
+    const lists: HTMLElement[] = [];
+    for (const tree of scope.querySelectorAll<HTMLElement>('[role="tree"]')) {
+      if (tree.closest(MOUNT_SELECTOR) || tree.closest(BRANCH_SELECTOR)) continue;
+      if (isActivityList(tree)) lists.push(tree);
+    }
+    return lists;
+  };
+
+  /** Finds a live native branch for `threadId` in `scope` outside `excludeList` (preferring top-level rows). */
+  const branchElsewhereInScope = (
+    scope: Element,
+    excludeList: Element,
+    threadId: string,
+  ): HTMLElement | null => {
+    let nestedFallback: HTMLElement | null = null;
+    for (const branch of scope.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)) {
+      if (branch.closest(MOUNT_SELECTOR) || excludeList.contains(branch)) continue;
+      const row = ownRowOfBranch(branch);
+      if (!row || row.getAttribute("role") !== "treeitem") continue;
+      if (threadIdOfRow(row, branch) !== threadId) continue;
+      const isTopLevel =
+        !branch.closest(`[${NATIVE_THREAD_BRANCH_ATTRIBUTE}]`) &&
+        !branch.parentElement?.closest(BRANCH_SELECTOR);
+      if (isTopLevel) return branch;
+      nestedFallback ??= branch;
+    }
+    return nestedFallback;
+  };
+
+  /** Latest merged handoff snapshot (host `watchTree` + external `codexhost:thread-links` via bridge). */
+  const currentMergedHandoffs = (): MergedHandoffSnapshot => {
+    const bridged = options.groupHandoffs?.handoffs();
+    if (bridged && bridged.links.length > 0) return bridged;
+    return treeSnapshot ? mergeHandoffs(treeSnapshot) : EMPTY_MERGED_HANDOFFS;
+  };
+
+  /** Counts non-archived running and waiting descendants below `threadIds` in `watchTree`. */
+  const busyBelowIds = (threadIds: readonly string[]): { pending: number; running: number } => {
+    const counts = { pending: 0, running: 0 };
+    const nodes = treeSnapshot?.nodes as
+      | Readonly<Record<string, { readonly status?: unknown; readonly archived?: unknown }>>
+      | undefined;
+    const parents = treeSnapshot?.parents;
+    if (!nodes || typeof nodes !== "object" || !parents || typeof parents !== "object") return counts;
+    const childrenOf = new Map<string, string[]>();
+    for (const [childId, parentId] of Object.entries(parents)) {
+      if (typeof parentId !== "string" || !parentId) continue;
+      const node = Object.hasOwn(nodes, childId) ? nodes[childId] : undefined;
+      if (!node || node.archived === true) continue;
+      let siblings = childrenOf.get(parentId);
+      if (!siblings) childrenOf.set(parentId, (siblings = []));
+      siblings.push(childId);
+    }
+    const seen = new Set(threadIds);
+    const queue: string[] = [];
+    for (const id of threadIds) {
+      const kids = childrenOf.get(id);
+      if (kids) queue.push(...kids);
+    }
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      const node = Object.hasOwn(nodes, next) ? nodes[next] : undefined;
+      if (node?.status === "waiting") counts.pending += 1;
+      else if (node?.status === "running") counts.running += 1;
+      const kids = childrenOf.get(next);
+      if (kids) queue.push(...kids);
+    }
+    return counts;
   };
 
   /**
@@ -1655,7 +1867,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         members: folding,
         former: [],
         open:
-          folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ??
+          folding.find((member) => member.row?.getAttribute("aria-current") === "page")?.threadId ??
           (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
         openFormer: null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
@@ -1667,17 +1879,430 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     // their group's: the extension places a copied or drawn group row where the first member stands.
     // Their Threads are `session:` rows, which Recent's (`recent:`) are not; Pinned keeps its
     // members, and a tree Web shows through another project (`linked:`) stays as Web shows it.
+    // In Activity view with `watchGroups`, any listed former seat, removed member, earlier handoff
+    // session, or delegated descendant also triggers its group at its first appearance and pulls
+    // the relevant seat's current incumbent into the group row.
     const pinnedMarked = scope.querySelector(PINNED_MARK_SELECTOR) !== null;
-    for (const list of listsOfMembers(scope)) {
+    const candidateLists = new Set<HTMLElement>(listsOfMembers(scope));
+    if (hasWatchGroups && groupsSnapshot !== null) {
+      for (const activityList of activityListsIn(scope)) candidateLists.add(activityList);
+    }
+    const domInfoForActivity =
+      hasWatchGroups && groupsSnapshot !== null ? collectDomThreadInfo(scope) : null;
+    const parsedForActivity: ParsedGroupSeats | null =
+      hasWatchGroups && groupsSnapshot !== null ? parseGroupSeats(groupsSnapshot) : null;
+    const mergedForActivity =
+      hasWatchGroups && groupsSnapshot !== null ? currentMergedHandoffs() : null;
+    const parentsForActivity = (() => {
+      const map = new Map<string, string>();
+      const treeParents = treeSnapshot?.parents;
+      if (treeParents && typeof treeParents === "object") {
+        for (const [child, parent] of Object.entries(treeParents)) {
+          if (child && typeof parent === "string" && parent) map.set(child, parent);
+        }
+      }
+      if (domInfoForActivity) {
+        for (const [child, parent] of domInfoForActivity.parents) {
+          if (!map.has(child)) map.set(child, parent);
+        }
+      }
+      return map;
+    })();
+    const chainsForActivity =
+      mergedForActivity !== null
+        ? handoffChains(mergedForActivity.links, () => true, (id) => parentsForActivity.get(id))
+        : [];
+    const chainByMemberForActivity = new Map<string, string[]>();
+    for (const chain of chainsForActivity) {
+      for (const id of chain) chainByMemberForActivity.set(id, chain);
+    }
+
+    const buildDrawnMember = (
+      threadId: string,
+      roomId: string,
+      merged: MergedHandoffSnapshot,
+    ): Member => {
+      const nodes = treeSnapshot?.nodes as
+        | Readonly<
+            Record<
+              string,
+              {
+                readonly harnessId?: unknown;
+                readonly title?: unknown;
+                readonly status?: unknown;
+                readonly archived?: unknown;
+                readonly updatedAtMs?: unknown;
+              }
+            >
+          >
+        | undefined;
+      const node =
+        nodes && typeof nodes === "object" && Object.hasOwn(nodes, threadId)
+          ? nodes[threadId]
+          : undefined;
+      const extInfo = Object.hasOwn(merged.threads, threadId) ? merged.threads[threadId] : undefined;
+      let seatDisplayName: string | undefined;
+      const entries = groupsSnapshot?.memberships?.[threadId];
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            entry.roomId === roomId &&
+            entry.status !== "removed" &&
+            typeof entry.displayName === "string" &&
+            entry.displayName.trim()
+          ) {
+            seatDisplayName = entry.displayName.trim();
+            break;
+          }
+        }
+      }
+      const info: HandoffThreadInfo = {};
+      const title =
+        (typeof node?.title === "string" && node.title.trim()) ||
+        extInfo?.title?.trim() ||
+        seatDisplayName;
+      if (title) info.title = title;
+      const agent =
+        (typeof node?.harnessId === "string" && node.harnessId.trim()) || extInfo?.agent?.trim();
+      if (agent) info.agent = agent;
+      if (typeof node?.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+        info.updatedAt = node.updatedAtMs;
+      else if (extInfo?.updatedAt !== undefined) info.updatedAt = extInfo.updatedAt;
+      if (node?.archived === true) info.archived = true;
+      const rawStatus =
+        node?.status ??
+        (Object.hasOwn(merged.statuses, threadId) ? merged.statuses[threadId] : undefined);
+      const busy: "running" | "waiting" | null =
+        rawStatus === "running" || rawStatus === "waiting" ? rawStatus : null;
+      const status = busy === "running" ? "ongoing" : busy === "waiting" ? "warning" : null;
+      return {
+        threadId,
+        branch: null,
+        ownTopBranch: null,
+        row: null,
+        status,
+        roomId,
+        name: groupsSnapshot?.groups?.[roomId]?.title?.trim() ?? "",
+        drawn: { info, busy, open: threadId === activeThreadId },
+      };
+    };
+
+    for (const list of candidateLists) {
       const activity = isActivityList(list);
       if (members.has(list) || (!activity && inPinned(list, pinnedMarked))) continue;
+
+      if (activity && parsedForActivity && domInfoForActivity && mergedForActivity) {
+        type ActivityResolution = {
+          roomId: string;
+          memberId: string | null;
+          kind: "member" | "former" | "member-descendant" | "former-descendant";
+          ancestorId?: string;
+          prefixName?: string;
+        };
+        const seenActivityRooms = new Set<string>();
+        const pickRoomRef = <T extends { readonly roomId: string }>(
+          threadId: string,
+          refs: readonly T[],
+        ): T | null => {
+          if (refs.length === 0) return null;
+          const inSeen = refs.find((ref) => seenActivityRooms.has(ref.roomId));
+          if (inSeen) return inSeen;
+          const rem = seatHistory.roomOf(threadId);
+          if (rem) {
+            const matched = refs.find((ref) => ref.roomId === rem);
+            if (matched) return matched;
+          }
+          return refs[0] ?? null;
+        };
+        const directSeatResolution = (
+          threadId: string,
+          row: HTMLElement | null,
+        ): ActivityResolution | null => {
+          if (row) {
+            for (const prefix of row.querySelectorAll(PREFIX_SELECTOR)) {
+              if (prefix.closest(MOUNT_SELECTOR)) continue;
+              const prefixRoom = prefix.getAttribute(ROOM_ATTRIBUTE)?.trim() || null;
+              if (!prefixRoom) continue;
+              const prefixName = prefix.getAttribute("title")?.trim() ?? "";
+              const seats = parsedForActivity.seatsOfIncumbent.get(threadId) ?? [];
+              const seat = seats.find((item) => item.roomId === prefixRoom);
+              return {
+                roomId: prefixRoom,
+                memberId: seat?.memberId ?? null,
+                kind: "member",
+                prefixName,
+              };
+            }
+          }
+          const activeSeats = parsedForActivity.seatsOfIncumbent.get(threadId);
+          if (activeSeats && activeSeats.length > 0) {
+            const chosen = pickRoomRef(threadId, activeSeats);
+            if (chosen) {
+              return { roomId: chosen.roomId, memberId: chosen.memberId, kind: "member" };
+            }
+          }
+          const chain = chainByMemberForActivity.get(threadId);
+          const chainHead = chain?.[0];
+          const plainHeadOwns =
+            chain !== undefined &&
+            chainHead !== undefined &&
+            chainHead !== threadId &&
+            !parsedForActivity.activeMemberThreads.has(chainHead) &&
+            !parsedForActivity.formerRefsByThread.has(chainHead);
+          const formerRefs = parsedForActivity.formerRefsByThread.get(threadId);
+          if (!plainHeadOwns && formerRefs && formerRefs.length > 0) {
+            const chosen = pickRoomRef(threadId, formerRefs);
+            if (chosen) {
+              return { roomId: chosen.roomId, memberId: chosen.memberId, kind: "former" };
+            }
+          }
+          if (chain) {
+            const idx = chain.indexOf(threadId);
+            for (let j = 0; j < idx; j += 1) {
+              const newerId = chain[j];
+              if (!newerId) continue;
+              const newerActive = parsedForActivity.seatsOfIncumbent.get(newerId);
+              if (newerActive && newerActive.length > 0) {
+                const chosen = pickRoomRef(newerId, newerActive);
+                if (chosen) {
+                  return { roomId: chosen.roomId, memberId: chosen.memberId, kind: "former" };
+                }
+              }
+              const newerFormer = parsedForActivity.formerRefsByThread.get(newerId);
+              if (newerFormer && newerFormer.length > 0) {
+                const chosen = pickRoomRef(newerId, newerFormer);
+                if (chosen) {
+                  return { roomId: chosen.roomId, memberId: chosen.memberId, kind: "former" };
+                }
+              }
+            }
+          }
+          return null;
+        };
+        const resolveActivityThread = (
+          threadId: string,
+          row: HTMLElement,
+        ): ActivityResolution | null => {
+          const direct = directSeatResolution(threadId, row);
+          if (direct) return direct;
+          const visited = new Set<string>([threadId]);
+          let cursor = parentsForActivity.get(threadId);
+          while (cursor !== undefined && !visited.has(cursor) && visited.size <= MAX_ANCESTRY) {
+            visited.add(cursor);
+            const anc = directSeatResolution(cursor, null);
+            if (anc) {
+              return {
+                roomId: anc.roomId,
+                memberId: anc.memberId,
+                kind: anc.kind === "member" ? "member-descendant" : "former-descendant",
+                ancestorId: cursor,
+              };
+            }
+            cursor = parentsForActivity.get(cursor);
+          }
+          return null;
+        };
+
+        interface ActivityRoomBucket {
+          hostBranch: HTMLElement;
+          prefixName: string;
+          entries: Array<{
+            branch: HTMLElement;
+            row: HTMLElement;
+            threadId: string;
+            resolution: ActivityResolution;
+          }>;
+        }
+        const byActivityRoom = new Map<string, ActivityRoomBucket>();
+        const seenThreadsInActivity = new Set<string>();
+        for (const child of list.children) {
+          if (!(child instanceof view.HTMLElement) || !child.hasAttribute("data-thread-branch"))
+            continue;
+          if (child.closest(MOUNT_SELECTOR)) continue;
+          const row = ownRowOfBranch(child);
+          if (!row || row.getAttribute("role") !== "treeitem") continue;
+          if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(FOLDER_ROW_KEY)) continue;
+          const threadId = threadIdOfRow(row, child);
+          if (!threadId || seenThreadsInActivity.has(threadId)) continue;
+          seenThreadsInActivity.add(threadId);
+          const resolution = resolveActivityThread(threadId, row);
+          if (!resolution) continue;
+          seenActivityRooms.add(resolution.roomId);
+          let bucket = byActivityRoom.get(resolution.roomId);
+          if (!bucket) {
+            bucket = {
+              hostBranch: child,
+              prefixName: resolution.prefixName ?? "",
+              entries: [],
+            };
+            byActivityRoom.set(resolution.roomId, bucket);
+          } else if (!bucket.prefixName && resolution.prefixName) {
+            bucket.prefixName = resolution.prefixName;
+          }
+          bucket.entries.push({ branch: child, row, threadId, resolution });
+        }
+
+        for (const [roomId, bucket] of byActivityRoom) {
+          const rows = rowsOfRoom.get(roomId) ?? [];
+          if (
+            rows.some((row) => row.parentElement?.closest('[role="group"], [role="tree"]') === list)
+          )
+            continue;
+          const source = sourceOf(rows) ?? null;
+          const name =
+            (source ? groupName(source) : null) ||
+            bucket.prefixName ||
+            groupsSnapshot?.groups?.[roomId]?.title?.trim() ||
+            "";
+          if (!source && !name) continue;
+          const key = seatKey(list, roomId);
+          const nativeMemberById = new Map<string, { branch: HTMLElement; row: HTMLElement }>();
+          for (const item of bucket.entries) {
+            if (item.resolution.kind === "member") {
+              nativeMemberById.set(item.threadId, { branch: item.branch, row: item.row });
+            }
+          }
+          const roomMembers: Member[] = [];
+          const memberById = new Map<string, Member>();
+          const activeFormerIds: string[] = [];
+          const activeOrphanIds: string[] = [];
+          const adoptedBranches: HTMLElement[] = [];
+          const adoptedByAncestor = new Map<string, HTMLElement[]>();
+          const ensureMember = (incId: string): Member => {
+            const existing = memberById.get(incId);
+            if (existing) return existing;
+            const inList = nativeMemberById.get(incId);
+            let created: Member;
+            if (inList) {
+              const status =
+                inList.row.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE) ??
+                null;
+              created = {
+                threadId: incId,
+                branch: inList.branch,
+                ownTopBranch: inList.branch,
+                row: inList.row,
+                status,
+                roomId,
+                name,
+                drawn: null,
+              };
+            } else {
+              const elsewhere = branchElsewhereInScope(scope, list, incId);
+              if (elsewhere) {
+                const elseRow = ownRowOfBranch(elsewhere);
+                const status =
+                  elseRow?.querySelector(`[${STATUS_ATTRIBUTE}]`)?.getAttribute(STATUS_ATTRIBUTE) ??
+                  null;
+                created = {
+                  threadId: incId,
+                  branch: elsewhere,
+                  ownTopBranch: null,
+                  row: elseRow,
+                  status,
+                  roomId,
+                  name,
+                  drawn: null,
+                };
+              } else {
+                created = buildDrawnMember(incId, roomId, mergedForActivity);
+              }
+            }
+            memberById.set(incId, created);
+            roomMembers.push(created);
+            hosted.push({ list, key, roomId, threadId: incId, kind: "member" });
+            return created;
+          };
+
+          for (const item of bucket.entries) {
+            const { resolution, threadId, branch } = item;
+            if (resolution.kind === "member") {
+              ensureMember(threadId);
+            } else if (resolution.kind === "former" || resolution.kind === "former-descendant") {
+              const incumbents =
+                resolution.memberId !== null
+                  ? (parsedForActivity.incumbentsBySeat.get(
+                      seatKeyOf(roomId, resolution.memberId),
+                    ) ?? [])
+                  : [];
+              const incumbent =
+                incumbents.find((id) => nativeMemberById.has(id)) ?? incumbents[0] ?? null;
+              if (incumbent) {
+                activeFormerIds.push(threadId);
+                ensureMember(incumbent);
+              } else {
+                activeFormerIds.push(threadId);
+                activeOrphanIds.push(threadId);
+              }
+              if (resolution.kind === "former-descendant" && resolution.ancestorId) {
+                adoptedBranches.push(branch);
+                let adopted = adoptedByAncestor.get(resolution.ancestorId);
+                if (!adopted) adoptedByAncestor.set(resolution.ancestorId, (adopted = []));
+                adopted.push(branch);
+              }
+            } else if (resolution.kind === "member-descendant" && resolution.ancestorId) {
+              const member = ensureMember(resolution.ancestorId);
+              if (member.ownTopBranch === null) {
+                adoptedBranches.push(branch);
+                (member.adoptedChildren ??= []).push(branch);
+              }
+            }
+          }
+
+          if (roomMembers.length === 0 && activeOrphanIds.length === 0) continue;
+          const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
+          const derivedCounts = deriveNativeGroupCounts(
+            roomId,
+            domInfoForActivity.statuses,
+            domInfoForActivity.parents,
+          );
+          const running =
+            derivedCounts !== null
+              ? derivedCounts.running
+              : roomMembers.filter((member) => member.status === "ongoing").length;
+          const waiting =
+            derivedCounts !== null
+              ? derivedCounts.waiting
+              : roomMembers.filter((member) => member.status === "warning").length;
+          const openMember =
+            roomMembers.find(
+              (member) =>
+                member.row?.getAttribute("aria-current") === "page" || member.drawn?.open === true,
+            )?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null);
+          rooms.push({
+            key,
+            roomId,
+            name,
+            list,
+            own: null,
+            seat: { source, host: bucket.hostBranch },
+            members: roomMembers,
+            former: [],
+            open: openMember,
+            openFormer: null,
+            activityActiveFormerKey:
+              activeFormerIds.length > 0 ? [...new Set(activeFormerIds)].sort().join(",") : null,
+            activityActiveOrphanKey:
+              activeOrphanIds.length > 0 ? [...new Set(activeOrphanIds)].sort().join(",") : null,
+            adoptedBranches,
+            adoptedByAncestor,
+            total: roomMembers.length,
+            running,
+            waiting,
+          });
+        }
+        continue;
+      }
+
       const listed = membersOf(list);
       if (!listed) continue;
       const byRoom = new Map<string, Member[]>();
       for (const member of listed) {
         // Placed by the id on its prefix, as an older codexhost's prefix names its group only.
         if (member.roomId === null) continue;
-        if (!member.row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(FOLDER_ROW_KEY)) continue;
+        if (!member.row?.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(FOLDER_ROW_KEY)) continue;
         let own = byRoom.get(member.roomId);
         if (!own) byRoom.set(member.roomId, (own = []));
         own.push(member);
@@ -1698,7 +2323,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         // A member a handoff group holds stays with its handoff.
         const folding = own.filter((member) => !claimed.has(member.threadId));
         const [first] = folding;
-        if (!first) continue;
+        if (!first || !first.branch) continue;
         const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
         rooms.push({
           key,
@@ -1710,7 +2335,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           members: folding,
           former: [],
           open:
-            folding.find((member) => member.row.getAttribute("aria-current") === "page")
+            folding.find((member) => member.row?.getAttribute("aria-current") === "page")
               ?.threadId ??
             (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
           openFormer: null,
@@ -1796,32 +2421,98 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     // Web indents a list's rows, and the guides of their trees, by this property; a copy one level
     // in extends it. Without it, the copy is set in by its own padding instead.
     const indent = indentOf(room.list);
+    const chinese = chineseLocale();
     const wrappers = new Map<string, HTMLElement>();
     fold.natives = new Map();
+    fold.adoptedNatives = new Map();
     for (const member of room.members) {
-      mirrored.add(member.branch);
-      fold.natives.set(member.threadId, member.branch);
       let wrapper = fold.wrappers.get(member.threadId);
       if (!wrapper) {
         wrapper = root.createElement("div");
         wrapper.className = "cxh-group-member";
         wrapper.dataset.thread = member.threadId;
       }
-      const signature = `${mirrors.signature(member.branch)}:${indent ?? "pad"}`;
-      if (wrapper.dataset.signature !== signature) {
-        const copy = mirrorOf(member.branch);
-        const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
-        for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
-          prefix.removeAttribute(PREFIX_ATTRIBUTE);
-          prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE, "");
+      if (member.branch) {
+        mirrored.add(member.branch);
+        fold.natives.set(member.threadId, member.branch);
+        const signature = `mirror:${mirrors.signature(member.branch)}:${indent ?? "pad"}`;
+        if (wrapper.dataset.signature !== signature) {
+          const copy = mirrorOf(member.branch);
+          const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+          for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
+            prefix.removeAttribute(PREFIX_ATTRIBUTE);
+            prefix.setAttribute(MIRROR_PREFIX_ATTRIBUTE, "");
+          }
+          if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+          setAttribute(wrapper, "data-indent", indent ? null : "pad");
+          // Keep any handoff container appended after the member's copy intact when rebuilding it.
+          const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+          if (previous) previous.replaceWith(copy);
+          else wrapper.prepend(copy);
+          wrapper.dataset.signature = signature;
         }
-        if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
-        setAttribute(wrapper, "data-indent", indent ? null : "pad");
-        // Keep any handoff container appended after the member's copy intact when rebuilding it.
-        const previous = wrapper.querySelector(":scope > [data-thread-branch]");
-        if (previous) previous.replaceWith(copy);
-        else wrapper.prepend(copy);
-        wrapper.dataset.signature = signature;
+      } else if (member.drawn) {
+        const drawnInfo = member.drawn;
+        const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
+          Math.floor(now() / 60_000),
+        )}:${indent ?? "pad"}`;
+        if (wrapper.dataset.signature !== signature) {
+          const copy = drawThreadBranch(
+            root,
+            api,
+            now(),
+            chinese,
+            member.threadId,
+            drawnInfo.info,
+          );
+          if (copy) {
+            if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+            setAttribute(wrapper, "data-indent", indent ? null : "pad");
+            const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+            if (previous) previous.replaceWith(copy);
+            else wrapper.prepend(copy);
+          }
+          wrapper.dataset.signature = signature;
+        }
+        const drawnRow = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        if (drawnRow) {
+          setAttribute(drawnRow, "aria-selected", String(drawnInfo.open));
+          setAttribute(drawnRow, "aria-current", drawnInfo.open ? "page" : null);
+          setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, drawnInfo.busy ?? null);
+        }
+      }
+      const adopted = member.adoptedChildren ?? [];
+      let adoptedBox = wrapper.querySelector<HTMLElement>(`:scope > .${ADOPTED_CHILDREN_CLASS}`);
+      if (adopted.length > 0) {
+        if (!adoptedBox) {
+          adoptedBox = root.createElement("div");
+          adoptedBox.className = ADOPTED_CHILDREN_CLASS;
+          adoptedBox.setAttribute("role", "group");
+          const branchCopy = wrapper.querySelector(":scope > [data-thread-branch]");
+          if (branchCopy) branchCopy.after(adoptedBox);
+          else wrapper.prepend(adoptedBox);
+        }
+        const adoptedSig = adopted.map((branch) => mirrors.signature(branch)).join("|");
+        if (adoptedBox.dataset.signature !== adoptedSig) {
+          const items = adopted.map((branch) => {
+            const item = root.createElement("div");
+            item.className = ADOPTED_CHILD_CLASS;
+            const copy = mirrorOf(branch);
+            alignBranchThreadIndent(copy, "0px");
+            item.append(copy);
+            return item;
+          });
+          adoptedBox.replaceChildren(...items);
+          adoptedBox.dataset.signature = adoptedSig;
+        }
+        const renderedItems = [...adoptedBox.children];
+        adopted.forEach((branch, index) => {
+          mirrored.add(branch);
+          const item = renderedItems[index];
+          if (item instanceof view.HTMLElement) fold.adoptedNatives.set(item, branch);
+        });
+      } else if (adoptedBox) {
+        adoptedBox.remove();
       }
       wrappers.set(member.threadId, wrapper);
     }
@@ -1861,12 +2552,15 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     setAttribute(section, "data-expanded", String(formerShown));
     const line = section.firstElementChild as HTMLElement;
     const button = line.firstElementChild as HTMLButtonElement;
-    const chinese = chineseLocale();
+    const countableFormerIds = room.former
+      .filter((item) => item.drawn?.placeholder !== true)
+      .map((item) => item.threadId);
     const counts: FormerSeatCounts & { expanded: boolean } = {
       count: room.former.length,
       running: room.former.filter((item) => item.status === "ongoing").length,
       pending: room.former.filter((item) => item.status === "warning").length,
       unread: room.former.filter((item) => item.status === "done").length,
+      children: busyBelowIds(countableFormerIds),
       expanded: formerShown,
     };
     const lineSignature = JSON.stringify([chinese, room.name, counts]);
@@ -1874,13 +2568,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       button.setAttribute("aria-expanded", String(formerShown));
       button.setAttribute("aria-label", formerSeatLabel(room.name, counts, chinese));
       button.replaceChildren(
-        ...formerSeatParts(counts, chinese).map((part, index): Node => {
-          const text = `${index > 0 ? " · " : ""}${part.text}`;
-          if (!part.activity) return root.createTextNode(text);
+        ...formerSeatParts(counts, chinese).flatMap((part, index): Node[] => {
+          const before = `${index > 0 ? HANDED_OFF_SEPARATOR : ""}${part.lead ?? ""}`;
+          if (!part.activity) return [root.createTextNode(`${before}${part.text}`)];
           const span = root.createElement("span");
           span.setAttribute("data-cxh-activity", part.activity);
-          span.textContent = text;
-          return span;
+          span.textContent = part.lead ? part.text : `${before}${part.text}`;
+          return part.lead ? [root.createTextNode(before), span] : [span];
         }),
       );
       line.dataset.signature = lineSignature;
@@ -1952,6 +2646,44 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
             setAttribute(drawnRow, DRAWN_STATE_ATTRIBUTE, isPlaceholder ? null : (drawnInfo.busy ?? null));
           }
         }
+        const formerAdopted =
+          former.branch === null && former.drawn?.placeholder !== true
+            ? (room.adoptedByAncestor?.get(former.threadId) ?? [])
+            : [];
+        let formerAdoptedBox = wrapper.querySelector<HTMLElement>(
+          `:scope > .${ADOPTED_CHILDREN_CLASS}`,
+        );
+        if (formerAdopted.length > 0) {
+          if (!formerAdoptedBox) {
+            formerAdoptedBox = root.createElement("div");
+            formerAdoptedBox.className = ADOPTED_CHILDREN_CLASS;
+            formerAdoptedBox.setAttribute("role", "group");
+            const branchCopy = wrapper.querySelector(":scope > [data-thread-branch]");
+            if (branchCopy) branchCopy.after(formerAdoptedBox);
+            else wrapper.prepend(formerAdoptedBox);
+          }
+          const adoptedSig = formerAdopted.map((branch) => mirrors.signature(branch)).join("|");
+          if (formerAdoptedBox.dataset.signature !== adoptedSig) {
+            const items = formerAdopted.map((branch) => {
+              const item = root.createElement("div");
+              item.className = ADOPTED_CHILD_CLASS;
+              const copy = mirrorOf(branch);
+              alignBranchThreadIndent(copy, "0px");
+              item.append(copy);
+              return item;
+            });
+            formerAdoptedBox.replaceChildren(...items);
+            formerAdoptedBox.dataset.signature = adoptedSig;
+          }
+          const renderedItems = [...formerAdoptedBox.children];
+          formerAdopted.forEach((branch, index) => {
+            mirrored.add(branch);
+            const item = renderedItems[index];
+            if (item instanceof view.HTMLElement) fold.adoptedNatives.set(item, branch);
+          });
+        } else if (formerAdoptedBox) {
+          formerAdoptedBox.remove();
+        }
         nextFormerWrappers.set(former.threadId, wrapper);
       }
     }
@@ -1979,11 +2711,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const renderSummary = (fold: Fold, room: Room, style: CollapseStyle): void => {
     fold.wrappers.clear();
     fold.natives.clear();
+    fold.adoptedNatives.clear();
     fold.formerWrappers.clear();
     fold.formerNatives.clear();
     fold.formerSection = null;
     if (fold.mount.container.childElementCount > 0) fold.mount.container.replaceChildren();
-    if (style !== "summary") {
+    if (style !== "summary" || (room.total === 0 && room.running === 0 && room.waiting === 0)) {
       disposeSummary(fold);
       return;
     }
@@ -2016,7 +2749,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       summary.setAttribute("aria-expanded", "false");
     }
     if (summary.dataset.signature !== signature) {
-      const parts: Node[] = [root.createTextNode(labels.members(room.total))];
+      const parts: Node[] = [];
+      if (room.total !== 0) parts.push(root.createTextNode(labels.members(room.total)));
       for (const [state, count, label] of [
         ["running", room.running, labels.running],
         ["waiting", room.waiting, labels.waiting],
@@ -2024,7 +2758,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         if (count === 0) continue;
         const span = root.createElement("span");
         span.setAttribute("data-cxh-activity", state);
-        span.textContent = ` · ${label(count)}`;
+        span.textContent = parts.length > 0 ? ` · ${label(count)}` : label(count);
         parts.push(span);
       }
       summary.replaceChildren(...parts);
@@ -2069,7 +2803,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const slot = fold.arrowMount.container;
     set(slot, "--cxh-chevron-x", px(avatarBox.x - layoutOffset(fold.avatars).x));
     set(slot, "--cxh-chevron-w", px(avatar.offsetWidth));
-    if (fold.wrappers.size === 0) return;
+    if (fold.wrappers.size === 0 && !fold.formerSection) return;
     const visible = (element: HTMLElement): boolean =>
       element.offsetWidth > 0 &&
       element.offsetHeight > 0 &&
@@ -2260,8 +2994,18 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     // Web's row handlers (presses, drags) never see a press meant for the extension's elements.
     for (const type of ["pointerdown", "mousedown", "dblclick", "dragstart"])
       container.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    const adoptedAt = (target: EventTarget | null) => {
+      if (closestElement(target, ".cxh-handoff")) return null;
+      const item = closestElement(target, `.${ADOPTED_CHILD_CLASS}`);
+      const copy = item?.firstElementChild ?? null;
+      const native = item ? (fold.adoptedNatives.get(item) ?? null) : null;
+      return item && copy && native && container.contains(item) && copy.contains(target as Node)
+        ? { wrapper: item, copy, native }
+        : null;
+    };
     const memberAt = (target: EventTarget | null) => {
       if (closestElement(target, ".cxh-handoff")) return null;
+      if (closestElement(target, `.${ADOPTED_CHILD_CLASS}`)) return null;
       const wrapper = closestElement(target, ".cxh-group-member, .cxh-group-former-row");
       const copy = wrapper?.firstElementChild ?? null;
       const threadId = wrapper?.dataset.thread ?? "";
@@ -2274,7 +3018,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       return wrapper &&
         copy &&
         threadId &&
-        (native !== null || isFormer) &&
         container.contains(wrapper) &&
         copy.contains(target as Node)
         ? { wrapper, copy, native, threadId }
@@ -2292,6 +3035,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           event.preventDefault();
           event.stopPropagation();
           toggleFormer(fold.key, formerButton);
+          return;
+        }
+        const adopted = adoptedAt(event.target);
+        if (adopted) {
+          event.preventDefault();
+          event.stopPropagation();
+          forwardPress(
+            view,
+            adopted.wrapper,
+            adopted.copy,
+            adopted.native,
+            event.target as Element,
+          );
           return;
         }
         const member = memberAt(event.target);
@@ -2334,6 +3090,20 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     container.addEventListener(
       "contextmenu",
       (event) => {
+        const adopted = adoptedAt(event.target);
+        if (adopted) {
+          event.preventDefault();
+          event.stopPropagation();
+          forwardMenu(
+            view,
+            adopted.copy,
+            adopted.native,
+            event.target as Element,
+            event.clientX,
+            event.clientY,
+          );
+          return;
+        }
         const member = memberAt(event.target);
         if (!member) return;
         event.preventDefault();
@@ -2368,6 +3138,160 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     nativeSummaries.delete(entry.key);
     entry.abort.abort();
     entry.mount.dispose();
+  };
+
+  const disposeNativeStatusDot = (entry: NativeStatusDot): void => {
+    nativeStatusDots.delete(entry.key);
+    entry.mount.dispose();
+  };
+
+  /** Returns `"warning"` or `"ongoing"` when codexhost's own status dot is already active on `row`. */
+  const nativeActiveStatusOf = (row: HTMLElement): "warning" | "ongoing" | null => {
+    for (const node of row.querySelectorAll("[data-group-status]")) {
+      if (node.closest(MOUNT_SELECTOR)) continue;
+      const state = node.getAttribute("data-group-status");
+      if (state === "warning" || state === "ongoing") return state;
+    }
+    return null;
+  };
+
+  /** Finds the trailing slot container that holds codexhost's resting meta cluster and menu button. */
+  const trailingSlotOf = (row: HTMLElement, layout: NativeGroupLayout): HTMLElement | null => {
+    if (layout === "unknown") return null;
+    const expandButton = nativeExpandButtonOf(row);
+    if (!expandButton) return null;
+    if (
+      expandButton.parentElement &&
+      expandButton.parentElement !== row &&
+      row.contains(expandButton.parentElement)
+    ) {
+      for (
+        let next = expandButton.nextElementSibling;
+        next;
+        next = next.nextElementSibling
+      ) {
+        if (next instanceof view.HTMLElement && !next.matches(MOUNT_SELECTOR)) return next;
+      }
+      return null;
+    }
+    if (expandButton.parentElement === row) {
+      const title = row.querySelector(":scope > span[title]");
+      for (let sibling = title?.nextElementSibling ?? null; sibling; sibling = sibling.nextElementSibling) {
+        if (!(sibling instanceof view.HTMLElement) || sibling.matches(MOUNT_SELECTOR)) continue;
+        const hasMenu = [...sibling.querySelectorAll("button")].some(
+          (btn) => !btn.closest(MOUNT_SELECTOR) && !btn.hasAttribute("data-group-expand"),
+        );
+        if (hasMenu) return sibling;
+      }
+    }
+    return null;
+  };
+
+  /** Pins an SVG spinner animation to document time zero, matching codexhost's `StateDot`. */
+  const pinSpinner = (svg: SVGSVGElement): void => {
+    const animated = svg as { getAnimations?: SVGSVGElement["getAnimations"] };
+    try {
+      for (const animation of animated.getAnimations?.({ subtree: true }) ?? []) {
+        animation.startTime = 0;
+      }
+    } catch {
+      // Ignore Web Animations timeline errors in jsdom or suspended views.
+    }
+  };
+
+  /** Mounts or updates the plugin's StateDot indicator inside a native group row's trailing slot. */
+  const renderNativeStatusDot = (
+    nativeGroup: NativeGroupView,
+    state: "warning" | "ongoing",
+    count: number,
+  ): NativeStatusDot | null => {
+    const slot = trailingSlotOf(nativeGroup.groupRow, nativeGroup.layout);
+    if (!slot) return null;
+    let entry = nativeStatusDots.get(nativeGroup.rowKey);
+    if (
+      entry &&
+      (entry.row !== nativeGroup.groupRow ||
+        entry.slot !== slot ||
+        entry.layout !== nativeGroup.layout ||
+        !entry.mount.container.isConnected ||
+        entry.mount.container.parentElement !== slot)
+    ) {
+      disposeNativeStatusDot(entry);
+      entry = undefined;
+    }
+    if (!entry) {
+      const mount = api.dom.mount(slot, "append");
+      if (!mount) return null;
+      mount.container.classList.add(STATUS_MOUNT_CLASS);
+      mount.container.setAttribute(STATUS_MOUNT_ATTRIBUTE, "");
+      mount.container.setAttribute(NATIVE_LAYOUT_ATTRIBUTE, nativeGroup.layout);
+      entry = {
+        key: nativeGroup.rowKey,
+        row: nativeGroup.groupRow,
+        slot,
+        layout: nativeGroup.layout,
+        mount,
+      };
+      nativeStatusDots.set(nativeGroup.rowKey, entry);
+    }
+    const container = entry.mount.container;
+    const chinese = chineseLocale();
+    const label = groupStatusDotLabel(state, count, chinese);
+    const signature = `${state}:${label}`;
+    if (container.dataset.signature !== signature) {
+      let cluster = container.querySelector<HTMLElement>(`:scope > .${STATUS_CLASS}`);
+      const stateChanged = !cluster || cluster.getAttribute(STATUS_DOT_ATTRIBUTE) !== state;
+      if (!cluster) {
+        cluster = root.createElement("span");
+        cluster.className = STATUS_CLASS;
+      }
+      cluster.setAttribute(STATUS_DOT_ATTRIBUTE, state);
+      cluster.setAttribute("title", label);
+      cluster.setAttribute("aria-label", label);
+      if (stateChanged) {
+        if (state === "ongoing") {
+          const svg = root.createElementNS(SVG_NS, "svg");
+          svg.setAttribute("class", "cxh-state-spinner");
+          svg.setAttribute("data-state", "ongoing");
+          svg.setAttribute("width", "16");
+          svg.setAttribute("height", "16");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("aria-hidden", "true");
+          const track = root.createElementNS(SVG_NS, "circle");
+          track.setAttribute("class", "cxh-state-spinner-track");
+          track.setAttribute("cx", "12");
+          track.setAttribute("cy", "12");
+          track.setAttribute("r", "9.5");
+          const arc = root.createElementNS(SVG_NS, "circle");
+          arc.setAttribute("class", "cxh-state-spinner-arc");
+          arc.setAttribute("cx", "12");
+          arc.setAttribute("cy", "12");
+          arc.setAttribute("r", "9.5");
+          svg.append(track, arc);
+          cluster.replaceChildren(svg);
+          if (container.firstElementChild !== cluster || container.childElementCount !== 1) {
+            container.replaceChildren(cluster);
+          }
+          pinSpinner(svg);
+        } else {
+          const dot = root.createElement("span");
+          dot.className = "cxh-state-dot";
+          dot.setAttribute("data-state", "warning");
+          dot.style.width = "10px";
+          dot.style.height = "10px";
+          dot.setAttribute("aria-hidden", "true");
+          cluster.replaceChildren(dot);
+          if (container.firstElementChild !== cluster || container.childElementCount !== 1) {
+            container.replaceChildren(cluster);
+          }
+        }
+      } else if (container.firstElementChild !== cluster || container.childElementCount !== 1) {
+        container.replaceChildren(cluster);
+      }
+      container.dataset.signature = signature;
+    }
+    if (slot.lastElementChild !== container) slot.append(container);
+    return entry;
   };
 
   /** Presses and Enter/Space on a native group row's summary toggle `[data-group-expand]` without opening the group. */
@@ -2469,11 +3393,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   };
 
   /**
-   * Derives `(total, running, waiting)` for a collapsed native group row following codexhost's
-   * `deriveRoomActivity()` (`GroupSidebarRow.tsx` / `derive.ts` / `subsessions.ts`):
-   * - `total`: non-removed seats (`status !== "removed"`) in `watchGroups` (`activeCount`).
-   * - `running` / `waiting`: active (non-muted) seats + recursive delegated descendants of any
-   *   non-removed seat (excluding threads that are themselves seats of the room).
+   * Derives `(total, running, waiting)` for a group from `watchGroups`, `watchTree`, merged handoff
+   * chains, and live DOM statuses:
+   * - `total`: non-removed current seats (`status !== "removed"`) in `watchGroups` (`activeCount`).
+   * - `running` / `waiting`: deduplicated once per Thread across current seats (`active`, while
+   *   muted seats' own status stays excluded as in codexhost), former seats (`formerMemberships`
+   *   and `removed` memberships), earlier Threads on any of their handoff chains, and recursive
+   *   delegated descendants (`watchTree.parents` + DOM parent hints) at any depth.
    */
   const deriveNativeGroupCounts = (
     roomId: string,
@@ -2481,9 +3407,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     domParents: ReadonlyMap<string, string>,
   ): { total: number; running: number; waiting: number } | null => {
     const memberships = groupsSnapshot?.memberships;
-    if (!memberships || typeof memberships !== "object") return null;
-    const activeSeatThreads: string[] = [];
-    const seatThreadIds = new Set<string>();
+    if (!groupsSnapshot || !memberships || typeof memberships !== "object") return null;
+    const parsed = parseGroupSeats(groupsSnapshot);
+    const activeIncumbents = new Set<string>();
+    const incumbentThreads = new Set<string>();
     const seenMemberIds = new Set<string>();
     let activeCount = 0;
     for (const [threadId, entries] of Object.entries(memberships)) {
@@ -2497,11 +3424,91 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           seenMemberIds.add(memberId);
         }
         activeCount += 1;
-        seatThreadIds.add(threadId);
-        if (entry.status === "active") activeSeatThreads.push(threadId);
+        incumbentThreads.add(threadId);
+        if (entry.status === "active") activeIncumbents.add(threadId);
       }
     }
-    if (activeCount === 0) return null;
+
+    const belongsToOtherRoom = (threadId: string): boolean =>
+      parsed.activeMemberThreads.has(threadId) && !incumbentThreads.has(threadId);
+
+    const formerThreads = new Set<string>();
+    const formerMemberships = groupsSnapshot.formerMemberships;
+    if (formerMemberships && typeof formerMemberships === "object") {
+      for (const [threadId, entries] of Object.entries(formerMemberships)) {
+        if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
+        if (entries.some((entry) => entry && typeof entry === "object" && entry.roomId === roomId)) {
+          formerThreads.add(threadId);
+        }
+      }
+    }
+    for (const [threadId, entries] of Object.entries(memberships)) {
+      if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
+      if (
+        entries.some(
+          (entry) =>
+            entry &&
+            typeof entry === "object" &&
+            entry.roomId === roomId &&
+            entry.status === "removed",
+        )
+      ) {
+        formerThreads.add(threadId);
+      }
+    }
+
+    if (activeCount === 0 && formerThreads.size === 0) return null;
+
+    const parents = new Map<string, string>();
+    const treeParents = treeSnapshot?.parents;
+    if (treeParents && typeof treeParents === "object") {
+      for (const [child, parent] of Object.entries(treeParents)) {
+        if (child && typeof parent === "string" && parent) parents.set(child, parent);
+      }
+    }
+    for (const [child, parent] of domParents) {
+      if (!parents.has(child)) parents.set(child, parent);
+    }
+
+    const seatAndChainThreads = new Set<string>([...incumbentThreads, ...formerThreads]);
+    const mergedHandoffs = currentMergedHandoffs();
+    if (mergedHandoffs.links.length > 0) {
+      const chains = handoffChains(mergedHandoffs.links, () => true, (id) => parents.get(id));
+      for (const chain of chains) {
+        let earliestSeedIndex = -1;
+        for (let i = 0; i < chain.length; i += 1) {
+          const id = chain[i];
+          if (id !== undefined && seatAndChainThreads.has(id)) {
+            earliestSeedIndex = i;
+            break;
+          }
+        }
+        if (earliestSeedIndex < 0) continue;
+        for (let j = earliestSeedIndex + 1; j < chain.length; j += 1) {
+          const earlier = chain[j];
+          if (earlier !== undefined && !belongsToOtherRoom(earlier)) {
+            seatAndChainThreads.add(earlier);
+          }
+        }
+      }
+    }
+
+    const allOwnedThreads = new Set<string>(seatAndChainThreads);
+    for (const candidateId of parents.keys()) {
+      if (allOwnedThreads.has(candidateId) || belongsToOtherRoom(candidateId)) continue;
+      const visited = new Set<string>([candidateId]);
+      let cursor = parents.get(candidateId);
+      let ownedByRoom = false;
+      while (cursor !== undefined && !visited.has(cursor)) {
+        visited.add(cursor);
+        if (seatAndChainThreads.has(cursor)) {
+          ownedByRoom = true;
+          break;
+        }
+        cursor = parents.get(cursor);
+      }
+      if (ownedByRoom) allOwnedThreads.add(candidateId);
+    }
 
     const nodes = treeSnapshot?.nodes as
       | Readonly<Record<string, { readonly status?: unknown; readonly archived?: unknown }>>
@@ -2515,43 +3522,20 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       if (!isArchived && domStatuses.has(threadId)) return domStatuses.get(threadId)!;
       if (node?.status === "waiting") return "waiting";
       if (node?.status === "running") return "running";
+      if (!node && Object.hasOwn(mergedHandoffs.statuses, threadId)) {
+        const extStatus = mergedHandoffs.statuses[threadId];
+        if (extStatus === "waiting") return "waiting";
+        if (extStatus === "running") return "running";
+      }
       return "idle";
     };
 
     let running = 0;
     let waiting = 0;
-    for (const threadId of activeSeatThreads) {
+    for (const threadId of allOwnedThreads) {
+      // Muted current incumbents stay muted themselves, while their chains and descendants still count.
+      if (incumbentThreads.has(threadId) && !activeIncumbents.has(threadId)) continue;
       const state = activityOf(threadId);
-      if (state === "waiting") waiting += 1;
-      else if (state === "running") running += 1;
-    }
-
-    const parents = new Map<string, string>();
-    const treeParents = treeSnapshot?.parents;
-    if (treeParents && typeof treeParents === "object") {
-      for (const [child, parent] of Object.entries(treeParents)) {
-        if (child && typeof parent === "string" && parent) parents.set(child, parent);
-      }
-    }
-    for (const [child, parent] of domParents) {
-      if (!parents.has(child)) parents.set(child, parent);
-    }
-
-    for (const candidateId of parents.keys()) {
-      if (seatThreadIds.has(candidateId)) continue;
-      const visited = new Set<string>([candidateId]);
-      let cursor = parents.get(candidateId);
-      let ownedByRoom = false;
-      while (cursor !== undefined && !visited.has(cursor)) {
-        visited.add(cursor);
-        if (seatThreadIds.has(cursor)) {
-          ownedByRoom = true;
-          break;
-        }
-        cursor = parents.get(cursor);
-      }
-      if (!ownedByRoom) continue;
-      const state = activityOf(candidateId);
       if (state === "waiting") waiting += 1;
       else if (state === "running") running += 1;
     }
@@ -2740,11 +3724,15 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const line = section.firstElementChild as HTMLElement;
     const button = line.firstElementChild as HTMLButtonElement;
     const chinese = chineseLocale();
+    const countableOrphanIds = orphans
+      .filter((item) => item.drawn?.placeholder !== true)
+      .map((item) => item.threadId);
     const counts: FormerSeatCounts & { expanded: boolean } = {
       count: orphans.length,
       running: orphans.filter((item) => item.status === "ongoing").length,
       pending: orphans.filter((item) => item.status === "warning").length,
       unread: orphans.filter((item) => item.status === "done").length,
+      children: busyBelowIds(countableOrphanIds),
       expanded: formerShown,
     };
     const lineSignature = JSON.stringify([chinese, nativeGroup.name, counts]);
@@ -2752,13 +3740,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       button.setAttribute("aria-expanded", String(formerShown));
       button.setAttribute("aria-label", formerSeatLabel(nativeGroup.name, counts, chinese));
       button.replaceChildren(
-        ...formerSeatParts(counts, chinese).map((part, index): Node => {
-          const text = `${index > 0 ? " · " : ""}${part.text}`;
-          if (!part.activity) return root.createTextNode(text);
+        ...formerSeatParts(counts, chinese).flatMap((part, index): Node[] => {
+          const before = `${index > 0 ? HANDED_OFF_SEPARATOR : ""}${part.lead ?? ""}`;
+          if (!part.activity) return [root.createTextNode(`${before}${part.text}`)];
           const span = root.createElement("span");
           span.setAttribute("data-cxh-activity", part.activity);
-          span.textContent = text;
-          return span;
+          span.textContent = part.lead ? part.text : `${before}${part.text}`;
+          return part.lead ? [root.createTextNode(before), span] : [span];
         }),
       );
       line.dataset.signature = lineSignature;
@@ -2966,6 +3954,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       arrow,
       wrappers: new Map(),
       natives: new Map(),
+      adoptedNatives: new Map(),
       formerWrappers: new Map(),
       formerNatives: new Map(),
       formerSection: null,
@@ -3401,6 +4390,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       } else {
         const sources: AvatarSource[] = [];
         for (const member of room.members) {
+          if (!member.row) continue;
           const found = memberAvatarSource(member.row);
           if (found) sources.push(found);
           if (sources.length >= MAX_STACKED_AVATARS) break;
@@ -3446,18 +4436,40 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         revealedFor.set(room.key, openInGroup);
         if (!isExpanded(room.key)) revealed.add(room.key);
       }
+      const activeFormerKey = room.activityActiveFormerKey ?? null;
+      if (activeFormerKey === null) activityRevealedFor.delete(room.key);
+      else if (activityRevealedFor.get(room.key) !== activeFormerKey) {
+        activityRevealedFor.set(room.key, activeFormerKey);
+        if (!isExpanded(room.key)) revealed.add(room.key);
+      }
       if (room.openFormer === null) formerRevealedFor.delete(room.key);
       else if (formerRevealedFor.get(room.key) !== room.openFormer) {
         formerRevealedFor.set(room.key, room.openFormer);
         if (!isFormerExpanded(room.key)) formerRevealed.add(room.key);
       }
+      const activeOrphanKey = room.activityActiveOrphanKey ?? null;
+      if (activeOrphanKey === null) formerActivityRevealedFor.delete(room.key);
+      else if (formerActivityRevealedFor.get(room.key) !== activeOrphanKey) {
+        formerActivityRevealedFor.set(room.key, activeOrphanKey);
+        if (!isFormerExpanded(room.key)) formerRevealed.add(room.key);
+      }
     }
     for (const key of [...revealedFor.keys()])
       if (!rooms.some((room) => room.key === key)) revealedFor.delete(key);
+    for (const key of [...activityRevealedFor.keys()]) {
+      if (!rooms.some((room) => room.key === key && room.activityActiveFormerKey)) {
+        activityRevealedFor.delete(key);
+      }
+    }
     const activeNativeKeys = new Set(nativeGroups.map((group) => group.rowKey));
     for (const key of [...formerRevealedFor.keys()])
       if (!rooms.some((room) => room.key === key) && !activeNativeKeys.has(key))
         formerRevealedFor.delete(key);
+    for (const key of [...formerActivityRevealedFor.keys()]) {
+      if (!rooms.some((room) => room.key === key && room.activityActiveOrphanKey)) {
+        formerActivityRevealedFor.delete(key);
+      }
+    }
     for (const room of rooms) {
       const previousFold = room.seat ? folds.get(room.key) : undefined;
       const focused =
@@ -3507,12 +4519,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       live.add(room.key);
       nextMarks.set(place.item, "group");
       nextMarks.set(place.avatars, "group-avatars");
-      // Where the extension draws the row, it stands in the first member's branch, which shows
-      // nothing else; the other members' branches are hidden.
-      for (const member of room.members)
-        nextMarks.set(member.branch, member.branch === room.seat?.host ? "group-host" : "grouped");
+      // Where the extension draws the row, it stands in the first matched branch, which shows
+      // nothing else; the other top-level branches belonging to this group in this list are hidden.
+      if (room.seat?.host) nextMarks.set(room.seat.host, "group-host");
+      for (const member of room.members) {
+        if (member.ownTopBranch && member.ownTopBranch !== room.seat?.host)
+          nextMarks.set(member.ownTopBranch, "grouped");
+      }
       for (const former of room.former) {
-        if (former.ownTopBranch) nextMarks.set(former.ownTopBranch, "grouped");
+        if (former.ownTopBranch && former.ownTopBranch !== room.seat?.host)
+          nextMarks.set(former.ownTopBranch, "grouped");
+      }
+      for (const adoptedBranch of room.adoptedBranches ?? []) {
+        if (adoptedBranch !== room.seat?.host) nextMarks.set(adoptedBranch, "grouped");
       }
       const shown = isExpanded(room.key);
       setAttribute(fold.mount.container, "data-expanded", String(shown));
@@ -3734,26 +4753,43 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     for (const footer of [...nativeFooters.values()])
       if (!liveNativeFooters.has(footer.key)) disposeNativeFooter(footer);
-    // S6 Rule 1: mount collapsed in-row summary on codexhost native-expandable group rows
-    // (`recent-group:`, `group:`, `pinned-group:`) in Detailed style when enabled.
+    // S6 Rule 1 & S7 Rules 1-3: mount collapsed in-row summary (Detailed style, collapsed) and
+    // plugin status dot (collapsed & expanded when host dot is idle/unread) on codexhost
+    // native-expandable group rows (`recent-group:`, `group:`, `pinned-group:`).
     const liveNativeSummaries = new Set<string>();
-    if (enabled === true && style === "summary" && nativeGroups.some((group) => !group.expanded)) {
+    const liveNativeStatusDots = new Set<string>();
+    if (enabled === true && nativeGroups.length > 0) {
       const { statuses: domStatuses, parents: domParents } = collectDomThreadInfo(scope);
       const countsByRoom = new Map<string, { total: number; running: number; waiting: number } | null>();
       for (const nativeGroup of nativeGroups) {
-        if (nativeGroup.expanded || !nativeGroup.groupRow.isConnected) continue;
+        if (!nativeGroup.groupRow.isConnected) continue;
         let counts = countsByRoom.get(nativeGroup.roomId);
         if (counts === undefined) {
           counts = deriveNativeGroupCounts(nativeGroup.roomId, domStatuses, domParents);
           countsByRoom.set(nativeGroup.roomId, counts);
         }
         if (!counts) continue;
-        const mounted = renderNativeSummary(nativeGroup, counts);
-        if (mounted) liveNativeSummaries.add(mounted.key);
+        if (style === "summary" && !nativeGroup.expanded && counts.total > 0) {
+          const mounted = renderNativeSummary(nativeGroup, counts);
+          if (mounted) liveNativeSummaries.add(mounted.key);
+        }
+        if (
+          nativeGroup.layout !== "unknown" &&
+          nativeActiveStatusOf(nativeGroup.groupRow) === null &&
+          (counts.waiting > 0 || counts.running > 0)
+        ) {
+          const dotState: "warning" | "ongoing" = counts.waiting > 0 ? "warning" : "ongoing";
+          const dotCount = counts.waiting > 0 ? counts.waiting : counts.running;
+          const dot = renderNativeStatusDot(nativeGroup, dotState, dotCount);
+          if (dot) liveNativeStatusDots.add(dot.key);
+        }
       }
     }
     for (const entry of [...nativeSummaries.values()]) {
       if (!liveNativeSummaries.has(entry.key)) disposeNativeSummary(entry);
+    }
+    for (const entry of [...nativeStatusDots.values()]) {
+      if (!liveNativeStatusDots.has(entry.key)) disposeNativeStatusDot(entry);
     }
     const watched = new Set<Element>();
     for (const room of rooms) {
@@ -3853,9 +4889,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           name: room.name,
           expanded,
           isRecent: room.own !== null,
+          isActivity: isActivityList(room.list),
+          hostBranch: room.seat?.host ?? null,
           foldContainer: expanded ? fold.mount.container : null,
           indent: indentOf(room.list),
           memberWrappers: expanded ? new Map(fold.wrappers) : new Map(),
+          adoptedByAncestor: room.adoptedByAncestor ?? new Map(),
           revision: `${expanded ? "1" : "0"}|${axis}|${memberSigs}`,
         });
       }
@@ -3961,6 +5000,22 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const stopClaims = options.claims?.subscribe(schedule);
   const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
   const stopOrphans = options.groupHandoffs?.subscribeOrphanFormer(schedule);
+  const stopHandoffs = options.groupHandoffs?.subscribeHandoffs(schedule);
+  let stopSession: (() => void) | undefined;
+  const sessionApi = (api as WebExtensionApi & SettingsApi).session;
+  if (typeof sessionApi?.getActive === "function" && typeof sessionApi.onChange === "function") {
+    try {
+      activeThreadId = sessionApi.getActive()?.id ?? null;
+      stopSession = sessionApi.onChange((active) => {
+        const nextId = active?.id ?? null;
+        if (disposed || nextId === activeThreadId) return;
+        activeThreadId = nextId;
+        schedule();
+      });
+    } catch (error) {
+      warn("codexhost did not tell the open Thread", error);
+    }
+  }
   let stopWatchTree: (() => void) | undefined;
   const watchTree = api.threads?.watchTree;
   if (typeof watchTree === "function") {
@@ -4072,6 +5127,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     stopClaims?.();
     stopOpens?.();
     stopOrphans?.();
+    stopHandoffs?.();
+    stopSession?.();
     root.removeEventListener("click", onNativeAvatarClick, true);
     view.removeEventListener("storage", onStorage);
     try {
@@ -4099,6 +5156,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     for (const seat of [...seats.values()]) disposeSeat(seat);
     for (const footer of [...nativeFooters.values()]) disposeNativeFooter(footer);
     for (const entry of [...nativeSummaries.values()]) disposeNativeSummary(entry);
+    for (const entry of [...nativeStatusDots.values()]) disposeNativeStatusDot(entry);
     failedRememberedAvatars.clear();
     for (const entry of seatBadges.values()) entry.mount.dispose();
     seatBadges.clear();

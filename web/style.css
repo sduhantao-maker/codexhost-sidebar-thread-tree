@@ -667,6 +667,173 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   outline-offset: -2px;
 }
 
+/*
+ * Plugin status dot on codexhost native-expandable group rows (`recent-group:`, `group:`,
+ * `pinned-group:`) when codexhost's own dot is idle/unread while former seats, earlier handoff
+ * sessions, or their delegated descendants are waiting or running (group-web.ts). Matches
+ * codexhost's `StateDot` and `GroupSidebar.module.css` placement/hover behavior without mutating
+ * any host DOM node: CSS `:has(> .cxh-group-status-mount)` hides the host's resting meta cluster
+ * while leaving the menu trigger button intact.
+ */
+:has(> .cxh-group-status-mount) > :not([data-cx-web-ext-mount], button, :has(button)) {
+  display: none !important;
+}
+
+.cxh-group-status-mount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+}
+
+.cxh-group-status-mount[data-cxh-native-layout="role-rows"] {
+  min-width: 16px;
+}
+
+.cxh-group-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.cxh-state-dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+}
+
+.cxh-state-dot::after {
+  content: "";
+  position: absolute;
+  inset: 20%;
+  border-radius: 50%;
+  corner-shape: round;
+  background: currentColor;
+  transition: background-color var(--dsw-duration-fast, 120ms) var(--dsw-ease-out, ease-out);
+}
+
+.cxh-state-dot[data-state="warning"] {
+  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #e25507));
+}
+
+.cxh-state-spinner {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
+  transform-origin: center;
+  will-change: transform;
+  contain: layout style paint;
+  animation: cxh-state-dot-spin 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.cxh-state-spinner-track,
+.cxh-state-spinner-arc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.cxh-state-spinner-track {
+  opacity: 0.22;
+}
+
+.cxh-state-spinner-arc {
+  stroke-dasharray: 22 150;
+  stroke-dashoffset: -3;
+}
+
+@keyframes cxh-state-dot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+[role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+    :hover,
+    :focus-visible,
+    :has(:focus-visible),
+    :has(button[aria-expanded="true"]:not([data-group-expand], [data-cx-web-ext-mount] *))
+  )
+  .cxh-group-status-mount {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+[role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+    :hover,
+    :focus-visible,
+    :has(:focus-visible),
+    :has(button[aria-expanded="true"]:not([data-group-expand], [data-cx-web-ext-mount] *))
+  )
+  .cxh-group-status-mount[data-cxh-native-layout="role-rows"] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cxh-state-spinner {
+    animation: none;
+    will-change: auto;
+  }
+
+  .cxh-state-dot::after {
+    transition: none;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .cxh-group-status-mount,
+  [role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+      :hover,
+      :focus-visible,
+      :has(:focus-visible),
+      :has(button[aria-expanded="true"]:not([data-group-expand], [data-cx-web-ext-mount] *))
+    )
+    .cxh-group-status-mount {
+    display: inline-flex;
+    order: -1;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+}
+
+[data-phone-drawer] [data-cxh-group-status-mount],
+[data-phone-drawer]
+  [role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+    :hover,
+    :focus-visible,
+    :has(:focus-visible),
+    :has(button[aria-expanded="true"]:not([data-group-expand], [data-cx-web-ext-mount] *))
+  )
+  [data-cxh-group-status-mount] {
+  display: inline-flex;
+  order: -1;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* Adopted top-level Activity descendant branches nested under a drawn parent row. */
+.cxh-adopted-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  padding-inline-start: 24px;
+  min-width: 0;
+}
+
+.cxh-adopted-child {
+  position: relative;
+  min-width: 0;
+}
+
 @media (hover: none), (pointer: coarse) {
   .cxh-group-seat > [data-cxh-group-drawn] {
     min-height: 42px;
