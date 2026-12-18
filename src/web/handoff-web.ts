@@ -151,6 +151,9 @@ const HANDED_OFF_ATTRIBUTE = "data-cxh-handed-off";
 const MIRROR_HIDDEN_ATTRIBUTE = "data-cxh-hidden";
 /** On a mirrored child branch whose guide ends at its elbow after hidden siblings follow it. */
 const MIRROR_GUIDE_END_ATTRIBUTE = "data-cxh-guide-end";
+/** group-web.ts: on the element of a seat lifted beside its delegator, and its mark on Web's row. */
+const RAISED_SEAT_ATTRIBUTE = "data-cxh-raised-seat";
+const GROUPED_MARK_ATTRIBUTE = "data-cx-ext-sidebar-thread-tree-grouped";
 /** Web's list indent property, extended on copies inside a group chat fold. */
 const WORKSPACE_INDENT_PROPERTY = "--dsh-workspace-indent";
 /** Web's row depth indent property, aligned when cross-level former seats join a seat fold. */
@@ -604,6 +607,11 @@ export function activateWebHandoffs(
 
   /** A native or mirrored branch's own row, skipping rows inside nested child groups or handoffs. */
   const ownRowOfAnyBranch = (branch: Element): HTMLElement | null => {
+    // group-web.ts's lifted seat holds its copied branch one level down.
+    const lifted = branch.hasAttribute(RAISED_SEAT_ATTRIBUTE)
+      ? branch.querySelector(`:scope > ${BRANCH_SELECTOR}`)
+      : null;
+    if (lifted) return ownRowOfAnyBranch(lifted);
     for (const row of branch.querySelectorAll<HTMLElement>(
       `${ROW_SELECTOR}, [${MIRROR_KEY_ATTRIBUTE}]`,
     )) {
@@ -1374,6 +1382,8 @@ export function activateWebHandoffs(
     const mirrored = new Set<HTMLElement>();
     const hosts = new Set<HTMLElement>();
     const holding = new Set<string>();
+    /** Earlier Threads shown on a seat's line, hidden in the trees they stand in. */
+    const seatFolded = new Set<string>();
     /** Newest Threads of chains hosted inside a group chat fold: left unclaimed for `group-web.ts`. */
     const groupHostedHeads = new Set<string>();
     /** Group folds holding an open Thread in a hosted chain, so `group-web.ts` reveals them. */
@@ -1991,6 +2001,11 @@ export function activateWebHandoffs(
                 continue;
               byId.set(threadId, { branch, row, parentGroup });
             }
+            // A seat group-web.ts lifted beside its delegator carries its seat history there.
+            for (const [threadId, wrapper] of groupContext.raisedSeats.get(membersEl) ?? []) {
+              const row = wrapper.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
+              if (row && wrapper.isConnected) byId.set(threadId, { branch: wrapper, row, parentGroup: membersEl });
+            }
             treeBranchesByRoom.set(nativeGroup.roomId, byId);
           }
         }
@@ -2505,6 +2520,7 @@ export function activateWebHandoffs(
             for (const threadId of older) {
               placedConsumed.add(threadId);
               hiddenInGroup.add(threadId);
+              seatFolded.add(threadId);
               if (isRecent) hideThreadInList(threadId);
             }
             if (isRecent) {
@@ -3069,13 +3085,17 @@ export function activateWebHandoffs(
     // last of Web's own children shown when hidden ones follow it.
     for (const [children, placed] of childGroups) {
       const isMirroredGroup = children.closest(MOUNT_SELECTOR) !== null;
+      // group-web.ts hides a seat it lifts out of this tree under its own mark.
       const isChildHidden = (child: HTMLElement): boolean =>
-        isMirroredGroup ? nextMirrorHidden.has(child) : nextMarks.get(child) === "hidden";
+        isMirroredGroup
+          ? nextMirrorHidden.has(child)
+          : nextMarks.get(child) === "hidden" || child.hasAttribute(GROUPED_MARK_ATTRIBUTE);
       const allChildren = [...children.children];
+      // A seat group-web.ts lifted beside its delegator is a child shown like Web's own.
       const shown = allChildren.filter(
         (child): child is HTMLElement =>
           child instanceof view.HTMLElement &&
-          child.hasAttribute("data-thread-branch") &&
+          (child.hasAttribute("data-thread-branch") || child.hasAttribute(RAISED_SEAT_ATTRIBUTE)) &&
           !isChildHidden(child),
       );
       if (
@@ -3135,6 +3155,7 @@ export function activateWebHandoffs(
     for (const group of groups.values()) measure(group);
     for (const head of groupHostedHeads) holding.delete(head);
     tellClaims(holding);
+    options.groupHandoffs?.publishFolded(new Set([...holding, ...seatFolded]));
     options.groupHandoffs?.publishOpens(openInFolds);
     options.groupHandoffs?.publishOrphanFormer(nextOrphanFormer);
   };

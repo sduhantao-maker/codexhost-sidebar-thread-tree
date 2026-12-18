@@ -1446,3 +1446,207 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     expect(recentSeatFold.textContent).toBe("1 个已转接会话 · 1 运行中");
   });
 });
+
+describe("S8 nested seats in plugin-drawn groups", () => {
+  it.each(["activity", "folder"] as const)(
+    "%s inserts a nested seat in roster order and gives its descendants independent folds",
+    async (kind) => {
+      const threads = [
+        { id: "fern", groupId: STUDIO.id, group: STUDIO.name, title: "蕨叶" },
+        { id: "birch", groupId: STUDIO.id, group: STUDIO.name, title: "白桦" },
+      ];
+      const page = sidebar048(kind === "activity"
+        ? { activity: threads }
+        : { folders: [{ key: "grove", name: "林地", threads }] });
+      const groups = makeGroups({
+        groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+        memberships: Object.fromEntries(["birch", "moss", "fern"].map((id) => [
+          id, [{ roomId: STUDIO.id, memberId: id, displayName: id + " seat", status: "active" }],
+        ])),
+      });
+      const tree = makeTree({
+        fern: {}, birch: {}, moss: { title: "青苔", status: "running" },
+        seed: { title: "种子" }, bud: { title: "花芽" },
+      }, { parents: { moss: "fern", seed: "moss", bud: "seed" } });
+      const host = startPlugin(tree, { groups });
+      await settle();
+      const list = kind === "activity" ? page.activityList() : page.folderOf("grove");
+      const groupRow = must(list.querySelector<HTMLElement>("[data-cxh-group-drawn]"), "drawn group");
+      groupRow.click();
+      await settle();
+      const members = [...list.querySelectorAll<HTMLElement>(".cxh-group-members > .cxh-group-member")];
+      expect(members.map((member) => member.dataset.thread)).toEqual(["birch", "moss", "fern"]);
+      const member = must(members[1], "moss");
+      expect(member.querySelector("[data-cxh-seat-badge]")?.textContent).toBe("moss seat");
+      const row = must(member.querySelector<HTMLElement>("[data-cxh-row-key]"), "drawn seat");
+      expect(row.getAttribute("data-cxh-thread-status")).toBe("running");
+      row.click();
+      expect(host.openedThreads).toEqual(["moss"]);
+      expect(member.querySelector("[data-row-actions]")).toBeNull();
+      const summary = must(member.querySelector<HTMLButtonElement>("[data-thread-summary]"), "summary");
+      expect(summary.textContent).toBe("2 个子会话");
+      summary.click();
+      await settle();
+      const child = must(member.querySelector<HTMLElement>('[data-thread-branch="seed"]'), "child");
+      expect(child.querySelector("[data-thread-summary]")?.textContent).toBe("1 个子会话");
+      child.querySelector<HTMLButtonElement>("[data-thread-summary]")!.click();
+      await settle();
+      member.querySelector<HTMLElement>('[data-thread-branch="bud"] [data-cxh-row-key]')!.click();
+      expect(host.openedThreads).toEqual(["moss", "bud"]);
+      groupRow.click();
+      await settle();
+      groupRow.click();
+      await settle();
+      expect(list.querySelector('.cxh-group-member [data-thread-branch="bud"]')).not.toBeNull();
+      expect(list.querySelectorAll('.cxh-group-members [data-thread-branch="moss"]')).toHaveLength(1);
+    },
+  );
+});
+
+describe("S8 group row status", () => {
+  const member = { id: "fern", group: STUDIO.name, groupId: STUDIO.id, title: "Fern" };
+  const state = (root: Element) => root.querySelector("[data-cxh-group-status]");
+
+  it("draws the Activity group's S7 counts in both fold states and removes the dot at zero", async () => {
+    const page = sidebar048({ activity: [member] });
+    const tree = (pending: boolean, working: boolean) => makeTree({
+      fern: { title: "Fern" },
+      moss: { title: "Moss", status: pending ? "waiting" : "idle" },
+      larch: { title: "Larch", status: working ? "running" : "idle" },
+    }, { parents: { larch: "moss" } });
+    const host = startPlugin(tree(true, true), {
+      groups: makeGroups({
+        groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+        memberships: { fern: [{ roomId: STUDIO.id, memberId: "seat-fern", displayName: "Fern", status: "active" }] },
+        formerMemberships: { moss: [{ roomId: STUDIO.id, memberId: "seat-fern", displayName: "Fern" }] },
+      }),
+    });
+    await settle();
+    const row = must(page.activityList().querySelector<HTMLElement>("[data-cxh-group-drawn]"), "drawn group");
+    expect(row.querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话 · 1 运行中 · 1 待处理");
+    expect(state(row)?.getAttribute("title")).toBe("1 待处理");
+    expect(state(row)?.querySelector('[data-state="warning"]')).not.toBeNull();
+    row.click();
+    document.documentElement.lang = "en";
+    await settle();
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    expect(state(row)?.getAttribute("aria-label")).toBe("1 needs you");
+    host.emitTree(tree(false, true));
+    await settle();
+    expect(state(row)?.getAttribute("title")).toBe("1 working");
+    expect(state(row)?.querySelector('svg[data-state="ongoing"]')).not.toBeNull();
+    document.documentElement.lang = "zh-CN";
+    await settle();
+    expect(state(row)?.getAttribute("aria-label")).toBe("1 工作中");
+    host.emitTree(tree(false, false));
+    await settle();
+    expect(state(row)).toBeNull();
+  });
+
+  it("keeps an active native dot on a folder copy and fills the trailing slot when that dot clears", async () => {
+    const page = sidebar048({
+      recent: [{ room: { room: STUDIO, statusDot: { state: "ongoing", title: "1 工作中" } } }],
+      folders: [{ key: "grove", name: "Grove", threads: [{ ...member, status: "warning" }] }],
+    });
+    startPlugin(makeTree({ fern: { title: "Fern", status: "waiting" } }));
+    await settle();
+    const list = page.folderOf("grove");
+    const native = page.groupOf(`recent-group:${STUDIO.id}`);
+    for (const status of ["ongoing", "warning"] as const) {
+      native.setStatusDot({ state: status, title: "Fern" });
+      await settle();
+      expect(list.querySelector(`[data-cxh-group-row] [data-group-status="${status}"]`)).not.toBeNull();
+      expect(state(list)).toBeNull();
+    }
+    native.setStatusDot(undefined);
+    await settle();
+    expect(list.querySelector(".trailingSlot [data-cxh-group-status]")?.getAttribute("title")).toBe("1 待处理");
+  });
+
+  it("fills a pre-0.47 Recent row's resting status slot when the plugin folds its members", async () => {
+    const page = sidebar048({
+      recent: [{ room: { room: STUDIO } }, { thread: { ...member, status: "ongoing" } }],
+    });
+    const row = page.groupOf(`recent-group:${STUDIO.id}`).row;
+    row.querySelector("[data-group-expand]")?.remove();
+    const slot = must(row.querySelector(".trailingSlot"), "slot");
+    slot.replaceWith(...slot.childNodes);
+    startPlugin(makeTree({}));
+    await settle();
+    expect(row.querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话 · 1 运行中");
+    expect(row.querySelector(".trailing > .cxh-group-status-mount [data-cxh-group-status]")?.getAttribute("title")).toBe("1 工作中");
+  });
+});
+
+it("S8b folder copy of a delegator with every child lifted shows no summary and hides its arrow", async () => {
+  const page = sidebar048({ folders: [{ key: "orchard", name: "果园", threads: [{
+    id: "pear", title: "梨", group: STUDIO.name, groupId: STUDIO.id, expanded: false,
+    children: [{ id: "plum", title: "李" }],
+  }] }] });
+  startPlugin(makeTree({ pear: {}, plum: {} }, { parents: { plum: "pear" } }), {
+    groups: makeGroups({
+      groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+      memberships: Object.fromEntries(["pear", "plum"].map(id => [
+        id, [{ roomId: STUDIO.id, memberId: id, displayName: id, status: "active" }],
+      ])),
+    }),
+  });
+  await settle();
+  const list = page.folderOf("orchard");
+  must(list.querySelector<HTMLElement>("[data-cxh-group-drawn]"), "group").click();
+  await settle();
+  const pear = must(list.querySelector<HTMLElement>('.cxh-group-member[data-thread="pear"]'), "pear copy");
+  const summary = pear.querySelector<HTMLElement>("[data-thread-summary]");
+  expect(summary === null || summary.hidden).toBe(true);
+  expect(pear.querySelector("[data-thread-icon-toggle]")?.hasAttribute("data-cxh-childless")).toBe(true);
+});
+
+it("S8 Activity view lifts no seat whose delegating seat the view leaves out", async () => {
+  const page = sidebar048({ activity: [{ id: "birch", groupId: STUDIO.id, group: STUDIO.name, title: "白桦" }] });
+  startPlugin(makeTree({ fern: {}, birch: {}, moss: {} }, { parents: { moss: "fern" } }), {
+    groups: makeGroups({
+      groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+      memberships: Object.fromEntries(["fern", "moss", "birch"].map((id) => [
+        id, [{ roomId: STUDIO.id, memberId: id, displayName: id, status: "active" }],
+      ])),
+    }),
+  });
+  await settle();
+  must(page.activityList().querySelector<HTMLElement>("[data-cxh-group-drawn]"), "group").click();
+  await settle();
+  const ids = [...page.activityList().querySelectorAll<HTMLElement>(".cxh-group-members > .cxh-group-member")]
+    .map((member) => member.dataset.thread);
+  expect(ids).toEqual(["birch"]);
+});
+
+it("S8 folder removes the promoted branch from the delegator copy and forwards the promoted copy's row and menu", async () => {
+  const page = sidebar048({ folders: [{ key: "orchard", name: "果园", threads: [{
+    id: "pear", title: "梨", group: STUDIO.name, groupId: STUDIO.id, expanded: true,
+    children: [{ id: "plum", title: "李", status: "done" }, { id: "bee", title: "蜂" }],
+  }] }] });
+  startPlugin(makeTree({ pear: {}, plum: {}, bee: {} }, { parents: { bee: "pear" } }), {
+    groups: makeGroups({
+      groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+      memberships: Object.fromEntries(["pear", "plum"].map(id => [
+        id, [{ roomId: STUDIO.id, memberId: id, displayName: id, status: "active" }],
+      ])),
+    }),
+  });
+  await settle();
+  const list = page.folderOf("orchard");
+  const original = must(list.querySelector<HTMLElement>('[data-row-key="session:plum"]'), "original");
+  const click = vi.fn();
+  const menu = vi.fn();
+  original.addEventListener("click", click);
+  original.addEventListener("contextmenu", menu);
+  must(list.querySelector<HTMLElement>("[data-cxh-group-drawn]"), "group").click();
+  await settle();
+  const plum = must(list.querySelector<HTMLElement>('.cxh-group-member[data-thread="plum"] [data-cxh-row-key]'), "promoted plum");
+  expect(plum.querySelector('[data-session-status="done"]')).not.toBeNull();
+  expect(list.querySelector('.cxh-group-member[data-thread="pear"] [data-thread-branch="plum"]')).toBeNull();
+  expect(list.querySelector('.cxh-group-member[data-thread="pear"] [data-thread-branch="bee"]')).not.toBeNull();
+  plum.click();
+  plum.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  expect(click).toHaveBeenCalledOnce();
+  expect(menu).toHaveBeenCalledOnce();
+});

@@ -50,6 +50,17 @@ import {
   type View,
 } from "./mirror.js";
 import { SIDEBAR_REGION_SELECTOR, createSidebarObserver } from "./sidebar-observer.js";
+import {
+  descendantActivity,
+  drawNestedBranch,
+  indexSeatTree,
+  movedFrom,
+  nestedSeatsIn,
+  retainedDescendants,
+  type DrawContext,
+  type NestedSeats,
+} from "./nested-seats.js";
+import { paintChildSummary } from "./nested-summary.js";
 
 export {
   GROUP_AVATARS_KEY,
@@ -213,6 +224,12 @@ const SEAT_BADGE_MOUNT_CLASS = "cxh-seat-badge-mount";
 const SEAT_BADGE_CLASS = "cxh-seat-badge";
 /** Plugin status dot mounted on native group rows when host dot is idle/unread but former/delegated work is active. */
 const STATUS_DOT_ATTRIBUTE = "data-cxh-group-status";
+/** On the extension's element of a seat lifted beside its delegator; its value is the Thread. */
+const RAISED_ATTRIBUTE = "data-cxh-raised-seat";
+/** The attribute codexhost writes for this extension's `grouped` mark. */
+const GROUPED_MARK = "data-cx-ext-sidebar-thread-tree-grouped";
+const CHILD_SUMMARY_ATTRIBUTE = "data-cxh-child-summary";
+const MIRROR_ROW_SELECTOR = `[${MIRROR_KEY_ATTRIBUTE}]`;
 const STATUS_MOUNT_CLASS = "cxh-group-status-mount";
 const STATUS_MOUNT_ATTRIBUTE = "data-cxh-group-status-mount";
 const STATUS_CLASS = "cxh-group-status";
@@ -282,7 +299,7 @@ const COUNT_PATTERN = /^(\d{1,4})(?:\s*(?:人|members?))?$/u;
  * it; its avatars; a member's own branch; the branch of a folder's first member, which holds the
  * copy of the row and shows nothing else.
  */
-type Mark = "group" | "group-avatars" | "grouped" | "group-host";
+type Mark = "group" | "group-avatars" | "grouped" | "group-host" | "childless";
 
 /** How Web's tree shows a collapsed parent: a summary line, or a ring round its icon. */
 type CollapseStyle = "summary" | "ring";
@@ -397,6 +414,10 @@ export interface GroupWatchContext {
   readonly nativeRecentMemberIds: ReadonlyMap<Element, ReadonlySet<string>>;
   /** Native group `rowKey`s whose orphan footer could not be mounted (safety rule: do not hide). */
   readonly failedNativeFooters: ReadonlySet<string>;
+  /** Seats lifted beside their delegator, by a native group's members container, then Thread. */
+  readonly raisedSeats: ReadonlyMap<Element, ReadonlyMap<string, HTMLElement>>;
+  /** Changes whenever group-web.ts hides a different set of Web's rows for lifted seats. */
+  readonly raisedRevision: string;
   readonly rememberedRoomOf: (threadId: string) => string | null;
 }
 
@@ -424,6 +445,8 @@ const EMPTY_GROUP_CONTEXT: GroupWatchContext = {
   nativeGroups: [],
   nativeRecentMemberIds: new Map(),
   failedNativeFooters: new Set(),
+  raisedSeats: new Map(),
+  raisedRevision: "",
   rememberedRoomOf: () => null,
 };
 
@@ -456,6 +479,10 @@ export interface GroupHandoffBridge {
     orphans: ReadonlyMap<Element, ReadonlyMap<string, readonly OrphanFormerEntry[]>>,
   ): void;
   publishHandoffs(next: MergedHandoffSnapshot): void;
+  /** Threads `handoff-web.ts` shows on another Thread's line and hides wherever else they stand. */
+  folded(): ReadonlySet<string>;
+  subscribeFolded(listener: () => void): () => void;
+  publishFolded(next: ReadonlySet<string>): void;
 }
 
 function sameSlot(a: GroupHandoffSlot | undefined, b: GroupHandoffSlot): boolean {
@@ -511,9 +538,16 @@ function sameContext(a: GroupWatchContext, b: GroupWatchContext): boolean {
     a.foldingRooms.size !== b.foldingRooms.size ||
     a.nativeGroups.length !== b.nativeGroups.length ||
     a.nativeRecentMemberIds.size !== b.nativeRecentMemberIds.size ||
-    a.failedNativeFooters.size !== b.failedNativeFooters.size
+    a.failedNativeFooters.size !== b.failedNativeFooters.size ||
+    a.raisedSeats.size !== b.raisedSeats.size ||
+    a.raisedRevision !== b.raisedRevision
   )
     return false;
+  for (const [container, next] of b.raisedSeats) {
+    const prev = a.raisedSeats.get(container);
+    if (!prev || prev.size !== next.size) return false;
+    for (const [threadId, wrapper] of next) if (prev.get(threadId) !== wrapper) return false;
+  }
   for (const [list, nextRooms] of b.foldingRooms) {
     const prevRooms = a.foldingRooms.get(list);
     if (!prevRooms || prevRooms.size !== nextRooms.size) return false;
@@ -582,7 +616,21 @@ export function createGroupHandoffBridge(): GroupHandoffBridge {
   const contextListeners = new Set<() => void>();
   const orphanListeners = new Set<() => void>();
   const handoffListeners = new Set<() => void>();
+  let folded: ReadonlySet<string> = new Set();
+  const foldedListeners = new Set<() => void>();
   return {
+    folded: () => folded,
+    subscribeFolded(listener) {
+      foldedListeners.add(listener);
+      return () => {
+        foldedListeners.delete(listener);
+      };
+    },
+    publishFolded(next) {
+      if (next.size === folded.size && [...next].every((id) => folded.has(id))) return;
+      folded = new Set(next);
+      for (const listener of [...foldedListeners]) listener();
+    },
     slot: (list, threadId) => slots.get(list)?.get(threadId),
     subscribeSlots(listener) {
       slotListeners.add(listener);
@@ -827,6 +875,8 @@ interface Room {
   total: number | null;
   running: number;
   waiting: number;
+  /** Seats whose Thread another seat of this group delegated, lifted to the member level. */
+  nested?: NestedSeats;
 }
 
 /** The extension's group row (copied from Web or drawn) in the first member's branch of a list. */
@@ -879,15 +929,6 @@ interface NativeSummary {
   row: HTMLElement;
   mount: WebExtensionMount;
   abort: AbortController;
-}
-
-/** Plugin status dot mounted inside a codexhost native-expandable group row's trailing slot. */
-interface NativeStatusDot {
-  key: string;
-  row: HTMLElement;
-  slot: HTMLElement;
-  layout: NativeGroupLayout;
-  mount: WebExtensionMount;
 }
 
 /** Orphan former-seat footer mounted at the bottom of an expanded native group member list. */
@@ -1093,7 +1134,11 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   /** Collapsed summary lines mounted inside codexhost native-expandable group rows. */
   const nativeSummaries = new Map<string, NativeSummary>();
   /** Plugin status dots mounted inside codexhost native-expandable group rows' trailing slots. */
-  const nativeStatusDots = new Map<string, NativeStatusDot>();
+  const statusDots = new Map<HTMLElement, WebExtensionMount>();
+  /** Seats lifted beside their delegator in a native group, by `rowKey + NUL + threadId`. */
+  const raisedSeats = new Map<string, { mount: WebExtensionMount; container: HTMLElement }>();
+  /** A delegator's child summary without lifted seats, by the native summary it stands for. */
+  const childSummaries = new Map<HTMLElement, WebExtensionMount>();
   /** Seat name badges mounted on 0.48 expanded member rows without native `[data-role-badge]`. */
   const seatBadges = new Map<HTMLElement, SeatBadge>();
   /** Drawn rows whose remembered avatar stack hit an image load error, keyed by `room.key -> sig`. */
@@ -1667,6 +1712,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     nativeGroups: NativeGroupView[];
     nativeHiddenBranches: HTMLElement[];
     nativeRecentMemberIds: Map<Element, Set<string>>;
+    seatIndex: ReturnType<typeof indexSeatTree> | null;
   } | null => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     if (!scope) {
@@ -1676,6 +1722,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         nativeGroups: [],
         nativeHiddenBranches: [],
         nativeRecentMemberIds: new Map(),
+        seatIndex: null,
       };
     }
     // From codexhost 0.34.0 on, a member's prefix carries its group's id too; it is no group row.
@@ -2391,7 +2438,34 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         }
       }
     }
-    return { rooms, hosted, nativeGroups, nativeHiddenBranches, nativeRecentMemberIds };
+    // codexhost lists a seat delegated by another seat only inside that seat's tree. Each fold
+    // lists it beside the other members instead, in the order of the group's seats.
+    const seatIndex = indexSeatTree(scope, treeSnapshot);
+    const folded = options.groupHandoffs?.folded() ?? new Set<string>();
+    for (const room of rooms) {
+      const found = nestedSeatsIn(room.roomId, room.list, groupsSnapshot, seatIndex, folded);
+      if (!found) continue;
+      // Only a seat whose delegating seat this list shows moves: one this list leaves out (as
+      // Activity view may) stays out.
+      const present = new Set(room.members.map((member) => member.threadId));
+      const shownBelow = (threadId: string): boolean => {
+        const seen = new Set([threadId]);
+        for (let parent = found.parents.get(threadId); parent && !seen.has(parent); parent = found.parents.get(parent)) {
+          if (present.has(parent)) return true;
+          seen.add(parent);
+        }
+        return false;
+      };
+      const nested = new Set([...found.nested].filter((id) => present.has(id) || shownBelow(id)));
+      if (nested.size === 0 && ![...present].some((id) => movedFrom(id, found))) continue;
+      const model = { ...found, nested };
+      room.nested = model;
+      for (const threadId of model.nested) {
+        if (!present.has(threadId))
+          hosted.push({ list: room.list, key: room.key, roomId: room.roomId, threadId, kind: "member" });
+      }
+    }
+    return { rooms, hosted, nativeGroups, nativeHiddenBranches, nativeRecentMemberIds, seatIndex };
   };
 
   /** Web's list indent extended by one level, or null when the list gives none. */
@@ -2407,8 +2481,64 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     fold.summaryMount = null;
   };
 
+  const nestedContext = (
+    mirrored: Set<HTMLElement>,
+    nativeDepth: boolean,
+    detailed: boolean,
+  ): DrawContext => ({
+    root,
+    view,
+    api,
+    tree: treeSnapshot,
+    activeId: activeThreadId,
+    mirrors,
+    mirrored,
+    remembered,
+    onToggle: () => {
+      save();
+      schedule();
+    },
+    openThread,
+    detailed,
+    chinese: chineseLocale(),
+    now: now(),
+    nativeDepth,
+  });
+
+  /**
+   * A member's copy without the seats lifted out of its tree. Each moved branch leaves an empty
+   * hidden element in its place, so a press still finds the same element of Web's row.
+   */
+  const pruneMoved = (copy: HTMLElement, model: NestedSeats): void => {
+    for (const branch of [...copy.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)]) {
+      if (!model.nested.has(branch.getAttribute("data-thread-branch") ?? "")) continue;
+      const gap = root.createElement("div");
+      gap.hidden = true;
+      branch.replaceWith(gap);
+    }
+    const chinese = chineseLocale();
+    for (const summary of copy.querySelectorAll<HTMLElement>(SUMMARY_SELECTOR)) {
+      const id = summary.closest(BRANCH_SELECTOR)?.getAttribute("data-thread-branch");
+      if (!id || !movedFrom(id, model)) continue;
+      const kept = retainedDescendants(id, model);
+      const activity = descendantActivity(kept, model, treeSnapshot);
+      if (kept.length === 0) {
+        summary.hidden = true;
+        summary
+          .closest(MIRROR_ROW_SELECTOR)
+          ?.querySelector("button[data-thread-icon-toggle]")
+          ?.setAttribute("data-cxh-childless", "");
+      } else paintChildSummary(summary, kept.length, activity.running, activity.waiting, activity.unread, chinese);
+    }
+  };
+
   /** Copies of the members' rows, one level in, in the order Web lists them. */
-  const renderMembers = (fold: Fold, room: Room, mirrored: Set<HTMLElement>): void => {
+  const renderMembers = (
+    fold: Fold,
+    room: Room,
+    mirrored: Set<HTMLElement>,
+    style: CollapseStyle,
+  ): void => {
     disposeSummary(fold);
     const container = fold.mount.container;
     let list = container.querySelector<HTMLElement>(":scope > .cxh-group-members");
@@ -2435,9 +2565,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       if (member.branch) {
         mirrored.add(member.branch);
         fold.natives.set(member.threadId, member.branch);
-        const signature = `mirror:${mirrors.signature(member.branch)}:${indent ?? "pad"}`;
+        const moved = room.nested
+          ? `${[...room.nested.nested].join(",")}/${[...room.nested.hidden].join(",")}`
+          : "";
+        const signature = `mirror:${mirrors.signature(member.branch)}:${indent ?? "pad"}:${moved}`;
         if (wrapper.dataset.signature !== signature) {
           const copy = mirrorOf(member.branch);
+          if (room.nested) pruneMoved(copy, room.nested);
           const row = copy.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
           for (const prefix of row?.querySelectorAll(PREFIX_SELECTOR) ?? []) {
             prefix.removeAttribute(PREFIX_ATTRIBUTE);
@@ -2515,6 +2649,33 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         adoptedBox.remove();
       }
       wrappers.set(member.threadId, wrapper);
+    }
+    const model = room.nested;
+    if (model) {
+      const ctx = nestedContext(mirrored, false, style === "summary");
+      for (const threadId of model.nested) {
+        if (wrappers.has(threadId)) continue;
+        let wrapper = fold.wrappers.get(threadId);
+        if (!wrapper) {
+          wrapper = root.createElement("div");
+          wrapper.className = "cxh-group-member";
+          wrapper.dataset.thread = threadId;
+          wrapper.setAttribute(RAISED_ATTRIBUTE, threadId);
+        }
+        drawNestedBranch(wrapper, threadId, model, room.key, 1, ctx);
+        const copy = wrapper.querySelector<HTMLElement>(":scope > [data-thread-branch]");
+        if (copy && indent) copy.style.setProperty(INDENT_PROPERTY, indent);
+        setAttribute(wrapper, "data-indent", indent ? null : "pad");
+        wrappers.set(threadId, wrapper);
+      }
+      if (model.reliableOrder) {
+        const rank = new Map(model.order.map((threadId, index) => [threadId, index]));
+        const sorted = [...wrappers].sort(
+          ([a], [b]) => (rank.get(a) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b) ?? Number.MAX_SAFE_INTEGER),
+        );
+        wrappers.clear();
+        for (const [threadId, wrapper] of sorted) wrappers.set(threadId, wrapper);
+      }
     }
     fold.wrappers = wrappers;
     const children = [...wrappers.values()];
@@ -3140,51 +3301,24 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     entry.mount.dispose();
   };
 
-  const disposeNativeStatusDot = (entry: NativeStatusDot): void => {
-    nativeStatusDots.delete(entry.key);
-    entry.mount.dispose();
-  };
-
-  /** Returns `"warning"` or `"ongoing"` when codexhost's own status dot is already active on `row`. */
-  const nativeActiveStatusOf = (row: HTMLElement): "warning" | "ongoing" | null => {
-    for (const node of row.querySelectorAll("[data-group-status]")) {
-      if (node.closest(MOUNT_SELECTOR)) continue;
-      const state = node.getAttribute("data-group-status");
-      if (state === "warning" || state === "ongoing") return state;
-    }
-    return null;
-  };
-
-  /** Finds the trailing slot container that holds codexhost's resting meta cluster and menu button. */
-  const trailingSlotOf = (row: HTMLElement, layout: NativeGroupLayout): HTMLElement | null => {
-    if (layout === "unknown") return null;
-    const expandButton = nativeExpandButtonOf(row);
-    if (!expandButton) return null;
-    if (
-      expandButton.parentElement &&
-      expandButton.parentElement !== row &&
-      row.contains(expandButton.parentElement)
-    ) {
-      for (
-        let next = expandButton.nextElementSibling;
-        next;
-        next = next.nextElementSibling
-      ) {
-        if (next instanceof view.HTMLElement && !next.matches(MOUNT_SELECTOR)) return next;
-      }
-      return null;
-    }
-    if (expandButton.parentElement === row) {
-      const title = row.querySelector(":scope > span[title]");
-      for (let sibling = title?.nextElementSibling ?? null; sibling; sibling = sibling.nextElementSibling) {
-        if (!(sibling instanceof view.HTMLElement) || sibling.matches(MOUNT_SELECTOR)) continue;
-        const hasMenu = [...sibling.querySelectorAll("button")].some(
-          (btn) => !btn.closest(MOUNT_SELECTOR) && !btn.hasAttribute("data-group-expand"),
-        );
-        if (hasMenu) return sibling;
+  /** The action area after the title changed shape in 0.48. Work from the row itself so this
+   * also finds the corresponding slot on a mirror, whose ancestors are extension mounts. */
+  const statusSlotOf = (row: HTMLElement): HTMLElement | null => {
+    const title = row.querySelector<HTMLElement>(":scope > span[title]");
+    if (!title) return null;
+    for (let sibling = title.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+      if (!(sibling instanceof view.HTMLElement) || sibling.matches(MOUNT_SELECTOR)) continue;
+      const menu = sibling.querySelector<HTMLButtonElement>("button:not([data-group-expand])");
+      if (!menu) continue;
+      // The menu and resting indicator share a parent, including on older group rows.
+      for (let wrapper: HTMLElement = menu; wrapper !== sibling; ) {
+        const parent = wrapper.parentElement;
+        if (!parent) break;
+        if (wrapper.previousElementSibling) return parent;
+        wrapper = parent;
       }
     }
-    return null;
+    return row;
   };
 
   /** Pins an SVG spinner animation to document time zero, matching codexhost's `StateDot`. */
@@ -3199,42 +3333,34 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
   };
 
-  /** Mounts or updates the plugin's StateDot indicator inside a native group row's trailing slot. */
-  const renderNativeStatusDot = (
-    nativeGroup: NativeGroupView,
-    state: "warning" | "ongoing",
-    count: number,
-  ): NativeStatusDot | null => {
-    const slot = trailingSlotOf(nativeGroup.groupRow, nativeGroup.layout);
-    if (!slot) return null;
-    let entry = nativeStatusDots.get(nativeGroup.rowKey);
-    if (
-      entry &&
-      (entry.row !== nativeGroup.groupRow ||
-        entry.slot !== slot ||
-        entry.layout !== nativeGroup.layout ||
-        !entry.mount.container.isConnected ||
-        entry.mount.container.parentElement !== slot)
-    ) {
-      disposeNativeStatusDot(entry);
-      entry = undefined;
+  /** The same counts feed the summary and the indicator, even when the summary is folded away. */
+  const renderStatusDot = (
+    row: HTMLElement,
+    counts: { waiting: number; running: number },
+    live: Set<HTMLElement>,
+  ): void => {
+    const state = counts.waiting > 0 ? "warning" : "ongoing";
+    const count = counts.waiting || counts.running;
+    if (count === 0 || row.querySelector('[data-group-status="warning"], [data-group-status="ongoing"]')) return;
+    const slot = statusSlotOf(row);
+    if (!slot) return;
+    let mount = statusDots.get(row);
+    if (mount && mount.container.parentElement !== slot) {
+      mount.dispose();
+      statusDots.delete(row);
+      mount = undefined;
     }
-    if (!entry) {
-      const mount = api.dom.mount(slot, "append");
-      if (!mount) return null;
+    if (!mount) {
+      const created = api.dom.mount(slot, "append");
+      if (!created) return;
+      statusDots.set(row, (mount = created));
       mount.container.classList.add(STATUS_MOUNT_CLASS);
       mount.container.setAttribute(STATUS_MOUNT_ATTRIBUTE, "");
-      mount.container.setAttribute(NATIVE_LAYOUT_ATTRIBUTE, nativeGroup.layout);
-      entry = {
-        key: nativeGroup.rowKey,
-        row: nativeGroup.groupRow,
-        slot,
-        layout: nativeGroup.layout,
-        mount,
-      };
-      nativeStatusDots.set(nativeGroup.rowKey, entry);
+      if (row.querySelector(`:scope > ${NATIVE_EXPAND_SELECTOR}`))
+        mount.container.setAttribute(NATIVE_LAYOUT_ATTRIBUTE, "role-rows");
     }
-    const container = entry.mount.container;
+    live.add(row);
+    const container = mount.container;
     const chinese = chineseLocale();
     const label = groupStatusDotLabel(state, count, chinese);
     const signature = `${state}:${label}`;
@@ -3290,8 +3416,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       }
       container.dataset.signature = signature;
     }
-    if (slot.lastElementChild !== container) slot.append(container);
-    return entry;
+    if (slot === row) {
+      const title = row.querySelector(":scope > span[title]");
+      if (title && title.nextElementSibling !== container) title.after(container);
+    } else if (slot.lastElementChild !== container) slot.append(container);
   };
 
   /** Presses and Enter/Space on a native group row's summary toggle `[data-group-expand]` without opening the group. */
@@ -4412,18 +4540,168 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return seat.place;
   };
 
+  /**
+   * codexhost 0.48+ lists a seat delegated by another seat only inside that seat's tree. Its row
+   * goes beside the other members, in the order of the group's seats; Web's row of it, with the
+   * tree under it, is hidden, and its delegator's summary stops counting it.
+   */
+  const liftNativeSeats = (
+    rowKey: string,
+    container: HTMLElement,
+    model: NestedSeats,
+    seatIndex: ReturnType<typeof indexSeatTree>,
+    style: CollapseStyle,
+    out: {
+      nextMarks: Map<Element, Mark>;
+      mirrored: Set<HTMLElement>;
+      liveRaised: Set<string>;
+      liveChildSummaries: Set<HTMLElement>;
+      raised: Map<Element, Map<string, HTMLElement>>;
+    },
+  ): void => {
+    const tops = new Map<string, HTMLElement>();
+    for (const child of container.children) {
+      if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
+      if (!child.hasAttribute("data-thread-branch")) continue;
+      const row = ownRowOfBranch(child);
+      const threadId = row ? threadIdOfRow(row, child) : null;
+      if (threadId) tops.set(threadId, child);
+    }
+    const ctx = nestedContext(out.mirrored, true, style === "summary");
+    const byThread = new Map<string, HTMLElement>();
+    // Without a reliable order of seats, lifted seats follow Web's own member rows.
+    const sequence = model.reliableOrder
+      ? model.order
+      : [...model.order.filter((id) => !model.nested.has(id)), ...[...model.nested]];
+    let previous: HTMLElement | null = model.reliableOrder ? null : ([...tops.values()].at(-1) ?? null);
+    for (const threadId of sequence) {
+      if (!model.nested.has(threadId) || tops.has(threadId)) {
+        const top = tops.get(threadId);
+        if (top && model.reliableOrder) previous = top;
+        continue;
+      }
+      const key = `${rowKey}\u0000${threadId}`;
+      let entry = raisedSeats.get(key);
+      if (entry && (entry.container !== container || !entry.mount.container.isConnected)) {
+        entry.mount.dispose();
+        raisedSeats.delete(key);
+        entry = undefined;
+      }
+      if (!entry) {
+        const mount = api.dom.mount(container, "prepend");
+        if (!mount) continue;
+        mount.container.setAttribute(RAISED_ATTRIBUTE, threadId);
+        raisedSeats.set(key, (entry = { mount, container }));
+      }
+      const wrapper = entry.mount.container;
+      // Web's class for a member branch draws the same guide stem and elbow for the copy.
+      const branchClass = `${[...tops.values()][0]?.className ?? ""} cxh-raised-seat`.trim();
+      if (wrapper.className !== branchClass) wrapper.className = branchClass;
+      if (previous) {
+        if (previous.nextElementSibling !== wrapper) previous.after(wrapper);
+      } else {
+        const first = [...container.children].find((child) => child !== wrapper);
+        if (first && wrapper.nextElementSibling !== first) first.before(wrapper);
+      }
+      previous = wrapper;
+      drawNestedBranch(wrapper, threadId, model, rowKey, 1, ctx);
+      out.liveRaised.add(key);
+      byThread.set(threadId, wrapper);
+      // Web's own row of the seat inside its delegator's tree; the copy above stands for it.
+      for (const source of seatIndex.branches.get(threadId) ?? []) {
+        if (container.contains(source)) out.nextMarks.set(source, "grouped");
+      }
+    }
+    if (byThread.size > 0) out.raised.set(container, byThread);
+    // A delegator whose children were all lifted shows no empty group of children.
+    for (const threadId of byThread.keys()) {
+      for (const source of seatIndex.branches.get(threadId) ?? []) {
+        const children = source.parentElement;
+        if (!children || children.getAttribute("role") !== "group" || !container.contains(children)) continue;
+        const shown = [...children.children].filter((child) => !child.matches(MOUNT_SELECTOR));
+        if (shown.length > 0 && shown.every((child) => out.nextMarks.get(child) === "grouped"))
+          out.nextMarks.set(children, "grouped");
+      }
+    }
+    // Delegators: their summary and arrow count only the Threads left in their tree.
+    const chinese = chineseLocale();
+    for (const branch of container.querySelectorAll<HTMLElement>(BRANCH_SELECTOR)) {
+      if (branch.closest(MOUNT_SELECTOR)) continue;
+      const row = ownRowOfBranch(branch);
+      const threadId = row ? threadIdOfRow(row, branch) : null;
+      if (!row || !threadId || model.nested.has(threadId) || !movedFrom(threadId, model)) continue;
+      const kept = retainedDescendants(threadId, model);
+      const toggle =
+        [...row.querySelectorAll<HTMLElement>("button[data-thread-icon-toggle]")].find(
+          (button) => !button.closest(MOUNT_SELECTOR),
+        ) ?? null;
+      if (toggle && kept.length === 0) out.nextMarks.set(toggle, "childless");
+      const summary = row.querySelector<HTMLElement>(`:scope > ${SUMMARY_SELECTOR}`);
+      if (!summary) continue;
+      out.nextMarks.set(summary, "grouped");
+      if (kept.length === 0) continue;
+      let mount = childSummaries.get(summary);
+      if (mount && !mount.container.isConnected) {
+        mount.dispose();
+        childSummaries.delete(summary);
+        mount = undefined;
+      }
+      if (!mount) {
+        const created = api.dom.mount(row, "append");
+        if (!created) continue;
+        created.container.classList.add("cxh-child-summary-mount");
+        const button = root.createElement("button");
+        button.type = "button";
+        button.setAttribute(CHILD_SUMMARY_ATTRIBUTE, "");
+        button.setAttribute("aria-expanded", "false");
+        const press = (event: Event): void => {
+          event.preventDefault();
+          event.stopPropagation();
+          const current = [...row.querySelectorAll<HTMLElement>("button[data-thread-icon-toggle]")].find(
+            (element) => !element.closest(MOUNT_SELECTOR),
+          );
+          current?.click();
+        };
+        button.addEventListener("click", press);
+        button.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          if (event.repeat) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          press(event);
+        });
+        created.container.append(button);
+        childSummaries.set(summary, (mount = created));
+      }
+      if (summary.nextElementSibling !== mount.container) summary.after(mount.container);
+      const button = mount.container.firstElementChild as HTMLElement;
+      const activity = descendantActivity(kept, model, treeSnapshot);
+      const signature = JSON.stringify([kept.length, activity, chinese, summary.className]);
+      if (button.dataset.signature !== signature) {
+        button.className = summary.className;
+        paintChildSummary(button, kept.length, activity.running, activity.waiting, activity.unread, chinese);
+        button.dataset.signature = signature;
+      }
+      out.liveChildSummaries.add(summary);
+    }
+  };
+
   const render = (
     rooms: readonly Room[],
     hosted: readonly HostedSeat[],
     nativeGroups: readonly NativeGroupView[],
     nativeHiddenBranches: readonly HTMLElement[],
     nativeRecentMemberIds: ReadonlyMap<Element, ReadonlySet<string>>,
+    seatIndex: ReturnType<typeof indexSeatTree> | null,
   ): void => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     const style = scope ? collapseStyle(scope) : "summary";
     const nextMarks = new Map<Element, Mark>();
     const live = new Set<string>();
     const liveNativeFooters = new Set<string>();
+    const liveStatusDots = new Set<HTMLElement>();
     const mirrored = new Set<HTMLElement>();
     for (const branch of nativeHiddenBranches) nextMarks.set(branch, "grouped");
     // Opening a member expands its group once; it can be collapsed again while the member is open.
@@ -4552,7 +4830,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           setAttribute(titleSpan, "title", rowTitle);
         }
       }
-      if (shown) renderMembers(fold, room, mirrored);
+      renderStatusDot(fold.row, room, liveStatusDots);
+      if (shown) renderMembers(fold, room, mirrored, style);
       else renderSummary(fold, room, style);
       if (focused === "arrow" && root.activeElement !== fold.arrow && fold.arrow.isConnected)
         fold.arrow.focus({ preventScroll: true });
@@ -4675,6 +4954,41 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         seatBadges.delete(row);
       }
     }
+    const raisedByContainer = new Map<Element, Map<string, HTMLElement>>();
+    const liveRaised = new Set<string>();
+    const liveChildSummaries = new Set<HTMLElement>();
+    if (enabled === true && seatIndex) {
+      for (const nativeGroup of nativeGroups) {
+        const container = nativeGroup.membersContainer;
+        if (nativeGroup.layout !== "thread-tree" || !nativeGroup.expanded || !container?.isConnected)
+          continue;
+        const model = nestedSeatsIn(
+          nativeGroup.roomId,
+          container,
+          groupsSnapshot,
+          seatIndex,
+          options.groupHandoffs?.folded(),
+        );
+        if (!model) continue;
+        liftNativeSeats(nativeGroup.rowKey, container, model, seatIndex, style, {
+          nextMarks,
+          mirrored,
+          liveRaised,
+          liveChildSummaries,
+          raised: raisedByContainer,
+        });
+      }
+    }
+    for (const [key, entry] of [...raisedSeats]) {
+      if (liveRaised.has(key)) continue;
+      entry.mount.dispose();
+      raisedSeats.delete(key);
+    }
+    for (const [summary, mount] of [...childSummaries]) {
+      if (liveChildSummaries.has(summary)) continue;
+      mount.dispose();
+      childSummaries.delete(summary);
+    }
     for (const nativeGroup of nativeGroups) {
       const membersContainer = nativeGroup.membersContainer;
       if (
@@ -4757,7 +5071,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     // plugin status dot (collapsed & expanded when host dot is idle/unread) on codexhost
     // native-expandable group rows (`recent-group:`, `group:`, `pinned-group:`).
     const liveNativeSummaries = new Set<string>();
-    const liveNativeStatusDots = new Set<string>();
     if (enabled === true && nativeGroups.length > 0) {
       const { statuses: domStatuses, parents: domParents } = collectDomThreadInfo(scope);
       const countsByRoom = new Map<string, { total: number; running: number; waiting: number } | null>();
@@ -4773,23 +5086,16 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           const mounted = renderNativeSummary(nativeGroup, counts);
           if (mounted) liveNativeSummaries.add(mounted.key);
         }
-        if (
-          nativeGroup.layout !== "unknown" &&
-          nativeActiveStatusOf(nativeGroup.groupRow) === null &&
-          (counts.waiting > 0 || counts.running > 0)
-        ) {
-          const dotState: "warning" | "ongoing" = counts.waiting > 0 ? "warning" : "ongoing";
-          const dotCount = counts.waiting > 0 ? counts.waiting : counts.running;
-          const dot = renderNativeStatusDot(nativeGroup, dotState, dotCount);
-          if (dot) liveNativeStatusDots.add(dot.key);
-        }
+        if (nativeGroup.layout !== "unknown") renderStatusDot(nativeGroup.groupRow, counts, liveStatusDots);
       }
     }
     for (const entry of [...nativeSummaries.values()]) {
       if (!liveNativeSummaries.has(entry.key)) disposeNativeSummary(entry);
     }
-    for (const entry of [...nativeStatusDots.values()]) {
-      if (!liveNativeStatusDots.has(entry.key)) disposeNativeStatusDot(entry);
+    for (const [row, mount] of statusDots) {
+      if (liveStatusDots.has(row)) continue;
+      mount.dispose();
+      statusDots.delete(row);
     }
     const watched = new Set<Element>();
     for (const room of rooms) {
@@ -4908,6 +5214,13 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         nativeGroups,
         nativeRecentMemberIds,
         failedNativeFooters,
+        raisedSeats: raisedByContainer,
+        raisedRevision: [...raisedByContainer.entries()]
+          .map(([container, byThread]) => {
+            const lifted = [...container.querySelectorAll(`[${GROUPED_MARK}]`)].length;
+            return `${[...byThread.keys()].join(",")}:${String(lifted)}`;
+          })
+          .join("|"),
         rememberedRoomOf: (threadId) => seatHistory.roomOf(threadId),
       });
     }
@@ -4924,6 +5237,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       planned?.nativeGroups ?? [],
       planned?.nativeHiddenBranches ?? [],
       planned?.nativeRecentMemberIds ?? new Map(),
+      planned?.seatIndex ?? null,
     );
   };
 
@@ -5000,6 +5314,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const stopClaims = options.claims?.subscribe(schedule);
   const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
   const stopOrphans = options.groupHandoffs?.subscribeOrphanFormer(schedule);
+  const stopFolded = options.groupHandoffs?.subscribeFolded(schedule);
   const stopHandoffs = options.groupHandoffs?.subscribeHandoffs(schedule);
   let stopSession: (() => void) | undefined;
   const sessionApi = (api as WebExtensionApi & SettingsApi).session;
@@ -5127,6 +5442,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     stopClaims?.();
     stopOpens?.();
     stopOrphans?.();
+    stopFolded?.();
     stopHandoffs?.();
     stopSession?.();
     root.removeEventListener("click", onNativeAvatarClick, true);
@@ -5156,7 +5472,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     for (const seat of [...seats.values()]) disposeSeat(seat);
     for (const footer of [...nativeFooters.values()]) disposeNativeFooter(footer);
     for (const entry of [...nativeSummaries.values()]) disposeNativeSummary(entry);
-    for (const entry of [...nativeStatusDots.values()]) disposeNativeStatusDot(entry);
+    for (const mount of statusDots.values()) mount.dispose();
+    statusDots.clear();
+    for (const entry of raisedSeats.values()) entry.mount.dispose();
+    raisedSeats.clear();
+    for (const mount of childSummaries.values()) mount.dispose();
+    childSummaries.clear();
     failedRememberedAvatars.clear();
     for (const entry of seatBadges.values()) entry.mount.dispose();
     seatBadges.clear();

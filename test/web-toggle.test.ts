@@ -222,3 +222,26 @@ describe("the agent icon of a parent on Web", () => {
     for (const selector of selectors) expect(selector, selector).not.toMatch(/\.[a-zA-Z_]/u);
   });
 });
+
+describe("S8c childless delegator icon toggle CSS", () => {
+  it("makes only a childless-marked icon toggle inert, so presses and hovers reach the row", async () => {
+    const { readFileSync } = await import("node:fs");
+    const css = readFileSync("src/web/web.css", "utf8");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].map(([, selector, body]) => ({
+      selector: selector!.replace(/\/\*[\s\S]*?\*\//gu, "").trim(),
+      body: body!,
+    }));
+    const inert = rules.filter((rule) => /pointer-events:\s*none/u.test(rule.body) && /childless/u.test(rule.selector));
+    expect(inert).toHaveLength(1);
+    const rule = inert[0]!;
+    expect(rule.body).toMatch(/cursor:\s*inherit/u);
+    // Every selector in the list targets the icon toggle itself, and only with a childless mark.
+    const parts = rule.selector.split(/,(?![^()]*\))/u).map((part) => part.trim());
+    for (const part of parts) {
+      expect(part).toMatch(/\[data-thread-icon-toggle\]/u);
+      expect(part).toMatch(/childless\]$/u);
+    }
+    expect(parts.join(" ")).toContain("data-cx-ext-sidebar-thread-tree-childless");
+    expect(parts.join(" ")).toContain("data-cxh-childless");
+  });
+});

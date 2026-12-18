@@ -628,6 +628,50 @@ function leftovers(): string[] {
   return found;
 }
 
+describe("codexhost 0.49 sidebar order blocks", () => {
+  it("preserves Recent member hiding, group summaries and Pinned handoff scope as blocks move", async () => {
+    const room = { room: STAR, members: [{ id: "reed" }] };
+    const page = sidebar048({
+      pinned: { threads: [{ id: "reed" }, { id: "cedar" }, { id: "elm" }] },
+      recent: [
+        { room }, { thread: { id: "reed", group: STAR.name, groupId: STAR.id } },
+        { thread: { id: "cedar" } }, { thread: { id: "elm" } },
+        { thread: { id: "oak", expanded: true, children: [{ id: "acorn", current: true }] } },
+      ],
+      groupChats: [room],
+    });
+    const wrap = (child: Element, key: string) => {
+      const block = document.createElement("div");
+      block.setAttribute("data-sidebar-order-block", key);
+      const heading = document.createElement("div");
+      heading.setAttribute("data-sidebar-order-handle", "");
+      child.before(block);
+      block.append(heading, child);
+      return block;
+    };
+    const groups = wrap(must(page.region.querySelector('[data-slot$="groups.section"]'), "groups"), "groups");
+    const recent = wrap(must(page.recentList.parentElement, "recent"), "recents");
+    fullWebApi(makeTree({ reed: {}, cedar: {}, elm: {}, oak: {}, acorn: {} }, {
+      elm: { sourceThreadId: "cedar", createdAtMs: 100 },
+    }, { acorn: "oak" }), { open: "acorn", settings: { pathColor: "accent" }, groups: makeGroups({
+      groups: { [STAR.id]: { roomId: STAR.id, title: STAR.name } },
+      memberships: { reed: [{ roomId: STAR.id, memberId: "seat-reed", displayName: "Reed", status: "active" }] },
+    }) });
+    for (const first of [recent, groups]) {
+      const second = first === recent ? groups : recent;
+      page.region.append(first, second);
+      await settle();
+      expect(grouped(page.branchOf("reed"))).toBe(true);
+      expect(grouped(page.pinnedBranchOf("reed"))).toBe(false);
+      expect(page.groupOf(`recent-group:${STAR.id}`).row.querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话");
+      expect(page.groupOf(`group:${STAR.id}`).row.querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话");
+      expect(page.pinnedBranchOf("elm").querySelector("[data-handoff-fold]")).toBeTruthy();
+      expect(page.recentList.querySelectorAll('[data-handoff-fold="cedar"]')).toHaveLength(1);
+      expect(page.branchOf("acorn").hasAttribute(`${MARK}path-turn`)).toBe(true);
+    }
+  });
+});
+
 describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
   it("Rule 1 (safety): never hides Recent member or former-seat rows when native group structure is unrecognized", async () => {
     const page = sidebar048({
@@ -1027,15 +1071,29 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
       "recent footer",
     );
     expect(footerBtn.textContent).toBe("群里还有 1 个已转接会话 · 1 待处理");
-    // Last depth-1 member gets guide-end because the footer follows it inside [data-thread-guide].
+    // S8: review-cur and check-cur, delegated by base-cur, are lifted beside the other members in
+    // seat order; the last of them gets guide-end because the footer follows it.
+    const raisedIn = (members: HTMLElement, id: string) =>
+      must(members.querySelector<HTMLElement>(`:scope > [data-cxh-raised-seat="${id}"]`), `raised ${id}`);
     expect(
-      guideEnd(
-        must(recentMembers.querySelector(':scope > [data-thread-branch="polish-cur"]'), "polish branch"),
-      ),
-    ).toBe(true);
+      [...recentMembers.children]
+        .map((child) => child.getAttribute("data-cxh-raised-seat") ?? child.getAttribute("data-thread-branch"))
+        .filter(Boolean),
+    ).toEqual(["base-cur", "polish-cur", "review-cur", "check-cur"]);
+    expect(guideEnd(raisedIn(recentMembers, "check-cur"))).toBe(true);
+    expect(guideEnd(must(recentMembers.querySelector(':scope > [data-thread-branch="polish-cur"]'), "polish"))).toBe(false);
+    expect(raisedIn(recentMembers, "check-cur").querySelector(".cxh-handoff [data-handoff-fold]")?.textContent).toBe(
+      "1 个已转接会话",
+    );
+    // S8b: base-cur keeps nothing it would show once expanded (two seats lifted, two earlier
+    // Threads under review-cur's line): no summary line, and its arrow is hidden.
+    const baseRow = must(recentMembers.querySelector<HTMLElement>(':scope > [data-thread-branch="base-cur"] [data-row-key]'), "base row");
+    expect(grouped(must(baseRow.querySelector(":scope > [data-thread-summary]"), "base summary"))).toBe(true);
+    expect(baseRow.querySelector("[data-cxh-child-summary]")).toBeNull();
+    expect(baseRow.querySelector("[data-thread-icon-toggle]")?.hasAttribute(`${MARK}childless`)).toBe(true);
 
-    // Expand base-cur in Recent: review-cur and check-cur stay nested inside base-cur (not hoisted),
-    // review-old-1 & review-old-2 hide in place under base-cur, and appear ONLY under review-cur.
+    // Expand base-cur in Recent: Web's own rows of review-cur and check-cur under base-cur are hidden,
+    // review-old-1 & review-old-2 hide in place under base-cur, and appear ONLY under lifted review-cur.
     recentCtrl.setMemberExpanded("base-cur", true);
     await settle();
     await settle();
@@ -1046,11 +1104,15 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
     );
     expect(hidden(must(baseChildren.querySelector('[data-thread-branch="review-old-1"]'), "old1"))).toBe(true);
     expect(hidden(must(baseChildren.querySelector('[data-thread-branch="review-old-2"]'), "old2"))).toBe(true);
-    const checkBranch = must(baseChildren.querySelector<HTMLElement>(':scope > [data-thread-branch="check-cur"]'), "check");
-    expect(guideEnd(checkBranch)).toBe(true);
-    expect(checkBranch.querySelector(".cxh-handoff [data-handoff-fold]")?.textContent).toBe("1 个已转接会话");
+    expect(grouped(must(baseChildren.querySelector(':scope > [data-thread-branch="check-cur"]'), "check"))).toBe(true);
+    expect(grouped(must(baseChildren.querySelector(':scope > [data-thread-branch="review-cur"]'), "review"))).toBe(true);
+    // Every child of base-cur is lifted or folded under its seat: no empty group of children stays.
+    expect(hidden(baseChildren)).toBe(true);
+    expect(raisedIn(recentMembers, "check-cur").querySelector(".cxh-handoff [data-handoff-fold]")?.textContent).toBe(
+      "1 个已转接会话",
+    );
 
-    const reviewBranch = must(baseChildren.querySelector<HTMLElement>(':scope > [data-thread-branch="review-cur"]'), "review");
+    const reviewBranch = raisedIn(recentMembers, "review-cur");
     const reviewFoldBtn = must(reviewBranch.querySelector<HTMLButtonElement>(".cxh-handoff [data-handoff-fold]"), "review fold");
     expect(reviewFoldBtn.textContent).toBe("2 个已转接会话");
     reviewFoldBtn.click();
@@ -1062,14 +1124,14 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
       `recent-group:${DESIGN.id}:review-old-2`,
       `recent-group:${DESIGN.id}:review-old-1`,
     ]);
-    // Nested depth-2 alignment (48px).
+    // Aligned with the lifted seat's own depth-1 row (24px).
     expect(
       reviewBranch
         .querySelector<HTMLElement>(`[data-cxh-row-key="recent-group:${DESIGN.id}:review-old-2"]`)
         ?.style.getPropertyValue("--dsh-thread-indent"),
-    ).toBe("48px");
+    ).toBe("24px");
 
-    // Group Chats section (already expanded base-cur) also gets nested seat folds, hides old siblings, and shows footer.
+    // Group Chats section (already expanded base-cur) also lifts the seats, hides old siblings, and shows footer.
     // Because seat-review was expanded above, Group Chats mirrors its expanded state with the 2 rows.
     const chatMembers = must(page.groupOf(`group:${DESIGN.id}`).membersGroup(), "group chats members");
     expect(
@@ -1083,15 +1145,11 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
       ),
     ).toBe(true);
     expect(
-      chatMembers.querySelector('[data-thread-branch="review-cur"] .cxh-handoff [data-handoff-fold]')
-        ?.textContent,
+      raisedIn(chatMembers, "review-cur").querySelector(".cxh-handoff [data-handoff-fold]")?.textContent,
     ).toBe("收起已转接会话");
+    expect(raisedIn(chatMembers, "review-cur").querySelectorAll(".cxh-handoff-unit")).toHaveLength(2);
     expect(
-      chatMembers.querySelectorAll('[data-thread-branch="review-cur"] .cxh-handoff-unit'),
-    ).toHaveLength(2);
-    expect(
-      chatMembers.querySelector('[data-thread-branch="check-cur"] .cxh-handoff [data-handoff-fold]')
-        ?.textContent,
+      raisedIn(chatMembers, "check-cur").querySelector(".cxh-handoff [data-handoff-fold]")?.textContent,
     ).toBe("1 个已转接会话");
     expect(
       chatMembers.querySelector(".cxh-native-group-former .cxh-group-former-summary")?.textContent,
@@ -1375,7 +1433,8 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
 
     const members = must(ctrl.membersGroup(), "members");
     expect(members.querySelectorAll('[data-thread-branch="polish-cur"] .cxh-handoff')).toHaveLength(1);
-    expect(members.querySelectorAll('[data-thread-branch="review-cur"] .cxh-handoff')).toHaveLength(1);
+    // S8: review-cur's seat history follows it to its lifted row beside the other members.
+    expect(members.querySelectorAll('[data-cxh-raised-seat="review-cur"] .cxh-handoff')).toHaveLength(1);
     expect(members.querySelectorAll('[data-thread-branch="base-cur"] > .hoverCard [data-cxh-seat-badge]')).toHaveLength(1);
 
     // Collapse then re-expand: everything cleans up on collapse and re-mounts cleanly on expand.
@@ -1389,7 +1448,8 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
     await settle();
     await settle();
     expect(members.querySelectorAll('[data-thread-branch="polish-cur"] .cxh-handoff')).toHaveLength(1);
-    expect(members.querySelectorAll('[data-thread-branch="review-cur"] .cxh-handoff')).toHaveLength(1);
+    // S8: review-cur's seat history follows it to its lifted row beside the other members.
+    expect(members.querySelectorAll('[data-cxh-raised-seat="review-cur"] .cxh-handoff')).toHaveLength(1);
 
     host.stop();
     expect(leftovers()).toEqual([]);
@@ -1707,5 +1767,287 @@ describe("codexhost 0.48 GroupThreadTreeBranch support (0.6.8 / S4)", () => {
     expect(host.openThread).toHaveBeenCalledTimes(2);
     placeholderRow.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
     expect(host.openThread).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("S8 native seat projection", () => {
+  const child = (id: string): ThreadSpec => ({ id, title: id });
+  const seats = (ids: string[]) => makeGroups({
+    groups: { [STAR.id]: { roomId: STAR.id, title: STAR.name } },
+    memberships: Object.fromEntries(ids.map(id => [id, [
+      { roomId: STAR.id, memberId: "seat-" + id, displayName: "Seat " + id, status: "active" },
+    ]])),
+    formerMemberships: { previous: [{ roomId: STAR.id, memberId: "seat-ember", displayName: "Seat ember" }] },
+  });
+  const raisedSeat = (el: Element, id: string) =>
+    must(el.querySelector<HTMLElement>(`:scope > [data-cxh-raised-seat="${id}"]`), "raised " + id);
+  const raised = (el: Element, id: string) =>
+    must(el.querySelector<HTMLElement>(`:scope > [data-cxh-raised-seat="${id}"]`), "raised " + id);
+  const ids = (el: Element) =>
+    [...el.children].map(branch =>
+      branch.getAttribute("data-cxh-raised-seat") ?? branch.getAttribute("data-thread-branch")).filter(Boolean);
+
+  for (const prefix of ["recent-group", "group", "pinned-group"]) {
+    it(`lists lifted seats in roster order in ${prefix} and switches from drawn rows to live mirrors`, async () => {
+      const base = { ...child("atlas"), expanded: false, children: [child("ember"), child("pearl")] };
+      const spec = { room: STAR, expanded: true, members: [base, child("dune")] };
+      const page = sidebar048(prefix === "recent-group" ? { recent: [{ room: spec }] } :
+        prefix === "group" ? { groupChats: [spec] } : { pinned: { groups: [spec] } });
+      const ctrl = page.groupOf(prefix + ":" + STAR.id);
+      const host = fullWebApi(makeTree({ atlas: {}, dune: {}, ember: {}, pearl: {}, previous: {} },
+        {}, { ember: "atlas", pearl: "atlas" }), { groups: seats(["ember", "atlas", "pearl", "dune"]) });
+      await settle();
+      await settle();
+      const group = must(ctrl.membersGroup(), "members");
+      expect(ids(group)).toEqual(["ember", "atlas", "pearl", "dune"]);
+      const copy = raised(group, "ember");
+      const row = must(copy.querySelector<HTMLElement>("[data-cxh-row-key]"), "drawn seat");
+      expect(row.getAttribute("data-thread-depth")).toBe("1");
+      expect(row.querySelector("[data-cxh-seat-badge]")?.textContent).toBe("Seat ember");
+      row.click();
+      expect(host.openThread).toHaveBeenCalledWith("ember");
+      expect(copy.querySelector("[data-handoff-fold]")?.textContent).toBe("1 个已转接会话");
+      const baseRow = must(group.querySelector('[data-row-key$=":atlas"]'), "atlas");
+      expect(baseRow.querySelector('[data-thread-summary]')?.hasAttribute(MARK + "grouped")).toBe(true);
+      expect(baseRow.querySelector('[data-cxh-child-summary]')).toBeNull();
+      expect(baseRow.querySelector("[data-thread-icon-toggle]")?.hasAttribute(MARK + "childless")).toBe(true);
+      ctrl.setMemberExpanded("atlas", true);
+      await settle();
+      await settle();
+      expect(grouped(must(group.querySelector('[data-thread-branch="atlas"] > [role="group"]'), "atlas children"))).toBe(true);
+      for (const id of ["ember", "pearl"]) {
+        const source = must(group.querySelector<HTMLElement>(`[data-thread-branch="atlas"] [data-thread-branch="${id}"]`), "original branch");
+        expect(grouped(source)).toBe(true);
+        const originalRow = must(source.querySelector<HTMLElement>("[data-row-key]"), "original seat");
+        const click = vi.fn(), menu = vi.fn();
+        originalRow.addEventListener("click", click);
+        originalRow.addEventListener("contextmenu", menu);
+        const mirror = must(raised(group, id).querySelector<HTMLElement>("[data-cxh-row-key]"), "mirrored seat");
+        mirror.click();
+        mirror.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        expect(click).toHaveBeenCalledTimes(1);
+        expect(menu).toHaveBeenCalledTimes(1);
+      }
+      expect(host.openThread).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it("subtracts whole moved subtrees from a delegator summary and delegates the replacement's keyboard toggle", async () => {
+    const base = { ...child("atlas"), expanded: false, children: [child("ordinary"), child("ember"), child("pearl")] };
+    const page = sidebar048({ recent: [{ room: { room: STAR, expanded: true, members: [base] } }] });
+    const group = must(page.groupOf("recent-group:" + STAR.id).membersGroup(), "members");
+    const summary = must(group.querySelector<HTMLElement>("button[data-thread-summary]"), "native summary");
+    summary.textContent = "4 个子会话 · 2 运行中 · 1 待批准";
+    fullWebApi(makeTree({ atlas: {}, ordinary: {status:"running"}, ember: {status:"waiting"},
+      pearl: {}, leaf: {status:"running"} }, {}, { ordinary: "atlas", ember: "atlas", pearl: "atlas", leaf: "ember" }),
+      { groups: seats(["atlas","ember","pearl"]) });
+    await settle();
+    const replacement = must(group.querySelector<HTMLElement>('[data-row-key$=":atlas"] [data-cxh-child-summary]'), "filtered summary");
+    expect(replacement.textContent).toBe("1 个子会话 · 1 运行中");
+    expect(grouped(summary)).toBe(true);
+    const emberRow = must(raisedSeat(group, "ember").querySelector<HTMLElement>("[data-cxh-row-key]"), "ember");
+    const emberSummary = must(emberRow.querySelector<HTMLElement>("[data-thread-summary]"), "ember summary");
+    expect(emberSummary.textContent).toBe("1 个子会话 · 1 运行中");
+    emberSummary.click();
+    await settle();
+    expect(raisedSeat(group, "ember").querySelector('[data-thread-branch="leaf"] [data-cxh-row-key]')).not.toBeNull();
+    must(raisedSeat(group, "ember").querySelector<HTMLElement>("button[data-cxh-nested-toggle]"), "ember toggle").click();
+    await settle();
+    expect(raisedSeat(group, "ember").querySelector('[data-thread-branch="leaf"]')).toBeNull();
+    replacement.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles:true, cancelable:true }));
+    await settle();
+    expect(group.querySelector('[data-row-key$=":atlas"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(group.querySelector('[data-thread-branch="ordinary"]')?.hasAttribute(MARK + "grouped")).toBe(false);
+  });
+
+  it("hides nothing for nested seats when the expanded group's structure is unrecognized", async () => {
+    const page = sidebar048({ recent: [{ room: { room: STAR, expanded: true, layout: "unknown-expanded",
+      members: [{ ...child("atlas"), children: [child("ember")] }] } }] });
+    fullWebApi(makeTree({ atlas: {}, ember: {} }, {}, { ember: "atlas" }), { groups: seats(["ember", "atlas"]) });
+    await settle();
+    await settle();
+    const branch = page.groupOf("recent-group:" + STAR.id).branchEl;
+    expect(branch.querySelector("[data-cxh-raised-seat]")).toBeNull();
+    expect(branch.querySelector(`[${MARK}grouped], [${MARK}childless]`)).toBeNull();
+  });
+
+  it("counts only the children a delegator still shows when another seat's earlier Thread sits under it", async () => {
+    const base = { ...child("atlas"), expanded: false, children: [child("ordinary"), child("cinder")] };
+    const page = sidebar048({ recent: [{ room: { room: STAR, expanded: true, members: [base, child("dune")] } }] });
+    const group = must(page.groupOf("recent-group:" + STAR.id).membersGroup(), "members");
+    const summary = must(group.querySelector<HTMLElement>("button[data-thread-summary]"), "native summary");
+    summary.textContent = "2 个子会话 · 1 运行中";
+    fullWebApi(makeTree({ atlas: {}, dune: {}, ordinary: {}, cinder: { status: "running" } }, {},
+      { ordinary: "atlas", cinder: "atlas" }), { groups: makeGroups({
+        groups: { [STAR.id]: { roomId: STAR.id, title: STAR.name } },
+        memberships: Object.fromEntries(["atlas", "dune"].map(id => [id, [
+          { roomId: STAR.id, memberId: "seat-" + id, displayName: "Seat " + id, status: "active" }]])),
+        formerMemberships: { cinder: [{ roomId: STAR.id, memberId: "seat-dune", displayName: "Seat dune" }] },
+      }) });
+    await settle();
+    await settle();
+    expect(group.querySelector("[data-cxh-raised-seat]")).toBeNull();
+    expect(grouped(summary)).toBe(true);
+    expect(group.querySelector('[data-row-key$=":atlas"] [data-cxh-child-summary]')?.textContent).toBe("1 个子会话");
+  });
+
+  it("leaves a native group without nested seats alone", async () => {
+    const base = { ...child("atlas"), expanded: false, children: [child("ordinary")] };
+    const page = sidebar048({ recent: [{ room: { room: STAR, expanded: true, members: [base] } }] });
+    const group = must(page.groupOf("recent-group:" + STAR.id).membersGroup(), "members");
+    fullWebApi(makeTree({atlas:{}, ordinary:{}}, {}, {ordinary:"atlas"}), {groups:seats(["atlas"])});
+    await settle();
+    expect(group.querySelector("[data-cxh-raised-seat]")).toBeNull();
+    expect(grouped(must(group.querySelector("[data-thread-summary]"), "native summary"))).toBe(false);
+  });
+});
+
+describe("copied former seats keep their child guides under their own row (F1)", () => {
+  const guideIndentOf = (branch: Element) =>
+    must(
+      branch.querySelector<HTMLElement>(':scope > [role="group"][data-thread-guide]'),
+      "copied guide container",
+    ).style.getPropertyValue("--dsh-thread-guide-indent");
+
+  it("a seat's handed-off fold: an old session copied with its two expanded children moves its guide with its row", async () => {
+    const page = sidebar048({
+      recent: [
+        {
+          room: {
+            room: DESIGN,
+            expanded: true,
+            members: [{ id: "polish-cur", title: "校对现行" }],
+          },
+        },
+        {
+          thread: {
+            id: "polish-old",
+            title: "校对旧座",
+            children: [
+              { id: "polish-old-kid-a", title: "旧座子会话甲" },
+              { id: "polish-old-kid-b", title: "旧座子会话乙" },
+            ],
+          },
+        },
+      ],
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "polish-cur": { title: "校对现行", updatedAtMs: 900 },
+          "polish-old": { title: "校对旧座", updatedAtMs: 500 },
+          "polish-old-kid-a": { title: "旧座子会话甲", updatedAtMs: 400 },
+          "polish-old-kid-b": { title: "旧座子会话乙", updatedAtMs: 300 },
+        },
+        {},
+        { "polish-old-kid-a": "polish-old", "polish-old-kid-b": "polish-old" },
+      ),
+      {
+        open: null,
+        groups: makeGroups({
+          groups: { [DESIGN.id]: { roomId: DESIGN.id, title: DESIGN.name } },
+          memberships: {
+            "polish-cur": [{ roomId: DESIGN.id, memberId: "seat-polish", displayName: "校对", status: "active" }],
+          },
+          formerMemberships: {
+            "polish-old": [{ roomId: DESIGN.id, memberId: "seat-polish", displayName: "校对" }],
+          },
+        }),
+      },
+    );
+    await settle();
+    await settle();
+
+    const membersGroup = must(page.groupOf(`recent-group:${DESIGN.id}`).membersGroup(), "members group");
+    const polishBranch = must(
+      membersGroup.querySelector<HTMLElement>(':scope > [data-thread-branch="polish-cur"]'),
+      "polish branch",
+    );
+    must(polishBranch.querySelector<HTMLButtonElement>(".cxh-handoff [data-handoff-fold]"), "fold").click();
+    await settle();
+
+    const copiedRow = must(
+      polishBranch.querySelector<HTMLElement>('.cxh-handoff-unit [data-cxh-row-key="recent:polish-old"]'),
+      "copied old row",
+    );
+    const rowIndent = copiedRow.style.getPropertyValue("--dsh-thread-indent");
+    expect(rowIndent).toBe("24px");
+    const copiedBranch = must(copiedRow.closest<HTMLElement>('[data-thread-branch="polish-old"]'), "copy");
+    expect(guideIndentOf(copiedBranch)).toBe(rowIndent);
+    expect(
+      must(
+        copiedBranch.querySelector<HTMLElement>('[data-cxh-row-key="recent:polish-old-kid-a"]'),
+        "copied child",
+      ).style.getPropertyValue("--dsh-thread-indent"),
+    ).toBe("48px");
+    // Web's own branch keeps its own guide.
+    expect(guideIndentOf(page.branchOf("polish-old"))).toBe("0px");
+  });
+
+  it("the 0.48 thread-tree group footer: a removed member copied with its expanded children moves its guide with its row", async () => {
+    const page = sidebar048({
+      recent: [
+        {
+          room: {
+            room: DESIGN,
+            expanded: true,
+            members: [{ id: "base-cur", title: "总控会话" }],
+          },
+        },
+        {
+          thread: {
+            id: "removed-old",
+            title: "已移出旧会话",
+            children: [
+              { id: "removed-kid-a", title: "移出子会话甲" },
+              { id: "removed-kid-b", title: "移出子会话乙" },
+            ],
+          },
+        },
+      ],
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "base-cur": { title: "总控会话", updatedAtMs: 900 },
+          "removed-old": { title: "已移出旧会话", updatedAtMs: 500 },
+          "removed-kid-a": { title: "移出子会话甲", updatedAtMs: 400 },
+          "removed-kid-b": { title: "移出子会话乙", updatedAtMs: 300 },
+        },
+        {},
+        { "removed-kid-a": "removed-old", "removed-kid-b": "removed-old" },
+      ),
+      {
+        groups: makeGroups({
+          groups: { [DESIGN.id]: { roomId: DESIGN.id, title: DESIGN.name } },
+          memberships: {
+            "base-cur": [{ roomId: DESIGN.id, memberId: "seat-base", displayName: "主笔", status: "active" }],
+            "removed-old": [{ roomId: DESIGN.id, memberId: "seat-a", displayName: "排版", status: "removed" }],
+          },
+          formerMemberships: {},
+        }),
+      },
+    );
+    await settle();
+    await settle();
+
+    const recentGroup = page.groupOf(`recent-group:${DESIGN.id}`);
+    must(
+      recentGroup.branchEl.querySelector<HTMLButtonElement>(".cxh-group-former-summary"),
+      "footer summary",
+    ).click();
+    await settle();
+
+    const copiedRow = must(
+      recentGroup.branchEl.querySelector<HTMLElement>(
+        '.cxh-group-former-row [data-cxh-row-key="recent:removed-old"]',
+      ),
+      "copied footer row",
+    );
+    const rowIndent = copiedRow.style.getPropertyValue("--dsh-thread-indent");
+    expect(rowIndent).toBe("24px");
+    const copiedBranch = must(copiedRow.closest<HTMLElement>('[data-thread-branch="removed-old"]'), "copy");
+    expect(guideIndentOf(copiedBranch)).toBe(rowIndent);
+    expect(guideIndentOf(page.branchOf("removed-old"))).toBe("0px");
   });
 });

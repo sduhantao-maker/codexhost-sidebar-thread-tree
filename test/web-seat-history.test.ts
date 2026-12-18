@@ -602,14 +602,24 @@ describe("seat history folding via watchGroups (0.6.8)", () => {
     // Group footer does not exist.
     expect(formerFoldOf(page.itemOf(DESIGN.id))).toBeNull();
 
-    // Leader's own Web summary count text is untouched.
+    // S8: review-cur and qa-cur, delegated by the leader, stand beside it in seat order; the
+    // leader's summary stops counting them.
+    const fold = must(page.itemOf(DESIGN.id).querySelector<HTMLElement>(".cxh-group-members"), "members");
+    expect([...fold.children].map((child) => (child as HTMLElement).dataset.thread)).toEqual([
+      "lead-cur",
+      "review-cur",
+      "qa-cur",
+    ]);
     const leadWrapper = must(
-      page.itemOf(DESIGN.id).querySelector<HTMLElement>('.cxh-group-member[data-thread="lead-cur"]'),
+      fold.querySelector<HTMLElement>('.cxh-group-member[data-thread="lead-cur"]'),
       "lead-cur wrapper",
     );
-    expect(leadWrapper.querySelector("[data-thread-summary]")?.textContent).toBe("4 个子会话");
+    // S8b: what is left under the leader (review-old-c1, review-old-c2) shows under review-cur's
+    // handed-off line, so the leader's copy shows no summary line.
+    const leadSummary = leadWrapper.querySelector<HTMLElement>("[data-thread-summary]");
+    expect(leadSummary === null || leadSummary.hidden).toBe(true);
 
-    // In leader's mirrored children, the two sibling former seats are hidden; only review-cur and qa-cur show.
+    // In leader's mirrored children, the lifted seats are gone and the two sibling former seats hidden.
     const mirroredChildrenGroup = must(
       leadWrapper.querySelector<HTMLElement>(':scope > [data-thread-branch="lead-cur"] > [role="group"]'),
       "lead mirrored children group",
@@ -618,10 +628,8 @@ describe("seat history folding via watchGroups (0.6.8)", () => {
       (child): child is HTMLElement =>
         child.hasAttribute("data-thread-branch") && !child.hasAttribute("data-cxh-hidden"),
     );
-    expect(visibleDirectChildren.map((el) => el.getAttribute("data-thread-branch"))).toEqual([
-      "review-cur",
-      "qa-cur",
-    ]);
+    expect(visibleDirectChildren).toEqual([]);
+    expect(mirroredChildrenGroup.querySelector('[data-thread-branch="review-cur"]')).toBeNull();
     expect(
       mirroredChildrenGroup
         .querySelector('[data-thread-branch="review-old-c1"]')
@@ -632,17 +640,11 @@ describe("seat history folding via watchGroups (0.6.8)", () => {
         .querySelector('[data-thread-branch="review-old-c2"]')
         ?.hasAttribute("data-cxh-hidden"),
     ).toBe(true);
-    // qa-cur is now the last visible sibling, so its guide ends cleanly.
-    expect(
-      mirroredChildrenGroup
-        .querySelector('[data-thread-branch="qa-cur"]')
-        ?.hasAttribute("data-cxh-guide-end"),
-    ).toBe(true);
 
-    // Under review-cur sits one handed-off line "3 个已转接会话".
+    // Under the lifted review-cur sits one handed-off line "3 个已转接会话".
     const reviewBranch = must(
-      mirroredChildrenGroup.querySelector<HTMLElement>(':scope > [data-thread-branch="review-cur"]'),
-      "mirrored review-cur branch",
+      fold.querySelector<HTMLElement>('.cxh-group-member[data-thread="review-cur"]'),
+      "lifted review-cur",
     );
     const foldButton = must(
       reviewBranch.querySelector<HTMLButtonElement>("[data-handoff-fold]"),
@@ -658,12 +660,12 @@ describe("seat history folding via watchGroups (0.6.8)", () => {
     ].map((row) => row.getAttribute("data-cxh-row-key"));
     expect(keys).toEqual(["recent:review-old-c2", "recent:review-old-top", "recent:review-old-c1"]);
 
-    // Top-level former seat aligns its thread indent with the delegated incumbent row (24px).
+    // The former seats align their thread indent with the lifted incumbent's member-level row.
     const topCopyRow = must(
       reviewBranch.querySelector<HTMLElement>('[data-cxh-row-key="recent:review-old-top"]'),
       "top copy row",
     );
-    expect(topCopyRow.style.getPropertyValue("--dsh-thread-indent")).toBe("24px");
+    expect(topCopyRow.style.getPropertyValue("--dsh-thread-indent")).toBe("0px");
 
     const clicks: string[] = [];
     page.rowOf("review-old-c2").addEventListener("click", () => clicks.push("c2"));

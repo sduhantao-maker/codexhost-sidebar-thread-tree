@@ -108,7 +108,10 @@
  * as on Web's guides.
  */
 [role="group"][data-thread-guide]
-  > [data-thread-branch]:is([data-cx-ext-sidebar-thread-tree-guide-end], [data-cxh-guide-end])::before {
+  > :is([data-thread-branch], [data-cxh-raised-seat]):is(
+    [data-cx-ext-sidebar-thread-tree-guide-end],
+    [data-cxh-guide-end]
+  )::before {
   --dsh-thread-guide-stem-end: 8px;
   bottom: calc(100% - var(--dsh-thread-icon-center-y, 16px));
   mask-size: 1px calc(100% - 8px), 100% 8px;
@@ -667,15 +670,9 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   outline-offset: -2px;
 }
 
-/*
- * Plugin status dot on codexhost native-expandable group rows (`recent-group:`, `group:`,
- * `pinned-group:`) when codexhost's own dot is idle/unread while former seats, earlier handoff
- * sessions, or their delegated descendants are waiting or running (group-web.ts). Matches
- * codexhost's `StateDot` and `GroupSidebar.module.css` placement/hover behavior without mutating
- * any host DOM node: CSS `:has(> .cxh-group-status-mount)` hides the host's resting meta cluster
- * while leaving the menu trigger button intact.
- */
-:has(> .cxh-group-status-mount) > :not([data-cx-web-ext-mount], button, :has(button)) {
+/* A trailing action slot shows either its resting meta or the plugin dot. A drawn row
+ * has no actions and places its dot directly after the title. */
+:not([role="treeitem"]):has(> .cxh-group-status-mount) > :not([data-cx-web-ext-mount], button, :has(button)) {
   display: none !important;
 }
 
@@ -753,7 +750,7 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   }
 }
 
-[role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+[role="treeitem"][data-group-room-id]:not([data-cxh-group-drawn]):is(
     :hover,
     :focus-visible,
     :has(:focus-visible),
@@ -765,7 +762,7 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   pointer-events: none;
 }
 
-[role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+[role="treeitem"][data-group-room-id]:not([data-cxh-group-drawn]):is(
     :hover,
     :focus-visible,
     :has(:focus-visible),
@@ -788,7 +785,7 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
 
 @media (hover: none), (pointer: coarse) {
   .cxh-group-status-mount,
-  [role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+  [role="treeitem"][data-group-room-id]:not([data-cxh-group-drawn]):is(
       :hover,
       :focus-visible,
       :has(:focus-visible),
@@ -805,7 +802,7 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
 
 [data-phone-drawer] [data-cxh-group-status-mount],
 [data-phone-drawer]
-  [role="treeitem"][data-group-room-id]:not([data-cxh-group-row]):is(
+  [role="treeitem"][data-group-room-id]:not([data-cxh-group-drawn]):is(
     :hover,
     :focus-visible,
     :has(:focus-visible),
@@ -817,6 +814,11 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+}
+
+/* A drawn row has no trailing menu grid. Keep its dot after the title on touch screens too. */
+[role="treeitem"] > .cxh-group-status-mount {
+  order: 0;
 }
 
 /* Adopted top-level Activity descendant branches nested under a drawn parent row. */
@@ -1796,4 +1798,30 @@ body[data-codexhost-wallpaper]
     [data-cxh-group-row]
   ) {
   --dsh-group-avatar-ring: var(--dsw-alias-border-l2);
+}
+
+/*
+ * A seat delegated by another seat of the same group, lifted beside the other members
+ * (nested-seats.ts). Its delegator's summary is replaced by one that no longer counts it; with
+ * nothing left in the delegator's tree, its fold chevron is hidden and the identity icon stays.
+ */
+.cxh-child-summary-mount {
+  display: contents;
+}
+
+:is([data-cx-ext-sidebar-thread-tree-childless], [data-cxh-childless]) > [aria-hidden="true"]:last-child {
+  display: none !important;
+}
+
+:is([data-cx-ext-sidebar-thread-tree-childless], [data-cxh-childless])
+  > :not([aria-hidden="true"]:last-child) {
+  visibility: visible !important;
+}
+
+/* With nothing to expand, the icon button takes no presses or hovers: they reach the row, as on a
+ * row without children, and codexhost's "expand N child sessions" tooltip no longer shows. */
+[data-thread-icon-toggle][data-cx-ext-sidebar-thread-tree-childless],
+[data-thread-icon-toggle][data-cxh-childless] {
+  pointer-events: none !important;
+  cursor: inherit !important;
 }

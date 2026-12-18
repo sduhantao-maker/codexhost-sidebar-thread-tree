@@ -21,6 +21,8 @@ const ROW_ACTIONS_SELECTOR = "[data-row-actions]";
 const PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
 const DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
 const THREAD_INDENT_PROPERTY = "--dsh-thread-indent";
+const GUIDE_INDENT_PROPERTY = "--dsh-thread-guide-indent";
+const GUIDE_SELECTOR = '[role="group"][data-thread-guide]';
 const ICON_PX = 14;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -310,7 +312,8 @@ function parsePx(value: string): number | null {
 
 /**
  * Aligns a mirrored or drawn branch's own `--dsh-thread-indent` to `targetIndent` (shifting any
- * nested descendant rows by the same delta) so cross-level former seats align with their seat host.
+ * nested descendant rows and child guide containers by the same delta) so cross-level former seats
+ * align with their seat host. The delta comes from the branch's own row, so aligning again is a no-op.
  */
 export function alignBranchThreadIndent(branch: HTMLElement, targetIndent: string | null): void {
   if (!targetIndent) return;
@@ -328,5 +331,12 @@ export function alignBranchThreadIndent(branch: HTMLElement, targetIndent: strin
     const currentPx = currentRaw ? parsePx(currentRaw) : ownPx;
     if (currentPx === null) continue;
     row.style.setProperty(THREAD_INDENT_PROPERTY, `${String(Math.max(0, currentPx + delta))}px`);
+  }
+  // Web draws each child guide from its container's own indent, so move those with the rows.
+  // codexhost 0.48.1 and 0.49.1 always write it inline; a container without one is left alone.
+  for (const guide of branch.querySelectorAll<HTMLElement>(GUIDE_SELECTOR)) {
+    const currentPx = parsePx(guide.style.getPropertyValue(GUIDE_INDENT_PROPERTY));
+    if (currentPx === null) continue;
+    guide.style.setProperty(GUIDE_INDENT_PROPERTY, `${String(Math.max(0, currentPx + delta))}px`);
   }
 }
