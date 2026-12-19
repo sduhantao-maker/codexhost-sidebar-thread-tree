@@ -32,6 +32,19 @@ import { createSidebarObserver } from "./sidebar-observer.js";
  * it is collapsed, Web shows none of the Threads below, and codexhost's Thread tree
  * (`api.threads`) says which collapsed row holds it: the way then ends at that row.
  *
+ * A group chat is the root of its members' trees. In codexhost 0.48+ the group's branch
+ * (`data-group-thread-branch`) holds the group's row and, as the trunk, the group of its seats'
+ * branches; the extension lifts some seats beside their delegator (`data-cxh-raised-seat`) and
+ * folds the former members' Threads at the trunk's end. Where the extension draws the group itself
+ * (project folders, custom sections, the Activity view), its container `.cxh-group-fold` after the
+ * group's row is the root, with a wrapper (`data-thread`) for each member and each former seat.
+ * The way runs down the trunk past the seats above the one it turns into, as in any tree; the rest
+ * of the group is dimmed. A seat's earlier Threads, copies in its fold, are not below its current
+ * Thread, wherever the fold stands: while that Thread is open, their trees are dimmed, and what
+ * the open Thread itself delegated, the earlier Threads of its delegated Threads included, is at
+ * full strength. While the group chat itself is open, which the group's row says
+ * (`aria-selected`) when the host reports no Thread, the whole group is drawn at full strength.
+ *
  * The open Thread comes from `api.session`, the color from `api.storage`, the extension's
  * settings. On a host without them, nothing is drawn, or the tree is drawn in the default color.
  */
@@ -42,10 +55,34 @@ const GUIDE_GROUP_SELECTOR = `[role="group"][${GUIDE_ATTRIBUTE}]`;
 const MOUNT_ATTRIBUTE = "data-cx-web-ext-mount";
 const MOUNT_SELECTOR = `[${MOUNT_ATTRIBUTE}]`;
 const SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
-/** The container of a chain among the children of one parent (handoff-web.ts). */
-const SIBLINGS_SELECTOR = '[data-cxh-level="child"]';
+/**
+ * The container of a chain among the children of one parent, or inside a group chat's fold
+ * (handoff-web.ts).
+ */
+const SIBLINGS_SELECTOR = ':is([data-cxh-level="child"], [data-cxh-level="group"])';
 /** On each unit of such a chain: the newest Thread's copy (`head`) or an older one's (`older`). */
 const SIBLING_ATTRIBUTE = "data-cxh-sibling";
+/** codexhost 0.48+'s group chat branch: the group's row, then the trunk of its members' branches. */
+const GROUP_ROOT_ATTRIBUTE = "data-group-thread-branch";
+/** The element of a seat lifted beside its delegator (group-web.ts). */
+const RAISED_ATTRIBUTE = "data-cxh-raised-seat";
+/**
+ * On the wrapper the extension gives a Thread's copy where it draws the guide of the Thread itself:
+ * a member or former seat of a group it draws, an item of a lifted seat's tree. Its value is the
+ * Thread.
+ */
+const WRAPPER_ATTRIBUTE = "data-thread";
+/** The container after a group's row where the extension draws the group's members (group-web.ts). */
+const FOLD_CLASS = "cxh-group-fold";
+/** The same container as the footer of former members of a group codexhost 0.48+ draws. */
+const FOOTER_CLASS = "cxh-native-group-former";
+/** The extension's lists of members and of replaced seats in such a container. */
+const MEMBERS_CLASS = "cxh-group-members";
+const FORMER_CLASS = "cxh-group-former";
+/** The line that folds the replaced seats, whose guide runs beside it while they are shown. */
+const FORMER_LINE_CLASS = "cxh-group-former-fold";
+/** The row of the group chat: Web's, or the extension's copy of it. */
+const GROUP_ROW_SELECTOR = '[role="treeitem"][data-group-room-id]';
 /** Where an element of a mirrored row is on the way. */
 const MIRROR_PLACE_ATTRIBUTE = "data-cxh-path";
 /** The tone of a group of a mirrored row. */
@@ -92,20 +129,95 @@ function siblingUnitOf(branch: Element): Element | null {
     : null;
 }
 
-/** The branch whose group holds `branch`, when it hangs in one; a copy's is its host's. */
+/**
+ * Whether `element` holds a group chat's members: Web's group branch, or the container where the
+ * extension draws them, its footer of former members included, which hangs in the trunk.
+ */
+const holdsGroup = (element: Element): boolean =>
+  element.hasAttribute(GROUP_ROOT_ATTRIBUTE) || element.classList.contains(FOLD_CLASS);
+
+/** Whether `element` is where the extension draws a group chat's members itself. */
+const isDrawnGroup = (element: Element): boolean =>
+  element.classList.contains(FOLD_CLASS) && !element.classList.contains(FOOTER_CLASS);
+
+/** Whether `element` is a group chat's root: what its members' trees hang from. */
+const isGroupRoot = (element: Element): boolean =>
+  element.hasAttribute(GROUP_ROOT_ATTRIBUTE) || isDrawnGroup(element);
+
+/**
+ * The element that draws `branch`'s guide in its group: the branch, or the wrapper the extension
+ * gives a copy of it, a lifted seat, a member of a group it draws, an item of a lifted seat's tree.
+ */
+function slotOf(branch: Element): Element {
+  const wrapper = branch.parentElement;
+  return wrapper?.hasAttribute(WRAPPER_ATTRIBUTE) || wrapper?.hasAttribute(RAISED_ATTRIBUTE)
+    ? wrapper
+    : branch;
+}
+
+/** Whether `element` draws a guide of its own in the group it stands in. */
+const isSlot = (element: Element): boolean =>
+  element.hasAttribute(BRANCH_ATTRIBUTE) ||
+  element.hasAttribute(WRAPPER_ATTRIBUTE) ||
+  element.hasAttribute(RAISED_ATTRIBUTE);
+
+/**
+ * Whether the children of `group` have guides to mark: Web's groups of the first three levels, and
+ * the extension's own lists of members, whose members draw them.
+ */
+const drawsGuides = (group: Element): boolean =>
+  group.hasAttribute(GUIDE_ATTRIBUTE) ||
+  group.classList.contains(MEMBERS_CLASS) ||
+  group.classList.contains(FORMER_CLASS);
+
+/**
+ * What stands above `anchor` in its list and has a guide on the way down: the slots before it,
+ * the line of the replaced seats, and, for a replaced seat, the members the line stands below.
+ */
+function* slotsAbove(anchor: Element): Generator<Element> {
+  for (let above = anchor.previousElementSibling; above; above = above.previousElementSibling) {
+    if (isSlot(above) || above.classList.contains(FORMER_LINE_CLASS)) yield above;
+    else if (above.classList.contains(MEMBERS_CLASS)) yield* [...above.children].filter(isSlot);
+  }
+  const section = anchor.parentElement;
+  if (section?.classList.contains(FORMER_CLASS)) yield* slotsAbove(section);
+}
+
+/**
+ * The branch whose group holds `branch`, when it hangs in one; a copy's is its host's. A group
+ * chat's members hang from the group's root, which this gives for a top-level member.
+ */
 function parentBranch(branch: Element): Element | null {
   const host = siblingUnitOf(branch)?.parentElement?.parentElement;
   if (host) return parentBranch(host);
-  const group = branch.parentElement;
+  const group = slotOf(branch).parentElement;
   const parent = group?.parentElement;
   if (!group || !parent || group.getAttribute("role") !== "group") return null;
-  return parent.hasAttribute(BRANCH_ATTRIBUTE) ? parent : null;
+  return parent.hasAttribute(BRANCH_ATTRIBUTE) || holdsGroup(parent) ? parent : null;
 }
 
-/** Marks a branch the way passes, and the copies of its siblings in it with the stem beside them. */
-function pass(way: Map<Element, WayPlace>, branch: Element): void {
-  way.set(branch, "pass");
-  const siblings = branch.querySelector(`:scope > ${SIBLINGS_SELECTOR}`);
+/**
+ * Whether `group` is below the open Thread's `branch`, which is where it stands in `branch`. In a
+ * group chat a seat's fold stands in the seat's branch, but its copies are the seat's earlier
+ * Threads, which are not below the seat's current one: their trees are not below `branch` either.
+ * A fold in the branch of a Thread `branch` delegated holds that Thread's earlier Threads, and the
+ * open Thread delegated them too: those trees are below it. The fold of a group the extension
+ * draws stands beside the branch, and outside it. Outside a group chat a copy among siblings hangs
+ * in its host, as it always did.
+ */
+function isBelow(branch: Element, group: Element, inGroup: boolean): boolean {
+  if (!branch.contains(group)) return false;
+  if (!inGroup) return true;
+  const unit = group.closest(`[${SIBLING_ATTRIBUTE}="older"]`);
+  if (unit === null || !branch.contains(unit)) return true;
+  // The fold's host, as in `parentBranch`: the open Thread itself, or a Thread it delegated.
+  return unit.parentElement?.parentElement !== branch;
+}
+
+/** Marks a slot the way passes, and the copies of its siblings in it with the stem beside them. */
+function pass(way: Map<Element, WayPlace>, slot: Element): void {
+  way.set(slot, "pass");
+  const siblings = slot.querySelector(`:scope > ${SIBLINGS_SELECTOR}`);
   if (!siblings) return;
   way.set(siblings, "pass");
   for (const unit of siblings.children)
@@ -115,7 +227,8 @@ function pass(way: Map<Element, WayPlace>, branch: Element): void {
 /**
  * The groups and branches on the way from `branch` up to its tree's root, by their place. Web
  * draws no guides from the fourth level on; the way goes up through such levels unmarked. A copy
- * that stands among its siblings takes the place of its host's content.
+ * that stands among its siblings takes the place of its host's content. A tree's root is a Thread,
+ * or a group chat, which the way reaches down the trunk.
  */
 export function wayFrom(branch: Element): Map<Element, WayPlace> {
   const way = new Map<Element, WayPlace>();
@@ -123,21 +236,27 @@ export function wayFrom(branch: Element): Map<Element, WayPlace> {
     const unit = siblingUnitOf(current);
     const siblings = unit?.parentElement ?? null;
     const host = siblings?.parentElement ?? null;
-    const anchor = unit && host ? host : current;
+    const anchor = unit && host ? host : slotOf(current);
     const group = anchor.parentElement;
-    if (group?.hasAttribute(GUIDE_ATTRIBUTE)) {
-      way.set(group, "group");
-      for (let above = anchor.previousElementSibling; above; above = above.previousElementSibling)
-        if (above.hasAttribute(BRANCH_ATTRIBUTE)) pass(way, above);
-      if (!unit || !siblings || unit.getAttribute(SIBLING_ATTRIBUTE) !== "older") {
-        // The newest Thread's copy stands where the host's own row stood.
-        way.set(anchor, "turn");
-      } else {
-        way.set(anchor, "pass");
-        way.set(siblings, "pass");
-        for (let before = unit.previousElementSibling; before; before = before.previousElementSibling)
-          if (before.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(before, "pass");
-        way.set(unit, "turn");
+    if (group && drawsGuides(group)) {
+      if (group.hasAttribute(GUIDE_ATTRIBUTE)) way.set(group, "group");
+      for (const above of slotsAbove(anchor)) pass(way, above);
+      // What has no guide of its own, the footer of former members, is passed unmarked.
+      if (isSlot(anchor)) {
+        if (!unit || !siblings || unit.getAttribute(SIBLING_ATTRIBUTE) !== "older") {
+          // The newest Thread's copy stands where the host's own row stood.
+          way.set(anchor, "turn");
+        } else {
+          way.set(anchor, "pass");
+          way.set(siblings, "pass");
+          for (
+            let before = unit.previousElementSibling;
+            before;
+            before = before.previousElementSibling
+          )
+            if (before.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(before, "pass");
+          way.set(unit, "turn");
+        }
       }
     }
     current = parent;
@@ -253,11 +372,16 @@ export function activateWebPath(
     if (!disposed && !api.signal.aborted) console.warn(message, error);
   };
 
-  /** The Thread of a branch, and the branch it hangs in, up to its tree's root. */
+  /**
+   * The Thread of a branch, and the Threads it hangs in, up to its tree's root. A group chat is no
+   * Thread: the codexhost's Thread tree has nothing of it.
+   */
   const lineage = (branch: Element): string[] => {
     const ids: string[] = [];
-    for (let current: Element | null = branch; current; current = parentBranch(current))
-      ids.push(current.getAttribute(BRANCH_ATTRIBUTE) ?? "");
+    for (let current: Element | null = branch; current; current = parentBranch(current)) {
+      const id = current.getAttribute(BRANCH_ATTRIBUTE);
+      if (id !== null) ids.push(id);
+    }
     return ids;
   };
 
@@ -288,21 +412,39 @@ export function activateWebPath(
     const threadId = branch.getAttribute(BRANCH_ATTRIBUTE);
     if (threadId === openThreadId) return true;
     const at = threadId === null ? -1 : way.indexOf(threadId);
-    if (at <= 0 || branch.querySelector(`:scope > [role="group"] > [${BRANCH_ATTRIBUTE}]`))
-      return false;
+    // The children of a lifted seat's tree stand in wrappers of the extension's, not in branches.
+    const shown = `:scope > [role="group"] > :is([${BRANCH_ATTRIBUTE}], [${WRAPPER_ATTRIBUTE}])`;
+    if (at <= 0 || branch.querySelector(shown)) return false;
     return lineage(branch).every((id, index) => way[at + index] === id);
   };
 
   /**
    * The groups that draw guides in the tree of `top`, a tree's root, and not in another's copy:
-   * the copies of its children that stand among their siblings are of its tree.
+   * the copies of its children that stand among their siblings are of its tree. Everything the
+   * extension shows in a group chat is of the group's tree, whatever its container: seats lifted
+   * beside their delegator, the copies in a seat's fold, the footer of former members. The
+   * container where the extension draws the group's members defines the tone of its members' guides
+   * itself, so it is one of the groups.
    */
   const guidesOf = (top: Element): Element[] => {
     const mount = top.closest(MOUNT_SELECTOR);
-    return [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter((group) => {
+    const inGroup = isGroupRoot(top);
+    const groups = [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter((group) => {
       const own = group.closest(MOUNT_SELECTOR);
+      if (inGroup) return own === null || own.getAttribute(MOUNT_ATTRIBUTE) === api.id;
       return own === mount || (own !== null && own.matches(SIBLINGS_SELECTOR) && top !== own);
     });
+    return isDrawnGroup(top) ? [top, ...groups] : groups;
+  };
+
+  /**
+   * The row of the group chat whose root is `root`: Web's, in its branch, or the row the extension
+   * draws or copies, beside the container where it draws the members.
+   */
+  const groupRowOf = (root: Element): Element | null => {
+    if (root.hasAttribute(GROUP_ROOT_ATTRIBUTE)) return root.querySelector(GROUP_ROW_SELECTOR);
+    const rows = root.parentElement?.querySelectorAll(GROUP_ROW_SELECTOR) ?? [];
+    return [...rows].find((row) => !root.contains(row)) ?? null;
   };
 
   /** Marks the open Thread's tree in every list that shows it, and unmarks the rest. */
@@ -314,32 +456,51 @@ export function activateWebPath(
     const toned = new Map<Element, Tone>();
     // Without the share of the dimmed color the extension gives the document, a dimmed guide would
     // not be drawn at all: the tree is then left as Web draws it.
-    if (openThreadId !== null && palette) {
+    if (palette) {
       const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
-      // Rows another extension shows are its own. A child Web shows only as a copy among its
-      // siblings is on the way there, not in its hidden branch.
-      const hidden = `[data-cx-ext-${api.id}-hidden], [data-cxh-hidden]`;
-      const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
-        const mount = branch.closest(MOUNT_SELECTOR);
-        if (mount && mount.getAttribute(MOUNT_ATTRIBUTE) !== api.id) return false;
-        const hiddenBranch = branch.closest(hidden);
-        return !hiddenBranch || parentBranch(hiddenBranch) === null;
-      });
-      // Where Web shows the open Thread, its own tree says where the Thread hangs: in every list
-      // alike, as Web builds one tree for all of them.
-      const shown = branches
-        .filter((branch) => branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId)
-        .map(lineage)
-        .reduce<string[]>((deepest, ids) => (ids.length > deepest.length ? ids : deepest), []);
-      const up = shown.length > 0 ? shown : reportedWay(openThreadId);
-      for (const branch of branches) {
-        if (!endsAt(branch, up)) continue;
-        for (const [element, place] of wayFrom(branch)) way.set(element, place);
-        let top = branch;
-        for (let parent = parentBranch(top); parent; parent = parentBranch(top)) top = parent;
-        const open = branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId;
-        for (const group of guidesOf(top))
-          toned.set(group, open && branch.contains(group) ? "full" : "dim");
+      if (openThreadId !== null) {
+        // Rows another extension shows are its own. A child Web shows only as a copy among its
+        // siblings, or as a seat lifted beside its delegator, is on the way there, not in its
+        // hidden branch.
+        const hidden = `[data-cx-ext-${api.id}-hidden], [data-cx-ext-${api.id}-grouped], [data-cxh-hidden]`;
+        const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
+          const mount = branch.closest(MOUNT_SELECTOR);
+          if (mount && mount.getAttribute(MOUNT_ATTRIBUTE) !== api.id) return false;
+          const hiddenBranch = branch.closest(hidden);
+          return !hiddenBranch || parentBranch(hiddenBranch) === null;
+        });
+        // Where Web shows the open Thread, its own tree says where the Thread hangs: in every list
+        // alike, as Web builds one tree for all of them.
+        const shown = branches
+          .filter((branch) => branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId)
+          .map(lineage)
+          .reduce<string[]>((deepest, ids) => (ids.length > deepest.length ? ids : deepest), []);
+        const up = shown.length > 0 ? shown : reportedWay(openThreadId);
+        for (const branch of branches) {
+          if (!endsAt(branch, up)) continue;
+          for (const [element, place] of wayFrom(branch)) way.set(element, place);
+          let top = branch;
+          for (let parent = parentBranch(top); parent; parent = parentBranch(top)) top = parent;
+          const open = branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId;
+          const inGroup = isGroupRoot(top);
+          // A tree can hold the open Thread's branch twice, as a copy and as Web's own branch: what
+          // is at full strength for one stays so.
+          for (const group of guidesOf(top)) {
+            if (open && isBelow(branch, group, inGroup)) toned.set(group, "full");
+            else if (toned.get(group) !== "full") toned.set(group, "dim");
+          }
+        }
+      } else {
+        // While the main view shows a group chat, the host reports no Thread, and the group's row
+        // says that it is open: the whole group is drawn at full strength, as a parent's tree is
+        // while the parent is open.
+        for (const candidate of scope.querySelectorAll(
+          `[${GROUP_ROOT_ATTRIBUTE}], .${FOLD_CLASS}`,
+        )) {
+          if (!isGroupRoot(candidate) || groupRowOf(candidate)?.getAttribute("aria-selected") !== "true")
+            continue;
+          for (const group of guidesOf(candidate)) toned.set(group, "full");
+        }
       }
       // All of Web's guides are drawn alike; one branch shows how.
       const sample = [...toned.keys()]
@@ -375,7 +536,8 @@ export function activateWebPath(
   };
 
   const sidebarObserver = createSidebarObserver(root, view, {
-    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden"],
+    // The group's row says whether the group chat is open.
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden", "aria-selected"],
     onMutations(mutations, attached) {
       if (disposed) return;
       if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
@@ -470,6 +632,9 @@ export function activateWebPath(
       (error: unknown) => warn("codexhost could not read the extension's settings", error),
     );
   }
+
+  // A group chat can be open, which the page says and the host does not, before anything changes.
+  schedule();
 
   const dispose = (): void => {
     if (disposed) return;

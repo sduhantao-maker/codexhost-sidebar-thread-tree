@@ -53,9 +53,9 @@ describe("the color of the way to the open Thread", () => {
       "zh-CN": "当前树连线颜色",
     });
     expect(description).toEqual({
-      en: "The color of the guides in the tree of the open Thread: full along the way to it, dimmer in the rest of that tree. On Desktop and on Web.",
+      en: "The color of the guides in the tree of the open Thread: full along the way to it, dimmer in the rest of that tree. On Web, a group chat is a tree too. On Desktop and on Web.",
       "zh-CN":
-        "当前打开的会话所在的那棵树，连线用这个颜色：通向这个会话的那段保持原色，树里其余的连线调暗。桌面端和网页端都生效。",
+        "当前打开的会话所在的那棵树，连线用这个颜色：通向这个会话的那段保持原色，树里其余的连线调暗，网页端的群聊也算一棵树。桌面端和网页端都生效。",
     });
   });
 

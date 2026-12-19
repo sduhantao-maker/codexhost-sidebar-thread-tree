@@ -1313,6 +1313,13 @@ body[data-ds-dark-theme] .cxh-seat-badge {
  * those guides, so their shapes, Web's masks, stay Web's. The way leaves the stem where Web's
  * elbow does, at the icon's middle (--dsh-thread-icon-center-y).
  *
+ * A group chat is the root of its members' trees: the trunk of its members is a group of its own,
+ * and so are the seats the extension lifts beside their delegator (`data-cxh-raised-seat`) and the
+ * items of a lifted seat's tree (`data-thread`), whose guides are Web's, drawn for Web's class the
+ * extension gives them. Where the extension draws the group itself, the container of its members
+ * (`.cxh-group-fold`) takes the tone and each member's wrapper, its handoff group's copies and the
+ * replaced seats' line carry the way, in the shapes the rules below this one draw them.
+ *
  * The path color is Web's tertiary label color unless the extension's settings pick another:
  * path-web.ts then marks the document, and the stylesheet it adds gives that mark its color
  * (src/path-color.ts, shared with Desktop, as the share is).
@@ -1321,7 +1328,8 @@ body[data-ds-dark-theme] .cxh-seat-badge {
     [data-cx-ext-sidebar-thread-tree-tone-dim],
     [data-cx-ext-sidebar-thread-tree-tone-full],
     [data-cxh-tone]
-  ) {
+  ),
+.cxh-group-fold[data-cxh-tone] {
   --cxh-path: var(
     --cxh-path-color,
     var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent))
@@ -1332,7 +1340,8 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 [role="group"][data-thread-guide]:is(
     [data-cx-ext-sidebar-thread-tree-tone-full],
     [data-cxh-tone="full"]
-  ) {
+  ),
+.cxh-group-fold[data-cxh-tone="full"] {
   --cxh-tone: var(--cxh-path);
 }
 
@@ -1346,7 +1355,7 @@ body[data-ds-dark-theme] .cxh-seat-badge {
     [data-cx-ext-sidebar-thread-tree-tone-full],
     [data-cxh-tone]
   )
-  > [data-thread-branch]::before {
+  > :is([data-thread-branch], [data-cxh-raised-seat], [data-thread])::before {
   background: var(--cxh-tone);
 }
 
@@ -1365,7 +1374,7 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 
 /* A branch the way passes: the way runs down its whole stem; its elbow keeps the group's tone. */
 [role="group"][data-thread-guide]
-  > [data-thread-branch]:is(
+  > :is([data-thread-branch], [data-cxh-raised-seat], [data-thread]):is(
     [data-cx-ext-sidebar-thread-tree-path-pass],
     [data-cxh-path="pass"]
   )::before {
@@ -1376,7 +1385,7 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 
 /* The branch the way turns into: its stem down to the elbow and the elbow; below, the tone. */
 [role="group"][data-thread-guide]
-  > [data-thread-branch]:is(
+  > :is([data-thread-branch], [data-cxh-raised-seat], [data-thread]):is(
     [data-cx-ext-sidebar-thread-tree-path-turn],
     [data-cxh-path="turn"]
   )::before {
@@ -1389,10 +1398,56 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 
 /* The last branch has no stem below its elbow: all its guide is on the way. */
 [role="group"][data-thread-guide]
-  > [data-thread-branch]:last-child:is(
+  > :is([data-thread-branch], [data-cxh-raised-seat], [data-thread]):last-child:is(
     [data-cx-ext-sidebar-thread-tree-path-turn],
     [data-cxh-path="turn"]
   )::before {
+  background: var(--cxh-path);
+}
+
+/*
+ * The group chat the extension draws (group-web.ts). Each member's wrapper and each replaced
+ * seat's (`data-thread`) draws its stem and its elbow as one ::before through the masks above, in
+ * the same shapes as Web's branches: the stem is the first pixel column, the elbow everything
+ * right of it, so the same layers paint them. The container of the members is the group the tone
+ * belongs to (`data-cxh-tone`, from path-web.ts); the way is carried by the wrappers
+ * (`data-cxh-path`). The copies in a member's handoff group draw their elbow alone, the member's
+ * stem runs beside them, and the line that folds the replaced seats draws its stem while they are
+ * shown. The way's rules find all of it by attributes, as the rules above do; where a rule has
+ * the weight of the tone's, it comes after it.
+ */
+.cxh-group-fold[data-cxh-tone] :is(.cxh-group-member, .cxh-group-former-row)::before,
+.cxh-group-fold[data-cxh-tone] .cxh-group-former-fold::before,
+.cxh-group-fold[data-cxh-tone] [data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]::before {
+  background: var(--cxh-tone);
+}
+
+/* A member or replaced seat the way passes: its stem on the way, its elbow in the tone. */
+[data-cxh-tone] [data-thread][data-cxh-path="pass"]::before {
+  background:
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 0 0 / 1px 100% no-repeat,
+    linear-gradient(var(--cxh-tone), var(--cxh-tone)) 1px 0 / 100% 100% no-repeat;
+}
+
+/* The member or replaced seat the way turns into: its stem down to the elbow and the elbow. */
+[data-cxh-tone] [data-thread][data-cxh-path="turn"]::before {
+  --cxh-path-end: calc(var(--cxh-icon-cy, 16px) - 5px);
+  background:
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 0 0 / 1px var(--cxh-path-end) no-repeat,
+    linear-gradient(var(--cxh-tone), var(--cxh-tone)) 0 var(--cxh-path-end) / 1px 100% no-repeat,
+    linear-gradient(var(--cxh-path), var(--cxh-path)) 1px 0 / 100% 100% no-repeat;
+}
+
+/*
+ * The line of the replaced seats, when the way passes it on its way down to one of them: the one
+ * child of the shown section that is on the way and is not a seat's wrapper.
+ */
+[data-cxh-tone] [data-expanded="true"] > [data-cxh-path="pass"]:not([data-thread])::before {
+  background: var(--cxh-path);
+}
+
+/* The copy of a member's handoff group the way turns into: its elbow is on the way. */
+[data-cxh-tone] [data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"][data-cxh-path="turn"]::before {
   background: var(--cxh-path);
 }
 

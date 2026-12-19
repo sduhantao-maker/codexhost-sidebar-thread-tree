@@ -1424,8 +1424,17 @@ var GUIDE_GROUP_SELECTOR = `[role="group"][${GUIDE_ATTRIBUTE}]`;
 var MOUNT_ATTRIBUTE2 = "data-cx-web-ext-mount";
 var MOUNT_SELECTOR2 = `[${MOUNT_ATTRIBUTE2}]`;
 var SIDEBAR_REGION_SELECTOR2 = '[data-cx-region="sidebar"]';
-var SIBLINGS_SELECTOR = '[data-cxh-level="child"]';
+var SIBLINGS_SELECTOR = ':is([data-cxh-level="child"], [data-cxh-level="group"])';
 var SIBLING_ATTRIBUTE = "data-cxh-sibling";
+var GROUP_ROOT_ATTRIBUTE = "data-group-thread-branch";
+var RAISED_ATTRIBUTE = "data-cxh-raised-seat";
+var WRAPPER_ATTRIBUTE = "data-thread";
+var FOLD_CLASS = "cxh-group-fold";
+var FOOTER_CLASS = "cxh-native-group-former";
+var MEMBERS_CLASS = "cxh-group-members";
+var FORMER_CLASS = "cxh-group-former";
+var FORMER_LINE_CLASS = "cxh-group-former-fold";
+var GROUP_ROW_SELECTOR = '[role="treeitem"][data-group-room-id]';
 var MIRROR_PLACE_ATTRIBUTE = "data-cxh-path";
 var MIRROR_TONE_ATTRIBUTE = "data-cxh-tone";
 var WEB_ACCENT = "var(--dsw-alias-state-business-primary, #0285ff)";
@@ -1436,17 +1445,41 @@ function siblingUnitOf(branch) {
   const unit = branch.parentElement;
   return unit?.hasAttribute(SIBLING_ATTRIBUTE) && unit.parentElement?.matches(SIBLINGS_SELECTOR) ? unit : null;
 }
+var holdsGroup = (element) => element.hasAttribute(GROUP_ROOT_ATTRIBUTE) || element.classList.contains(FOLD_CLASS);
+var isDrawnGroup = (element) => element.classList.contains(FOLD_CLASS) && !element.classList.contains(FOOTER_CLASS);
+var isGroupRoot = (element) => element.hasAttribute(GROUP_ROOT_ATTRIBUTE) || isDrawnGroup(element);
+function slotOf(branch) {
+  const wrapper = branch.parentElement;
+  return wrapper?.hasAttribute(WRAPPER_ATTRIBUTE) || wrapper?.hasAttribute(RAISED_ATTRIBUTE) ? wrapper : branch;
+}
+var isSlot = (element) => element.hasAttribute(BRANCH_ATTRIBUTE) || element.hasAttribute(WRAPPER_ATTRIBUTE) || element.hasAttribute(RAISED_ATTRIBUTE);
+var drawsGuides = (group) => group.hasAttribute(GUIDE_ATTRIBUTE) || group.classList.contains(MEMBERS_CLASS) || group.classList.contains(FORMER_CLASS);
+function* slotsAbove(anchor) {
+  for (let above = anchor.previousElementSibling; above; above = above.previousElementSibling) {
+    if (isSlot(above) || above.classList.contains(FORMER_LINE_CLASS)) yield above;
+    else if (above.classList.contains(MEMBERS_CLASS)) yield* [...above.children].filter(isSlot);
+  }
+  const section = anchor.parentElement;
+  if (section?.classList.contains(FORMER_CLASS)) yield* slotsAbove(section);
+}
 function parentBranch(branch) {
   const host = siblingUnitOf(branch)?.parentElement?.parentElement;
   if (host) return parentBranch(host);
-  const group = branch.parentElement;
+  const group = slotOf(branch).parentElement;
   const parent = group?.parentElement;
   if (!group || !parent || group.getAttribute("role") !== "group") return null;
-  return parent.hasAttribute(BRANCH_ATTRIBUTE) ? parent : null;
+  return parent.hasAttribute(BRANCH_ATTRIBUTE) || holdsGroup(parent) ? parent : null;
 }
-function pass(way, branch) {
-  way.set(branch, "pass");
-  const siblings = branch.querySelector(`:scope > ${SIBLINGS_SELECTOR}`);
+function isBelow(branch, group, inGroup) {
+  if (!branch.contains(group)) return false;
+  if (!inGroup) return true;
+  const unit = group.closest(`[${SIBLING_ATTRIBUTE}="older"]`);
+  if (unit === null || !branch.contains(unit)) return true;
+  return unit.parentElement?.parentElement !== branch;
+}
+function pass(way, slot) {
+  way.set(slot, "pass");
+  const siblings = slot.querySelector(`:scope > ${SIBLINGS_SELECTOR}`);
   if (!siblings) return;
   way.set(siblings, "pass");
   for (const unit of siblings.children)
@@ -1458,20 +1491,21 @@ function wayFrom(branch) {
     const unit = siblingUnitOf(current);
     const siblings = unit?.parentElement ?? null;
     const host = siblings?.parentElement ?? null;
-    const anchor = unit && host ? host : current;
+    const anchor = unit && host ? host : slotOf(current);
     const group = anchor.parentElement;
-    if (group?.hasAttribute(GUIDE_ATTRIBUTE)) {
-      way.set(group, "group");
-      for (let above = anchor.previousElementSibling; above; above = above.previousElementSibling)
-        if (above.hasAttribute(BRANCH_ATTRIBUTE)) pass(way, above);
-      if (!unit || !siblings || unit.getAttribute(SIBLING_ATTRIBUTE) !== "older") {
-        way.set(anchor, "turn");
-      } else {
-        way.set(anchor, "pass");
-        way.set(siblings, "pass");
-        for (let before = unit.previousElementSibling; before; before = before.previousElementSibling)
-          if (before.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(before, "pass");
-        way.set(unit, "turn");
+    if (group && drawsGuides(group)) {
+      if (group.hasAttribute(GUIDE_ATTRIBUTE)) way.set(group, "group");
+      for (const above of slotsAbove(anchor)) pass(way, above);
+      if (isSlot(anchor)) {
+        if (!unit || !siblings || unit.getAttribute(SIBLING_ATTRIBUTE) !== "older") {
+          way.set(anchor, "turn");
+        } else {
+          way.set(anchor, "pass");
+          way.set(siblings, "pass");
+          for (let before = unit.previousElementSibling; before; before = before.previousElementSibling)
+            if (before.getAttribute(SIBLING_ATTRIBUTE) === "older") way.set(before, "pass");
+          way.set(unit, "turn");
+        }
       }
     }
     current = parent;
@@ -1548,8 +1582,10 @@ function activateWebPath(api, options = {}) {
   };
   const lineage = (branch) => {
     const ids = [];
-    for (let current = branch; current; current = parentBranch(current))
-      ids.push(current.getAttribute(BRANCH_ATTRIBUTE) ?? "");
+    for (let current = branch; current; current = parentBranch(current)) {
+      const id = current.getAttribute(BRANCH_ATTRIBUTE);
+      if (id !== null) ids.push(id);
+    }
     return ids;
   };
   const parentOf = (threadId) => {
@@ -1566,16 +1602,24 @@ function activateWebPath(api, options = {}) {
     const threadId = branch.getAttribute(BRANCH_ATTRIBUTE);
     if (threadId === openThreadId) return true;
     const at = threadId === null ? -1 : way.indexOf(threadId);
-    if (at <= 0 || branch.querySelector(`:scope > [role="group"] > [${BRANCH_ATTRIBUTE}]`))
-      return false;
+    const shown = `:scope > [role="group"] > :is([${BRANCH_ATTRIBUTE}], [${WRAPPER_ATTRIBUTE}])`;
+    if (at <= 0 || branch.querySelector(shown)) return false;
     return lineage(branch).every((id, index) => way[at + index] === id);
   };
   const guidesOf = (top) => {
     const mount = top.closest(MOUNT_SELECTOR2);
-    return [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter((group) => {
+    const inGroup = isGroupRoot(top);
+    const groups = [...top.querySelectorAll(GUIDE_GROUP_SELECTOR)].filter((group) => {
       const own = group.closest(MOUNT_SELECTOR2);
+      if (inGroup) return own === null || own.getAttribute(MOUNT_ATTRIBUTE2) === api.id;
       return own === mount || own !== null && own.matches(SIBLINGS_SELECTOR) && top !== own;
     });
+    return isDrawnGroup(top) ? [top, ...groups] : groups;
+  };
+  const groupRowOf = (root2) => {
+    if (root2.hasAttribute(GROUP_ROOT_ATTRIBUTE)) return root2.querySelector(GROUP_ROW_SELECTOR);
+    const rows = root2.parentElement?.querySelectorAll(GROUP_ROW_SELECTOR) ?? [];
+    return [...rows].find((row) => !root2.contains(row)) ?? null;
   };
   const apply = () => {
     scheduled = false;
@@ -1583,25 +1627,38 @@ function activateWebPath(api, options = {}) {
     if (disposed || api.signal.aborted) return;
     const way = /* @__PURE__ */ new Map();
     const toned = /* @__PURE__ */ new Map();
-    if (openThreadId !== null && palette) {
+    if (palette) {
       const scope = root.querySelector(SIDEBAR_REGION_SELECTOR2) ?? root;
-      const hidden = `[data-cx-ext-${api.id}-hidden], [data-cxh-hidden]`;
-      const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
-        const mount = branch.closest(MOUNT_SELECTOR2);
-        if (mount && mount.getAttribute(MOUNT_ATTRIBUTE2) !== api.id) return false;
-        const hiddenBranch = branch.closest(hidden);
-        return !hiddenBranch || parentBranch(hiddenBranch) === null;
-      });
-      const shown = branches.filter((branch) => branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId).map(lineage).reduce((deepest, ids) => ids.length > deepest.length ? ids : deepest, []);
-      const up = shown.length > 0 ? shown : reportedWay(openThreadId);
-      for (const branch of branches) {
-        if (!endsAt(branch, up)) continue;
-        for (const [element, place] of wayFrom(branch)) way.set(element, place);
-        let top = branch;
-        for (let parent = parentBranch(top); parent; parent = parentBranch(top)) top = parent;
-        const open = branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId;
-        for (const group of guidesOf(top))
-          toned.set(group, open && branch.contains(group) ? "full" : "dim");
+      if (openThreadId !== null) {
+        const hidden = `[data-cx-ext-${api.id}-hidden], [data-cx-ext-${api.id}-grouped], [data-cxh-hidden]`;
+        const branches = [...scope.querySelectorAll(`[${BRANCH_ATTRIBUTE}]`)].filter((branch) => {
+          const mount = branch.closest(MOUNT_SELECTOR2);
+          if (mount && mount.getAttribute(MOUNT_ATTRIBUTE2) !== api.id) return false;
+          const hiddenBranch = branch.closest(hidden);
+          return !hiddenBranch || parentBranch(hiddenBranch) === null;
+        });
+        const shown = branches.filter((branch) => branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId).map(lineage).reduce((deepest, ids) => ids.length > deepest.length ? ids : deepest, []);
+        const up = shown.length > 0 ? shown : reportedWay(openThreadId);
+        for (const branch of branches) {
+          if (!endsAt(branch, up)) continue;
+          for (const [element, place] of wayFrom(branch)) way.set(element, place);
+          let top = branch;
+          for (let parent = parentBranch(top); parent; parent = parentBranch(top)) top = parent;
+          const open = branch.getAttribute(BRANCH_ATTRIBUTE) === openThreadId;
+          const inGroup = isGroupRoot(top);
+          for (const group of guidesOf(top)) {
+            if (open && isBelow(branch, group, inGroup)) toned.set(group, "full");
+            else if (toned.get(group) !== "full") toned.set(group, "dim");
+          }
+        }
+      } else {
+        for (const candidate of scope.querySelectorAll(
+          `[${GROUP_ROOT_ATTRIBUTE}], .${FOLD_CLASS}`
+        )) {
+          if (!isGroupRoot(candidate) || groupRowOf(candidate)?.getAttribute("aria-selected") !== "true")
+            continue;
+          for (const group of guidesOf(candidate)) toned.set(group, "full");
+        }
       }
       const sample = [...toned.keys()].map((group) => group.querySelector(`:scope > [${BRANCH_ATTRIBUTE}]`)).find((branch) => branch !== null);
       if (sample && !repaintsGuide(sample, view)) {
@@ -1627,7 +1684,8 @@ function activateWebPath(api, options = {}) {
     );
   };
   const sidebarObserver = createSidebarObserver(root, view, {
-    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden"],
+    // The group's row says whether the group chat is open.
+    attributeFilter: [BRANCH_ATTRIBUTE, GUIDE_ATTRIBUTE, "data-cxh-hidden", "aria-selected"],
     onMutations(mutations, attached) {
       if (disposed) return;
       if (attached ? mutations.length > 0 : mutations.some(touchesTreeFallback)) schedule();
@@ -1704,6 +1762,7 @@ function activateWebPath(api, options = {}) {
       (error) => warn("codexhost could not read the extension's settings", error)
     );
   }
+  schedule();
   const dispose = () => {
     if (disposed) return;
     disposed = true;
@@ -1895,7 +1954,7 @@ var GROUP_CLASS = "cxh-handoff";
 var UNIT_CLASS = "cxh-handoff-unit";
 var ADOPTED_CHILDREN_CLASS = "cxh-adopted-children";
 var ADOPTED_CHILD_CLASS = "cxh-adopted-child";
-var FOLD_CLASS = "cxh-handoff-fold";
+var FOLD_CLASS2 = "cxh-handoff-fold";
 var SUMMARY_CLASS = "cxh-handoff-summary";
 var FOLD_ATTRIBUTE = "data-handoff-fold";
 var HANDED_OFF_ATTRIBUTE = "data-cxh-handed-off";
@@ -2485,7 +2544,7 @@ function activateWebHandoffs(api, options = {}) {
     let line = group.foldLine;
     if (!line) {
       line = root.createElement("div");
-      line.className = FOLD_CLASS;
+      line.className = FOLD_CLASS2;
       const button2 = root.createElement("button");
       button2.type = "button";
       button2.className = SUMMARY_CLASS;
@@ -4682,7 +4741,7 @@ var SEAT_BADGE_ATTRIBUTE = "data-cxh-seat-badge";
 var SEAT_BADGE_MOUNT_CLASS = "cxh-seat-badge-mount";
 var SEAT_BADGE_CLASS = "cxh-seat-badge";
 var STATUS_DOT_ATTRIBUTE = "data-cxh-group-status";
-var RAISED_ATTRIBUTE = "data-cxh-raised-seat";
+var RAISED_ATTRIBUTE2 = "data-cxh-raised-seat";
 var GROUPED_MARK = "data-cx-ext-sidebar-thread-tree-grouped";
 var CHILD_SUMMARY_ATTRIBUTE = "data-cxh-child-summary";
 var MIRROR_ROW_SELECTOR = `[${MIRROR_KEY_ATTRIBUTE}]`;
@@ -6184,7 +6243,7 @@ function activateWebGroups(api, options = {}) {
           wrapper = root.createElement("div");
           wrapper.className = "cxh-group-member";
           wrapper.dataset.thread = threadId;
-          wrapper.setAttribute(RAISED_ATTRIBUTE, threadId);
+          wrapper.setAttribute(RAISED_ATTRIBUTE2, threadId);
         }
         drawNestedBranch(wrapper, threadId, model, room.key, 1, ctx);
         const copy = wrapper.querySelector(":scope > [data-thread-branch]");
@@ -7845,7 +7904,7 @@ function activateWebGroups(api, options = {}) {
       if (!entry) {
         const mount = api.dom.mount(container, "prepend");
         if (!mount) continue;
-        mount.container.setAttribute(RAISED_ATTRIBUTE, threadId);
+        mount.container.setAttribute(RAISED_ATTRIBUTE2, threadId);
         raisedSeats.set(key, entry = { mount, container });
       }
       const wrapper = entry.mount.container;
