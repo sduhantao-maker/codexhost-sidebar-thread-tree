@@ -44,6 +44,10 @@ interface ThreadSpec {
   roleAvatar?: boolean;
   roleAvatarSrc?: string;
   roleAccent?: string;
+  /** The Role label codexhost 0.50 keeps in a collapsed parent's summary line. */
+  summaryRole?: string;
+  /** The Role label codexhost 0.51 keeps before the title, collapsed or not (0.49 did the same). */
+  titleRole?: string;
   harnessId?: string;
   status?: "ongoing" | "warning" | "done";
   current?: boolean;
@@ -169,7 +173,11 @@ function buildSessionBranch(
   const rowKey = `${rowKeyPrefix}:${thread.id}`;
   const summaryHtml =
     thread.collapsed === "summary" || (hasChildren && !expanded && thread.collapsed !== "ring")
-      ? `<button type="button" data-thread-summary="true" aria-expanded="false">${String(thread.children?.length ?? 1)} 个子会话</button>`
+      ? `<button type="button" data-thread-summary="true" aria-expanded="false">${
+          thread.summaryRole
+            ? `<span class="summaryRole"><span data-role-badge="" class="roleBadge" title="${thread.summaryRole}">${thread.summaryRole}</span></span>`
+            : ""
+        }${String(thread.children?.length ?? 1)} 个子会话</button>`
       : "";
 
   const slotHtml = hasChildren
@@ -179,7 +187,7 @@ function buildSessionBranch(
   const branch = element(`<div class="branch" data-thread-branch="${thread.id}">
     <span class="hoverCard">
       <div data-row-key="${rowKey}"${parentId ? ` data-thread-parent="${parentId}"` : ""} data-thread-depth="${String(depth)}" data-thread-pinned="${String(Boolean(thread.pinned))}" role="treeitem" aria-selected="${String(thread.current === true)}"${thread.current ? ' aria-current="page"' : ""} aria-level="${String(depth + 1)}"${hasChildren ? ` aria-expanded="${String(expanded)}"` : ""} tabindex="-1" style="--dsh-thread-indent: ${String(indentPx)}px;" class="sessionRow">
-        <div class="sessionMain">${slotHtml}<span class="titleGroup">${prefix}<span data-session-title="true" class="title"><span class="titleText">${title}</span></span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5分钟</span></span></div>${summaryHtml}
+        <div class="sessionMain">${slotHtml}<span class="titleGroup">${prefix}${thread.titleRole ? `<span data-role-badge="" class="roleBadge" title="${thread.titleRole}">${thread.titleRole}</span>` : ""}<span data-session-title="true" class="title"><span class="titleText">${title}</span></span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5分钟</span></span></div>${summaryHtml}
       </div>
     </span>
   </div>`);
@@ -589,7 +597,7 @@ function startPlugin(
 }
 
 describe("S7: group activity counts across former seats, plugin status dot, and Activity view whole-group rendering", () => {
-  it("Req 1 & 3: counts running/waiting descendants of former seats, removed members, and earlier handoff chain sessions once each, reflected in summary and expanded handed-off lines", async () => {
+  it("Req 1 & 3: counts registered former activity in the room and keeps the full history on expanded handed-off lines", async () => {
     const page = sidebar048({
       recent: [
         {
@@ -664,7 +672,7 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     expect(foldButton.textContent).toBe("1 个已转接会话 · 子会话 1 运行中");
 
     // Collapse back and add: earlier handoff chain session (NOT in formerMemberships) with a waiting grandchild,
-    // plus a removed member with a running child -> deduplicated and counted once each!
+    // plus a removed member with a running child. Both belong only to the handed-off lines.
     ctrl.setExpanded(false);
     await settle();
     host.emitTree(
@@ -712,9 +720,9 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     await settle();
     await settle();
 
-    // Active member count stays 2; running = 2 (draw-child + removed-child); waiting = 1 (earliest-grandchild).
+    // Only draw-child descends from a registered former binding.
     expect(ctrl.row.querySelector(".cxh-group-summary")?.textContent).toBe(
-      "2 个成员会话 · 2 运行中 · 1 待处理",
+      "2 个成员会话 · 1 运行中",
     );
 
     // Expand group: orphan footer line for removed-member also reports its running child!
@@ -733,7 +741,7 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     );
     expect(seatFold.textContent).toBe("2 个已转接会话 · 子会话 1 待处理 · 1 运行中");
 
-    // External codexhost:thread-links predecessor also counts its running descendant.
+    // External handoff links alone do not establish a seat binding.
     ctrl.setExpanded(false);
     await settle();
     host.emitTree(
@@ -770,7 +778,7 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: links }));
     await settle();
     await settle();
-    expect(ctrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("2 个成员会话 · 1 运行中");
+    expect(ctrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("2 个成员会话");
   });
 
   it("Req 2: mounts plugin status dot on native group rows (Recent/Group chats/Pinned, collapsed & expanded), prefers warning over ongoing, respects native active dot, removes at 0, and touches no host nodes", async () => {
@@ -859,8 +867,8 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     }
     // Codexhost's own metaCluster node attributes were NOT mutated.
     expect(nativeMetaBefore.getAttributeNames()).toEqual(nativeMetaAttrsBefore);
-    // Folder copied row does NOT get a duplicated plugin status dot mount.
-    expect(page.folderOf("proj-a").querySelector(".cxh-group-status-mount")).toBeNull();
+    // The folder copy also indicates former-seat activity, exactly once.
+    expect(page.folderOf("proj-a").querySelectorAll(".cxh-group-status-mount")).toHaveLength(1);
 
     // English locale updates tooltip/aria-label to "1 working".
     document.documentElement.lang = "en";
@@ -1233,16 +1241,12 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     expect(harborArrow.getAttribute("title")).toBe("收起成员会话");
     expect(harborArrow.getAttribute("aria-label")).toBe("收起成员会话");
 
-    // Collapsing HARBOR (0 displayed members, 1 running): summary omits "0 个成员会话" and shows only "1 运行中".
+    // This room only has removed members. Its handed-off activity leaves the group summary empty.
     harborRow.click();
     await settle();
     expect(harborFold.getAttribute("data-expanded")).toBe("false");
-    const harborSummary = must(
-      harborRow.querySelector<HTMLButtonElement>(".cxh-group-summary"),
-      "HARBOR summary",
-    );
-    expect(harborSummary.textContent).toBe("1 运行中");
-    expect(harborSummary.getAttribute("aria-label")).toBe(`${HARBOR.name}，1 运行中，展开`);
+    const harborSummary = () => harborRow.querySelector(".cxh-group-summary");
+    expect(harborSummary()).toBeNull();
     expect(harborRow.getAttribute("title")).toBe(`${HARBOR.name} · 点击展开成员会话`);
     expect(harborRow.getAttribute("aria-label")).toBe(`${HARBOR.name}，展开成员会话`);
     expect(harborRow.querySelector(":scope > span[title]")?.getAttribute("title")).toBe(
@@ -1251,17 +1255,16 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
     expect(harborArrow.getAttribute("title")).toBe("展开成员会话");
     expect(harborArrow.getAttribute("aria-label")).toBe("展开成员会话");
 
-    // English locale: "1 running" and "Click to expand member sessions" without any "0".
+    // The empty summary and expand tooltip follow the same rule in English.
     document.documentElement.lang = "en";
     await settle();
-    expect(harborSummary.textContent).toBe("1 running");
-    expect(harborSummary.getAttribute("aria-label")).toBe(`${HARBOR.name}, 1 running, expand`);
+    expect(harborSummary()).toBeNull();
     expect(harborRow.getAttribute("title")).toBe(`${HARBOR.name} · Click to expand member sessions`);
     expect(harborRow.getAttribute("aria-label")).toBe(`${HARBOR.name}, Expand member sessions`);
     expect(harborArrow.getAttribute("title")).toBe("Expand member sessions");
     expect(harborArrow.getAttribute("aria-label")).toBe("Expand member sessions");
 
-    // 0 members + 1 running + 1 waiting: keeps existing order ("running · waiting") with no leading separator.
+    // A removed member gaining a waiting child still contributes no group activity.
     host.emitTree(
       makeTree(
         {
@@ -1275,10 +1278,10 @@ describe("S7: group activity counts across former seats, plugin status dot, and 
       ),
     );
     await settle();
-    expect(harborSummary.textContent).toBe("1 running · 1 waiting");
+    expect(harborSummary()).toBeNull();
     document.documentElement.lang = "zh-CN";
     await settle();
-    expect(harborSummary.textContent).toBe("1 运行中 · 1 待处理");
+    expect(harborSummary()).toBeNull();
 
     // 0 members + 0 running + 0 waiting (e.g. unread/idle removed member): hides summary line completely.
     const harborNativeRow = must(
@@ -1649,4 +1652,169 @@ it("S8 folder removes the promoted branch from the delegator copy and forwards t
   plum.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
   expect(click).toHaveBeenCalledOnce();
   expect(menu).toHaveBeenCalledOnce();
+});
+
+it("S10 shows a collapsed parent's Role label in the title group, not its summary, once the extension expands the copy", async () => {
+  const page = sidebar048({ folders: [{ key: "orchard", name: "果园", threads: [{
+    id: "pear", title: "梨", group: STUDIO.name, groupId: STUDIO.id, expanded: true,
+    children: [
+      { id: "plum", title: "李", role: "Plum", summaryRole: "Plum", children: [{ id: "kiwi", title: "猕猴桃" }] },
+      { id: "bee", title: "蜂" },
+    ],
+  }] }] });
+  startPlugin(makeTree({ pear: {}, plum: {}, kiwi: {}, bee: {} }, { parents: { plum: "pear", bee: "pear", kiwi: "plum" } }), {
+    groups: makeGroups({
+      groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+      memberships: Object.fromEntries(["pear", "plum"].map(id => [
+        id, [{ roomId: STUDIO.id, memberId: id, displayName: id, status: "active" }],
+      ])),
+    }),
+  });
+  await settle();
+  const list = page.folderOf("orchard");
+  must(list.querySelector<HTMLElement>("[data-cxh-group-drawn]"), "group").click();
+  await settle();
+  const plum = () => must(list.querySelector<HTMLElement>('.cxh-group-member[data-thread="plum"] [data-cxh-row-key]'), "promoted plum");
+  // Collapsed, the copy keeps what codexhost shows of a collapsed parent: the label stays in a summary line.
+  expect(plum().querySelector(".titleGroup [data-role-badge]")).toBeNull();
+  must(plum().querySelector<HTMLElement>("button[data-cxh-nested-toggle]"), "expand").click();
+  await settle();
+  // Expanded, it shows what codexhost shows of an expanded parent: the label in the title group, once.
+  expect(plum().getAttribute("aria-expanded")).toBe("true");
+  expect(plum().querySelector("[data-thread-summary]")).toBeNull();
+  const badges = plum().querySelectorAll("[data-role-badge]");
+  expect(badges).toHaveLength(1);
+  expect(badges[0]?.closest(".titleGroup")).not.toBeNull();
+  expect(badges[0]?.textContent).toBe("Plum");
+  expect(plum().querySelector("[data-cxh-seat-badge]")).toBeNull();
+});
+
+it("S11 leaves a Role label that codexhost 0.51 keeps before the title where it is when the extension expands the copy", async () => {
+  const page = sidebar048({ folders: [{ key: "orchard", name: "果园", threads: [{
+    id: "pear", title: "梨", group: STUDIO.name, groupId: STUDIO.id, expanded: true,
+    children: [
+      { id: "plum", title: "李", role: "Plum", titleRole: "Plum", children: [{ id: "kiwi", title: "猕猴桃" }] },
+      { id: "bee", title: "蜂" },
+    ],
+  }] }] });
+  startPlugin(makeTree({ pear: {}, plum: {}, kiwi: {}, bee: {} }, { parents: { plum: "pear", bee: "pear", kiwi: "plum" } }), {
+    groups: makeGroups({
+      groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+      memberships: Object.fromEntries(["pear", "plum"].map(id => [
+        id, [{ roomId: STUDIO.id, memberId: id, displayName: id, status: "active" }],
+      ])),
+    }),
+  });
+  await settle();
+  const list = page.folderOf("orchard");
+  must(list.querySelector<HTMLElement>("[data-cxh-group-drawn]"), "group").click();
+  await settle();
+  const plum = () => must(list.querySelector<HTMLElement>('.cxh-group-member[data-thread="plum"] [data-cxh-row-key]'), "promoted plum");
+  const labelBefore = () => {
+    const labels = plum().querySelectorAll("[data-role-badge]");
+    expect(labels).toHaveLength(1);
+    expect(labels[0]?.closest(".titleGroup")).not.toBeNull();
+    expect(labels[0]?.textContent).toBe("Plum");
+    expect(labels[0]?.nextElementSibling?.matches("[data-session-title]")).toBe(true);
+  };
+  // Collapsed, the label is where codexhost puts it, and the summary line holds none.
+  labelBefore();
+  expect(plum().querySelector("[data-thread-summary] [data-role-badge]")).toBeNull();
+  must(plum().querySelector<HTMLElement>("button[data-cxh-nested-toggle]"), "expand").click();
+  await settle();
+  // Expanded, nothing is moved: the label is still the one before the title, and no seat badge joins it.
+  expect(plum().getAttribute("aria-expanded")).toBe("true");
+  expect(plum().querySelector("[data-thread-summary]")).toBeNull();
+  labelBefore();
+  expect(plum().querySelector("[data-cxh-seat-badge]")).toBeNull();
+});
+
+describe("S10 room activity scope", () => {
+  const seat = { roomId: STUDIO.id, memberId: "seat-fern", displayName: "Fern" };
+  const gone = { roomId: STUDIO.id, memberId: "seat-elm", displayName: "Elm" };
+  const groups = { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } };
+
+  it.each(["removed binding", "removed seat history", "handoff-only predecessor"] as const)(
+    "leaves %s activity on handed-off rows and out of the room summary and dot",
+    async (kind) => {
+      const page = sidebar048({ recent: [
+        { room: { room: STUDIO, members: [{ id: "fern", title: "Fern" }] } },
+        { thread: { id: "elm", title: "Elm", status: "ongoing" } },
+      ] });
+      startPlugin(makeTree({
+        fern: { title: "Fern" }, elm: { title: "Elm", status: "running" }, bud: { title: "Bud", status: "waiting" },
+      }, {
+        parents: { bud: "elm" },
+        handoffs: kind === "handoff-only predecessor"
+          ? { fern: { sourceThreadId: "elm", createdAtMs: 10 } } : {},
+      }), {
+        groups: makeGroups({
+          groups,
+          memberships: {
+            fern: [{ ...seat, status: "active" }],
+            ...(kind === "removed binding" ? { elm: [{ ...gone, status: "removed" as const }] } : {}),
+            ...(kind === "removed seat history" ? { ash: [{ ...gone, status: "removed" as const }] } : {}),
+          },
+          formerMemberships: kind === "removed seat history" ? { elm: [gone] } : {},
+        }),
+      });
+      await settle();
+      const ctrl = page.groupOf(`recent-group:${STUDIO.id}`);
+      expect(ctrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("1 个成员会话");
+      expect(ctrl.row.querySelector("[data-cxh-group-status]")).toBeNull();
+      ctrl.setExpanded(true);
+      await settle();
+      await settle();
+      const selector = kind === "handoff-only predecessor" ? "[data-handoff-fold]" : ".cxh-group-former-summary";
+      const history = ctrl.membersGroup().querySelector(selector)?.textContent;
+      expect(history).toContain("1 运行中");
+      expect(history).toContain("子会话 1 待处理");
+    },
+  );
+
+  it("counts active bindings, former bindings and their descendants for native and folder rows", async () => {
+    const page = sidebar048({
+      recent: [{ room: { room: STUDIO } }],
+      folders: [{ key: "grove", name: "Grove", threads: [
+        { id: "fern", title: "Fern", group: STUDIO.name, groupId: STUDIO.id, status: "ongoing" },
+      ] }],
+    });
+    startPlugin(makeTree({
+      fern: { status: "running" }, ash: { status: "waiting" }, oak: { status: "waiting" },
+      seed: { status: "running" }, leaf: { status: "waiting" }, bud: { status: "running" },
+    }, { parents: { ash: "fern", seed: "ash", leaf: "seed", oak: "ash", bud: "oak" } }), {
+      groups: makeGroups({
+        groups,
+        memberships: {
+          fern: [{ ...seat, status: "active" }],
+          ash: [{ ...gone, status: "muted" }],
+        },
+        formerMemberships: { oak: [seat, gone], ash: [seat] },
+      }),
+    });
+    await settle();
+    const native = page.groupOf(`recent-group:${STUDIO.id}`).row;
+    const folder = must(page.folderOf("grove").querySelector<HTMLElement>("[data-cxh-group-row]"), "folder group");
+    for (const [row, members] of [[native, 2], [folder, 1]] as const) {
+      expect(row.querySelector(".cxh-group-summary")?.textContent).toBe(`${members} 个成员会话 · 3 运行中 · 2 待处理`);
+      expect(row.querySelector("[data-cxh-group-status]")?.getAttribute("title")).toBe("2 待处理");
+    }
+  });
+});
+
+it("S10 draws the absent incumbent in legacy Activity with its seat's remembered role portrait", async () => {
+  const src = "role-avatars/builtin/meadow-otter.webp?v=2";
+  localStorage.setItem("codexhost.sidebar-thread-tree.web-seat-avatars.v1", JSON.stringify({
+    [STUDIO.id + "\u0000brush"]: { items: [{ kind: "role", src }], seenAt: 10 },
+  }));
+  const page = sidebar048({ activity: [{ id: "dawn", title: "Dawn", status: "ongoing" }] });
+  startPlugin(makeTree({ mist: {}, dawn: { status: "running" } }), { groups: makeGroups({
+    groups: { [STUDIO.id]: { roomId: STUDIO.id, title: STUDIO.name } },
+    memberships: { mist: [{ roomId: STUDIO.id, memberId: "brush", displayName: "Brush", status: "active" }] },
+    formerMemberships: { dawn: [{ roomId: STUDIO.id, memberId: "brush", displayName: "Brush" }] },
+  }) });
+  await settle();
+  // The running earlier session opens the group for this window, which shows its absent incumbent.
+  expect(must(page.activityList().querySelector("[data-cxh-group-drawn]"), "legacy group").getAttribute("aria-expanded")).toBe("true");
+  expect(page.activityList().querySelector('[data-cxh-row-key="handoff:mist"] [data-role-avatar] img')?.getAttribute("src")).toBe(src);
 });

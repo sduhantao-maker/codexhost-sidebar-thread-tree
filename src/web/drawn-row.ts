@@ -1,6 +1,8 @@
 import type { WebExtensionApi } from "@codexhost/shared-contracts";
 import type { HandoffThreadInfo } from "../handoff.js";
+import type { RememberedGroupAvatarItem } from "./group-avatars.js";
 import { MIRROR_KEY_ATTRIBUTE, MOUNT_SELECTOR, mirrorOf } from "./mirror.js";
+import { seatPortraitElement } from "./seat-avatars.js";
 
 /**
  * Shared drawing and indent alignment for Threads that codexhost Web shows nowhere in the sidebar,
@@ -155,7 +157,10 @@ function synthesizeTemplateBranch(root: Document): { branch: HTMLElement; row: H
   return { branch, row };
 }
 
-/** A row for a Thread Web shows nowhere in the sidebar, in the look of Web's rows. */
+/**
+ * A row for a Thread Web shows nowhere in the sidebar, in the look of Web's rows. A `portrait`, the
+ * Role portrait remembered for the seat the Thread holds, takes the Agent icon's place.
+ */
 export function drawThreadBranch(
   root: Document,
   api: WebExtensionApi,
@@ -163,7 +168,7 @@ export function drawThreadBranch(
   chinese: boolean,
   threadId: string,
   info: HandoffThreadInfo,
-  options?: { readonly placeholder?: boolean },
+  options?: { readonly placeholder?: boolean; readonly portrait?: RememberedGroupAvatarItem | null },
 ): HTMLElement | null {
   const placeholder = options?.placeholder === true;
   const template = templateRow(root);
@@ -264,6 +269,15 @@ export function drawThreadBranch(
           identity.replaceChildren(badge);
         }
       }
+    }
+    const agentIcon = options?.portrait ? row.querySelector(ICON_SELECTOR) : null;
+    if (options?.portrait && agentIcon) {
+      const portrait = seatPortraitElement(root, options.portrait);
+      // A portrait that cannot load gives way to the Agent icon, as Web's own does.
+      portrait
+        .querySelector("img")
+        ?.addEventListener("error", () => portrait.replaceWith(agentIcon), { once: true });
+      agentIcon.replaceWith(portrait);
     }
   }
   const title = row.querySelector<HTMLElement>(TITLE_SELECTOR);

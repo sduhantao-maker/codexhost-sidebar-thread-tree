@@ -247,6 +247,25 @@
   }
 }
 
+/*
+ * Where Web's own rows show no time at rest (codexhost 0.50 on; time-web.ts reads it from Web's plain
+ * time cells and marks the document), a drawn row shows none either, whichever of Web's rows it was
+ * drawn from: its cell collapses as Web's does, and returns under the pointer or with keyboard focus
+ * in the row. Web's rule would leave it showing when the row it was copied from had a state, which
+ * is a class of that cell the rule skips. Where Web's rows show their time at rest, the mark is off
+ * and the time shows.
+ */
+:root[data-cx-ext-sidebar-thread-tree-time-hidden-at-rest]
+  [data-cxh-row-key]:not(:hover):not(:focus-within)
+  [data-cxh-time] {
+  max-width: 0 !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
 /* Minimal Web-like row styling when drawing a Thread with zero `[data-thread-branch]` templates. */
 .cxh-drawn-row {
   display: flex;
@@ -526,6 +545,72 @@ body[data-ds-dark-theme] .cxh-group-drawn-harness {
   width: 11px;
   height: 11px;
   flex: none;
+}
+
+/*
+ * codexhost 0.51 draws a group's avatar as a mosaic or a built-in preset picture
+ * (GroupAvatarStack.module.css): a 22px rounded square with a hairline border, holding up to four
+ * tiles (9px each, or one of 18px) or the picture. A drawn group row takes the look the group's
+ * native row had; its tiles are the drawn avatars of a stack, smaller.
+ */
+.cxh-group-drawn-mosaic,
+.cxh-group-drawn-preset {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--dsw-alias-border-l1, rgb(128 128 128 / 20%));
+  border-radius: 26%;
+  overflow: hidden;
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-label-primary, currentColor) 6%,
+    var(--dsw-alias-bg-layer-1, transparent)
+  );
+}
+
+body[data-ds-dark-theme] .cxh-group-drawn-mosaic,
+body[data-ds-dark-theme] .cxh-group-drawn-preset {
+  border-color: var(--dsw-alias-border-l2, rgb(128 128 128 / 24%));
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-label-primary, currentColor) 9%,
+    var(--dsw-alias-bg-layer-2, transparent)
+  );
+}
+
+.cxh-group-drawn-mosaic {
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cxh-group-drawn-mosaic-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  line-height: 0;
+}
+
+.cxh-group-drawn-mosaic-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 22%;
+  overflow: hidden;
+  line-height: 0;
+}
+
+.cxh-group-drawn-preset img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .cxh-group-drawn-harness > :is(svg, img) {
@@ -1038,6 +1123,8 @@ body[data-ds-dark-theme] .cxh-group-drawn-empty {
   min-width: 0;
   max-width: 72px;
   margin-inline-start: 8px;
+  /* What codexhost's own Role labels leave before the title beyond the title's 5px (seat-badge.ts). */
+  margin-inline-end: var(--cxh-seat-badge-extra, 0px);
   padding: 1.5px 6px;
   border-radius: 5.5px;
   overflow: hidden;
@@ -1057,6 +1144,14 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 
 [role="treeitem"]:has([data-role-avatar]) [data-cxh-seat-badge] {
   margin-inline-start: 10px;
+}
+
+/*
+ * Where Web's title group already stands a margin away from the icon (codexhost 0.50), the badge
+ * adds none of its own: the extension sets `data-cxh-flush` from the layout it stands in.
+ */
+[role="treeitem"] [data-cxh-seat-badge][data-cxh-flush] {
+  margin-inline-start: 0;
 }
 
 :is(
@@ -1609,6 +1704,40 @@ body[data-ds-dark-theme] .cxh-seat-badge {
   grid-row: 2;
   box-sizing: border-box;
   padding-inline: 8px;
+}
+
+/*
+ * The Role portrait the extension draws for a seat it remembers (seat-avatars.ts), where Web shows
+ * no row of the seat's Thread: the look of codexhost's RoleAvatar, a circle with a hairline ring
+ * above the portrait, which fills it.
+ */
+[data-cxh-seat-portrait] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--dsw-alias-bg-layer-2, transparent);
+}
+
+[data-cxh-seat-portrait]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px
+    var(--role-avatar-ring, var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent)));
+  pointer-events: none;
+}
+
+[data-cxh-seat-portrait] > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 /*

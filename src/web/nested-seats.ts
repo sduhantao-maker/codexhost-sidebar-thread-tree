@@ -1,5 +1,6 @@
 import type { ThreadGroupsSnapshot, ThreadTreeSnapshot, WebExtensionApi } from "@codexhost/shared-contracts";
 import { alignBranchThreadIndent, drawThreadBranch } from "./drawn-row.js";
+import type { RememberedGroupAvatarItem } from "./group-avatars.js";
 import { threadIdOfRow } from "./handoff-web.js";
 import { MIRROR_KEY_ATTRIBUTE, MOUNT_SELECTOR, mirrorOf, openMenuAt, type MirrorWatch, type View } from "./mirror.js";
 import { paintChildSummary } from "./nested-summary.js";
@@ -150,6 +151,8 @@ export interface DrawContext {
   chinese: boolean;
   now: number;
   nativeDepth: boolean;
+  /** The Role portrait remembered for the seat a Thread holds in this group, when one is to show. */
+  portraitOf?: (threadId: string) => RememberedGroupAvatarItem | null;
 }
 
 /** Keep the wrapper stable for an independently mounted handoff chain underneath the seat. */
@@ -166,8 +169,9 @@ export function drawNestedBranch(
   const retained = retainedDescendants(id, model);
   const activity = descendantActivity(retained, model, tree);
   const indent = Math.min(ctx.nativeDepth ? depth : depth - 1, 3) * 24;
+  const portrait = native ? null : (ctx.portraitOf?.(id) ?? null);
   const sig = JSON.stringify([id, label, depth, native ? mirrors.signature(native) : node, ctx.activeId === id,
-    expanded, retained.length, activity, ctx.detailed, chinese, !native && Math.floor(ctx.now / 60_000)]);
+    expanded, retained.length, activity, ctx.detailed, chinese, !native && Math.floor(ctx.now / 60_000), portrait]);
   if (native) mirrored.add(native);
   let branch = wrapper.querySelector<HTMLElement>(":scope > [data-thread-branch]");
   if (!branch || wrapper.dataset.signature !== sig) {
@@ -176,7 +180,7 @@ export function drawNestedBranch(
       ...(node?.title || label ? { title: node?.title || label! } : {}),
       ...(node?.harnessId ? { agent: node.harnessId } : {}),
       ...(node?.updatedAtMs !== undefined ? { updatedAt: node.updatedAtMs } : {}),
-    });
+    }, { portrait });
     const row = copy?.querySelector<HTMLElement>(copySelector);
     if (!copy || !row) return;
     for (const child of [...copy.children]) if (!child.contains(row)) child.remove();
@@ -185,6 +189,11 @@ export function drawNestedBranch(
     const originals = new Map([...row.querySelectorAll<HTMLElement>("button")].map((b, i) => [b, sourceButtons[i]]));
     const summary = row.querySelector<HTMLElement>("[data-thread-summary]");
     const summaryClass = summary?.className;
+    // codexhost 0.50 keeps a collapsed parent's Role label in its summary line, not before the
+    // title. Shown expanded here, the row gets the label where codexhost puts an expanded
+    // parent's, in the title group ahead of the title, and the collapsed line's Role text goes.
+    const roleLabel = expanded && children.length > 0 ? summary?.querySelector("[data-role-badge]") : null;
+    if (roleLabel) row.querySelector("[data-session-title]")?.before(roleLabel);
     summary?.remove();
     row.querySelector("[data-thread-ring]")?.remove();
     for (const prefix of row.querySelectorAll<HTMLElement>("[data-group-prefix]")) {

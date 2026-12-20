@@ -47,7 +47,12 @@ export interface Group048Spec {
   expanded?: boolean;
   members?: readonly ThreadSpec[];
   count?: string;
+  /** What the row's avatar slot holds, e.g. codexhost 0.51's mosaic; two stacked portraits by default. */
+  avatar?: string;
 }
+
+const DEFAULT_AVATAR =
+  '<span aria-hidden="true" class="stack xs"><span style="z-index: 2;"><span aria-hidden="true" data-role-avatar=""><img alt="" width="18" height="18"></span></span><span style="z-index: 1;"><span aria-hidden="true" data-role-avatar=""><img alt="" width="18" height="18"></span></span></span>';
 
 export type RecentEntry = { thread: ThreadSpec } | { room: Group048Spec };
 
@@ -135,7 +140,7 @@ export function buildSessionBranch048(
 }
 
 export function groupRow048(
-  prefix: "recent-group" | "group" | "pinned-group",
+  prefix: "recent-group" | "group" | "pinned-group" | "activity-group",
   spec: Group048Spec,
   meta: string,
 ): HTMLElement {
@@ -143,12 +148,13 @@ export function groupRow048(
   const rowKey = `${prefix}:${room.id}`;
   const expanded = Boolean(spec.expanded);
   return element(
-    `<div role="treeitem" tabindex="-1" data-row-key="${rowKey}" data-group-room-id="${room.id}" aria-selected="false" aria-expanded="${String(expanded)}" class="groupRow"><span class="avatarSlot"><span aria-hidden="true" class="stack xs"><span style="z-index: 2;"><span aria-hidden="true" data-role-avatar=""><img alt="" width="18" height="18"></span></span><span style="z-index: 1;"><span aria-hidden="true" data-role-avatar=""><img alt="" width="18" height="18"></span></span></span></span><span class="groupTitle" title="${room.name}">${room.name}</span><span class="trailing"><button type="button" class="expandTrigger" data-group-expand="${room.id}" data-thread-icon-toggle="" tabindex="-1" aria-label="${expanded ? `收起「${room.name}」的成员` : `展开「${room.name}」的成员`}" aria-expanded="${String(expanded)}"><svg></svg></button><span class="trailingSlot"><span class="metaCluster">${meta}</span><button type="button" class="menuTrigger" aria-label="群聊「${room.name}」的更多操作" aria-expanded="false"><svg></svg></button></span></span></div>`,
+    `<div role="treeitem" tabindex="-1" data-row-key="${rowKey}" data-group-room-id="${room.id}" aria-selected="false" aria-expanded="${String(expanded)}" class="groupRow"><span class="avatarSlot">${spec.avatar ?? DEFAULT_AVATAR}</span><span class="groupTitle" title="${room.name}">${room.name}</span><span class="trailing"><button type="button" class="expandTrigger" data-group-expand="${room.id}" data-thread-icon-toggle="" tabindex="-1" aria-label="${expanded ? `收起「${room.name}」的成员` : `展开「${room.name}」的成员`}" aria-expanded="${String(expanded)}"><svg></svg></button><span class="trailingSlot"><span class="metaCluster">${meta}</span><button type="button" class="menuTrigger" aria-label="群聊「${room.name}」的更多操作" aria-expanded="false"><svg></svg></button></span></span></div>`,
   );
 }
 
 export function sidebar048(options: {
   recent?: readonly RecentEntry[];
+  activity?: { groups: readonly Group048Spec[]; standalone?: readonly ThreadSpec[] };
   groupChats?: readonly Group048Spec[];
   pinned?: { groups?: readonly Group048Spec[]; threads?: readonly ThreadSpec[] };
 }) {
@@ -184,7 +190,7 @@ export function sidebar048(options: {
   };
 
   const mountGroup048 = (
-    prefix: "recent-group" | "group" | "pinned-group",
+    prefix: "recent-group" | "group" | "pinned-group" | "activity-group",
     spec: Group048Spec,
     meta: string,
     wrapSlot: boolean,
@@ -336,6 +342,16 @@ export function sidebar048(options: {
 
     return branchEl;
   };
+
+  if (options.activity) {
+    const pane = element('<div><div role="region" aria-label="Activity"></div><div role="tree" aria-label="Activity"></div></div>');
+    const list = must(pane.querySelector<HTMLElement>('[role="tree"]'), "Activity tree");
+    for (const thread of options.activity.standalone ?? [])
+      list.append(buildSessionBranch048(thread, "session", null, 0));
+    for (const spec of options.activity.groups)
+      list.append(mountGroup048("activity-group", spec, '<span class="memberCount">5分钟</span>', true));
+    region.append(pane);
+  }
 
   if (options.pinned) {
     const pinnedHolder = element(

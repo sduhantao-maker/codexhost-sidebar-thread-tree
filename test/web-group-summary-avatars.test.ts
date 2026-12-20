@@ -604,10 +604,10 @@ describe("S6: collapsed native group summary line and remembered drawn group ava
     const groupCtrl = page.groupOf(`recent-group:${STUDIO.id}`);
     // Plugin still adds no arrow of its own.
     expect(groupCtrl.row.querySelector(".cxh-group-toggle")).toBeNull();
-    // Collapsed + Detailed: member count excludes removed seats (4), while running counts all
-    // group-owned sessions including removed seats (m-1 + m-removed = 2).
+    // Collapsed + Detailed: member count excludes removed seats (4), and so does running: a removed
+    // member's session no longer counts in the group's summary (codexhost 0.50), so only m-1 runs.
     const summary = must(groupCtrl.row.querySelector<HTMLButtonElement>(".cxh-group-summary"), "native group summary");
-    expect(summary.textContent).toBe("4 个成员会话 · 2 运行中");
+    expect(summary.textContent).toBe("4 个成员会话 · 1 运行中");
     expect(summary.getAttribute("aria-label")).toBe("展开 4 个成员会话");
     expect(summary.getAttribute("aria-expanded")).toBe("false");
     expect(groupCtrl.row.lastElementChild).toBe(summary.closest(`[${MOUNT}]`));
@@ -616,7 +616,7 @@ describe("S6: collapsed native group summary line and remembered drawn group ava
     // English locale rewords cleanly with existing groupFoldLabels.
     document.documentElement.lang = "en";
     await settle();
-    expect(summary.textContent).toBe("4 member sessions · 2 running");
+    expect(summary.textContent).toBe("4 member sessions · 1 running");
     expect(summary.getAttribute("aria-label")).toBe("Expand 4 member sessions");
     document.documentElement.lang = "zh-CN";
     await settle();
@@ -630,7 +630,7 @@ describe("S6: collapsed native group summary line and remembered drawn group ava
     // Collapse back -> summary returns.
     groupCtrl.setExpanded(false);
     await settle();
-    expect(groupCtrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("4 个成员会话 · 2 运行中");
+    expect(groupCtrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("4 个成员会话 · 1 运行中");
 
     // Compact style ("简洁"): summary disappears.
     localStorage.setItem(WEB_PREFERENCES_KEY, JSON.stringify({ user: { threadTreeCollapseStyle: "ring" } }));
@@ -645,7 +645,7 @@ describe("S6: collapsed native group summary line and remembered drawn group ava
       element('<button type="button" data-thread-summary="true" aria-expanded="false">1 个子会话</button>'),
     );
     await settle();
-    expect(groupCtrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("4 个成员会话 · 2 运行中");
+    expect(groupCtrl.row.querySelector(".cxh-group-summary")?.textContent).toBe("4 个成员会话 · 1 运行中");
 
     // Turning foldGroupMembers off removes the summary cleanly.
     host.saveSettings({ [FOLD_GROUP_MEMBERS_SETTING]: false });

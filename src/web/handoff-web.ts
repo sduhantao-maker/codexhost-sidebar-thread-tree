@@ -167,6 +167,8 @@ const NATIVE_DELEGATED_ATTRIBUTE = "data-group-delegated-thread-id";
 const NATIVE_DELEGATED_GUIDE_ATTRIBUTE = "data-delegated-guide";
 /** codexhost 0.48+ native group tree branch wrapper (`GroupThreadTreeBranch`). */
 const NATIVE_THREAD_BRANCH_ATTRIBUTE = "data-group-thread-branch";
+/** Row key prefix of the group rows codexhost 0.50 draws itself in Activity view. */
+const ACTIVITY_GROUP_KEY = "activity-group:";
 /** Aligns expanded former seats under a native role row with delegated rows (`8px + 48px = 56px`). */
 const NATIVE_MEMBER_INDENT = "48px";
 /**
@@ -287,7 +289,8 @@ export interface WebHandoffOptions {
 /**
  * The Thread of a Web row key such as `recent:<id>`, `session:<id>`, `linked:<group.key>:<id>`
  * (where `<group.key>` may itself contain colons), or codexhost 0.48+'s group member rows
- * `recent-group:<roomId>:<id>`, `group:<roomId>:<id>`, `pinned-group:<roomId>:<id>`.
+ * `recent-group:<roomId>:<id>`, `group:<roomId>:<id>`, `pinned-group:<roomId>:<id>`, and
+ * 0.50's Activity view `activity-group:<roomId>:<id>`.
  */
 export function threadIdOfRowKey(key: string | null): string | null {
   if (!key) return null;
@@ -303,7 +306,12 @@ export function threadIdOfRowKey(key: string | null): string | null {
   ) {
     return null;
   }
-  if (kind === "group" || kind === "recent-group" || kind === "pinned-group") {
+  if (
+    kind === "group" ||
+    kind === "recent-group" ||
+    kind === "pinned-group" ||
+    kind === "activity-group"
+  ) {
     const secondColon = key.indexOf(":", colon + 1);
     if (secondColon <= colon + 1) return null;
     const roomId = key.slice(colon + 1, secondColon);
@@ -2491,6 +2499,31 @@ export function activateWebHandoffs(
           });
         }
 
+        /** The older Threads of a seat that are active, or hold an active descendant, here. */
+        const activeOlderIds = (
+          older: readonly string[],
+          placeholders: ReadonlySet<string>,
+        ): string[] =>
+          older.filter((id) => {
+            if (placeholders.has(id)) return false;
+            if (nativeInList(id) !== null) return true;
+            if ((adoptedByAncestor.get(id)?.length ?? 0) > 0) return true;
+            if (stateOf(id, copyOf(id)) !== null) return true;
+            const sub = busyBelow([id]);
+            return sub.running > 0 || sub.pending > 0;
+          });
+
+        /** Hides a Thread's own row in Activity view while a seat fold shows that Thread. */
+        const hideStandalone = (threadId: string): void => {
+          const top = branchOf.get(threadId);
+          if (top && !groupHostBranches.has(top)) nextMarks.set(top, "hidden");
+          const nested = nestedNative.get(threadId);
+          if (nested) {
+            nextMarks.set(nested.branch, "hidden");
+            touchChildGroup(nested.parentGroup);
+          }
+        };
+
         const hideThreadInList = (threadId: string): void => {
           const top = branchOf.get(threadId);
           if (top && !groupHostBranches.has(top)) nextMarks.set(top, "hidden");
@@ -2532,13 +2565,30 @@ export function activateWebHandoffs(
             }
           };
 
+          // Codexhost 0.50's Activity groups list a seat's earlier Threads as the Recent ones do, and
+          // reveal a seat fold for this window while one of them is active, expanded or not.
+          const inActivityGroup = rowKey.startsWith(ACTIVITY_GROUP_KEY);
+          const revealActiveFormer = (
+            chainKey: string,
+            older: readonly string[],
+            placeholders: ReadonlySet<string>,
+          ): void => {
+            if (!inActivityGroup) return;
+            const activeIds = activeOlderIds(older, placeholders);
+            revealActivity(chainKey, activeIds.length > 0 ? activeIds.join(",") : null);
+          };
+
           if (!expanded || !membersContainer || !membersContainer.isConnected) {
             for (const bucket of nativeSeatOlderBySeat.values()) {
               if (bucket.roomId !== roomId) continue;
               const sorted = [...bucket.entries].sort(compareSeatOlder);
               const older = sorted.map((item) => item.threadId);
               if (older.length === 0) continue;
+              const placeholders = new Set(
+                sorted.filter((item) => item.placeholder === true).map((item) => item.threadId),
+              );
               reveal(seatFoldKey(roomId, bucket.memberId), older);
+              revealActiveFormer(seatFoldKey(roomId, bucket.memberId), older, placeholders);
               commitSeatHide(older, bucket.suppressedHeads);
             }
           } else if (layout === "role-rows") {
@@ -2607,6 +2657,7 @@ export function activateWebHandoffs(
               if (older.length === 0) continue;
               const chainKey = seatFoldKey(roomId, bucket.memberId);
               reveal(chainKey, older);
+              revealActiveFormer(chainKey, older, placeholders);
               const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, bucket.memberId)) ?? [];
               const matchedIncumbent = incumbents.find((id) => treeBranches.has(id)) ?? null;
               const hostEntry = matchedIncumbent ? treeBranches.get(matchedIncumbent) : undefined;
@@ -2632,18 +2683,36 @@ export function activateWebHandoffs(
                     infoOverride: sectionInfo,
                     stateOverride: sectionStateOf,
                     placeholders,
+                    isActivity: inActivityGroup,
                   },
                 );
                 if (mounted) {
                   touchChildGroup(hostEntry.parentGroup, mounted);
                   addContainerSuppressed(membersContainer, matchedIncumbent);
                   commitSeatHide(older, bucket.suppressedHeads);
+                  // Activity view also lists a shown seat's earlier Thread on its own. That row
+                  // goes only while the group shows the Thread, so it never vanishes from the view.
+                  if (inActivityGroup && mounted.fold.expanded) {
+                    for (const threadId of older)
+                      if (!placeholders.has(threadId)) hideStandalone(threadId);
+                  }
                 }
               } else if (incumbents.some((inc) => isReachableInTreeGroup(inc, treeBranches))) {
                 // Incumbent sits under a currently collapsed or paginated ancestor inside this
                 // expanded group: expanding that ancestor reveals the incumbent and its fold.
                 commitSeatHide(older, bucket.suppressedHeads);
               }
+            }
+          }
+
+          // Activity view lists a visible seat's current Thread on its own too, beside the group that
+          // shows it. That row goes only while the expanded group shows the Thread (in its tree, or as
+          // a seat the extension lifted beside a collapsed delegator), so it never vanishes from the
+          // view. Only an expanded group of a recognized layout has `treeBranchesByRoom`.
+          if (inActivityGroup) {
+            for (const threadId of treeBranchesByRoom.get(roomId)?.keys() ?? []) {
+              if (parsed.seatsOfIncumbent.get(threadId)?.some((seat) => seat.roomId === roomId))
+                hideStandalone(threadId);
             }
           }
 
@@ -2770,14 +2839,7 @@ export function activateWebHandoffs(
           const roomState = foldingRooms.get(bucket.roomId);
           const inActivity = roomState?.isActivity === true;
           if (inActivity) {
-            const activeIds = older.filter((id) => {
-              if (placeholders.has(id)) return false;
-              if (nativeInList(id) !== null) return true;
-              if ((adoptedByAncestor.get(id)?.length ?? 0) > 0) return true;
-              if (stateOf(id, copyOf(id)) !== null) return true;
-              const sub = busyBelow([id]);
-              return sub.running > 0 || sub.pending > 0;
-            });
+            const activeIds = activeOlderIds(older, placeholders);
             revealActivity(chainKey, activeIds.length > 0 ? activeIds.join(",") : null);
           }
           const commitPluginSeat = (): void => {

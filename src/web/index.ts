@@ -7,6 +7,7 @@ import {
 import { activateWebHandoffs } from "./handoff-web.js";
 import { activateWebPath } from "./path-web.js";
 import { activateWebRoleRows } from "./role-web.js";
+import { activateWebRowTimes } from "./time-web.js";
 
 /** codexhost Web loads this module and calls `activate` once per activation. */
 export function activate(api: WebExtensionApi): () => void {
@@ -20,6 +21,7 @@ export function activate(api: WebExtensionApi): () => void {
     activateWebGroups(api, { claims, groupHandoffs }),
     activateWebPath(api),
     activateWebRoleRows(api),
+    activateWebRowTimes(api),
   ];
   return () => {
     for (const stop of stops) stop();

@@ -137,6 +137,7 @@ var GROUP_AVATARS_KEY = "codexhost.sidebar-thread-tree.web-group-avatars.v1";
 var MAX_REMEMBERED_GROUP_AVATARS = 50;
 var AVATAR_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var MAX_ITEMS_PER_GROUP = 6;
+var MAX_MOSAIC_TILES = 4;
 var MAX_SRC_LENGTH = 2048;
 var MAX_ACCENT_LENGTH = 64;
 var MAX_VECTOR_PATHS = 32;
@@ -197,11 +198,12 @@ function sanitizeVectorIcon(value) {
     paths
   };
 }
-function sanitizeAvatarItem(value) {
+function sanitizeAvatarItem(value, layout) {
   if (!isPlainRecord(value)) return null;
+  const src = isSafeAvatarSrc(value.src) ? value.src.trim() : void 0;
+  if (layout === "preset") return value.kind === "preset" && src !== void 0 ? { kind: "preset", src } : null;
   if (value.kind !== "role" && value.kind !== "harness") return null;
   const accent = sanitizeAccent(value.accent);
-  const src = isSafeAvatarSrc(value.src) ? value.src.trim() : void 0;
   if (value.kind === "role") {
     if (src === void 0) return null;
     return {
@@ -227,42 +229,63 @@ function sanitizeAvatarItem(value) {
   }
   return null;
 }
-function sanitizeItems(value) {
+function sanitizeLayout(value) {
+  if (value === void 0 || value === "stack") return "stack";
+  return value === "mosaic" || value === "preset" ? value : null;
+}
+function sanitizeItems(value, layout = "stack") {
   if (!Array.isArray(value) || value.length === 0) return null;
+  if (layout === "preset" && value.length !== 1) return null;
+  const limit = layout === "mosaic" ? MAX_MOSAIC_TILES : MAX_ITEMS_PER_GROUP;
   const out = [];
-  for (const entry of value.slice(0, MAX_ITEMS_PER_GROUP)) {
-    const clean = sanitizeAvatarItem(entry);
+  for (const entry of value.slice(0, limit)) {
+    const clean = sanitizeAvatarItem(entry, layout);
     if (!clean) return null;
     out.push(clean);
   }
   return out.length > 0 ? out : null;
 }
-function groupAvatarsSignature(items) {
-  return JSON.stringify(items);
+function mosaicRows(tiles) {
+  const [a, b, c, d] = tiles;
+  if (a === void 0) return [];
+  if (b === void 0) return [[a]];
+  if (c === void 0) return [[a, b]];
+  return d === void 0 ? [[a], [b, c]] : [[a, b], [c, d]];
+}
+function groupAvatarsSignature(avatars) {
+  return JSON.stringify([avatars.layout, avatars.items]);
+}
+function avatarsOfRecord(record) {
+  return { layout: record.layout ?? "stack", items: record.items };
+}
+function isAvatarsWithLayout(value) {
+  return !Array.isArray(value);
 }
 function sameAvatarMapping(left, right) {
   if (left.size !== right.size) return false;
   for (const [roomId, record] of left) {
     const other = right.get(roomId);
-    if (!other || groupAvatarsSignature(record.items) !== groupAvatarsSignature(other.items))
+    if (!other || groupAvatarsSignature(avatarsOfRecord(record)) !== groupAvatarsSignature(avatarsOfRecord(other)))
       return false;
   }
   return true;
 }
-function loadAvatars(storage, max) {
+function loadAvatars(storage, max, storageKey) {
   const loaded = [];
   try {
-    const raw = storage?.getItem(GROUP_AVATARS_KEY);
+    const raw = storage?.getItem(storageKey);
     if (!raw) return /* @__PURE__ */ new Map();
     const parsed = JSON.parse(raw);
     if (!isPlainRecord(parsed)) return /* @__PURE__ */ new Map();
     for (const [rawRoomId, value] of Object.entries(parsed)) {
       const roomId = rawRoomId.trim();
       if (!roomId || !isPlainRecord(value)) continue;
-      const items = sanitizeItems(value.items);
+      const layout = sanitizeLayout(value.layout);
+      const items = layout === null ? null : sanitizeItems(value.items, layout);
       const seenAt = value.seenAt;
-      if (!items || typeof seenAt !== "number" || !Number.isFinite(seenAt) || seenAt < 0) continue;
-      loaded.push([roomId, { items, seenAt }]);
+      if (!layout || !items || typeof seenAt !== "number" || !Number.isFinite(seenAt) || seenAt < 0)
+        continue;
+      loaded.push([roomId, { items, ...layout !== "stack" ? { layout } : {}, seenAt }]);
     }
   } catch {
     return /* @__PURE__ */ new Map();
@@ -270,38 +293,44 @@ function loadAvatars(storage, max) {
   loaded.sort((left, right) => left[1].seenAt - right[1].seenAt);
   return new Map(loaded.slice(-max));
 }
-function saveAvatars(storage, entries) {
+function saveAvatars(storage, entries, storageKey) {
   if (!storage) return;
   try {
     const out = /* @__PURE__ */ Object.create(null);
     for (const [roomId, record] of entries) out[roomId] = record;
-    storage.setItem(GROUP_AVATARS_KEY, JSON.stringify(out));
+    storage.setItem(storageKey, JSON.stringify(out));
   } catch {
   }
 }
-function createGroupAvatarStore(storage, max = MAX_REMEMBERED_GROUP_AVATARS, refreshIntervalMs = AVATAR_REFRESH_INTERVAL_MS) {
+function createGroupAvatarStore(storage, max = MAX_REMEMBERED_GROUP_AVATARS, refreshIntervalMs = AVATAR_REFRESH_INTERVAL_MS, storageKey = GROUP_AVATARS_KEY) {
   const limit = Math.max(1, Math.floor(max));
   const refreshAfter = Number.isFinite(refreshIntervalMs) && refreshIntervalMs > 0 ? refreshIntervalMs : AVATAR_REFRESH_INTERVAL_MS;
-  let entries = loadAvatars(storage, limit);
+  let entries = loadAvatars(storage, limit, storageKey);
   return {
     get(roomId) {
       const key = roomId.trim();
       return key ? entries.get(key)?.items ?? null : null;
+    },
+    getAvatars(roomId) {
+      const key = roomId.trim();
+      const record = key ? entries.get(key) : void 0;
+      return record ? avatarsOfRecord(record) : null;
     },
     record(observed, seenAt) {
       if (observed.size === 0) return false;
       const at = Number.isFinite(seenAt) && seenAt >= 0 ? seenAt : 0;
       let dirty = false;
       let mappingChanged = false;
-      for (const [rawRoomId, rawItems] of observed) {
+      for (const [rawRoomId, rawAvatars] of observed) {
         const roomId = rawRoomId.trim();
-        const items = sanitizeItems(rawItems);
+        const layout = isAvatarsWithLayout(rawAvatars) ? rawAvatars.layout : "stack";
+        const items = sanitizeItems(isAvatarsWithLayout(rawAvatars) ? rawAvatars.items : rawAvatars, layout);
         if (!roomId || !items) continue;
         const current = entries.get(roomId);
-        const same = current !== void 0 && groupAvatarsSignature(current.items) === groupAvatarsSignature(items);
+        const same = current !== void 0 && groupAvatarsSignature(avatarsOfRecord(current)) === groupAvatarsSignature({ layout, items });
         if (same && at - current.seenAt < refreshAfter) continue;
         entries.delete(roomId);
-        entries.set(roomId, { items, seenAt: at });
+        entries.set(roomId, { items, ...layout !== "stack" ? { layout } : {}, seenAt: at });
         dirty = true;
         if (!same) mappingChanged = true;
       }
@@ -314,11 +343,11 @@ function createGroupAvatarStore(storage, max = MAX_REMEMBERED_GROUP_AVATARS, ref
           if (evicted) entries.delete(evicted[0]);
         }
       }
-      saveAvatars(storage, entries);
+      saveAvatars(storage, entries, storageKey);
       return mappingChanged;
     },
     reload() {
-      const next = loadAvatars(storage, limit);
+      const next = loadAvatars(storage, limit, storageKey);
       const changed = !sameAvatarMapping(entries, next);
       entries = next;
       return changed;
@@ -369,84 +398,57 @@ function accentOfItem(itemEl, roleEl) {
   }
   return void 0;
 }
-function extractGroupAvatars(avatarsSlot) {
-  const stack = [...avatarsSlot.children].find(
-    (child) => !child.matches(MOUNT_SELECTOR) && child.getAttribute("aria-hidden") === "true"
-  );
-  if (!stack) return [];
-  const itemEls = [...stack.children].filter(
+function avatarItemOf(itemEl) {
+  const roleEl = [...itemEl.querySelectorAll(ROLE_AVATAR_SELECTOR)].find((el) => !el.closest(MOUNT_SELECTOR)) ?? null;
+  const accent = accentOfItem(itemEl, roleEl);
+  if (roleEl) {
+    const directImg = [...roleEl.children].find((child) => child.tagName.toLowerCase() === "img");
+    const directSrc = directImg?.getAttribute("src")?.trim();
+    if (isSafeAvatarSrc(directSrc)) {
+      return { kind: "role", src: directSrc, ...accent !== void 0 ? { accent } : {} };
+    }
+    const fallbackImg = [...roleEl.querySelectorAll("img")].find((el) => !el.closest(MOUNT_SELECTOR));
+    const fallbackSrc = fallbackImg?.getAttribute("src")?.trim();
+    if (isSafeAvatarSrc(fallbackSrc)) {
+      return { kind: "harness", src: fallbackSrc, ...accent !== void 0 ? { accent } : {} };
+    }
+    const fallbackSvg = [...roleEl.querySelectorAll("svg")].find((el) => !el.closest(MOUNT_SELECTOR));
+    const vector2 = fallbackSvg ? extractVectorFromSvg(fallbackSvg) : void 0;
+    return vector2 ? { kind: "harness", ...accent !== void 0 ? { accent } : {}, vector: vector2 } : null;
+  }
+  const harnessImg = [...itemEl.querySelectorAll("img")].find((el) => !el.closest(MOUNT_SELECTOR));
+  const harnessSrc = harnessImg?.getAttribute("src")?.trim();
+  if (isSafeAvatarSrc(harnessSrc)) {
+    return { kind: "harness", src: harnessSrc, ...accent !== void 0 ? { accent } : {} };
+  }
+  const harnessSvg = [...itemEl.querySelectorAll("svg")].find((el) => !el.closest(MOUNT_SELECTOR));
+  const vector = harnessSvg ? extractVectorFromSvg(harnessSvg) : void 0;
+  return vector ? { kind: "harness", ...accent !== void 0 ? { accent } : {}, vector } : null;
+}
+function partsOf(parent) {
+  return [...parent.children].filter(
     (child) => !child.matches(MOUNT_SELECTOR) && child.tagName.toLowerCase() !== "svg"
   );
-  if (itemEls.length === 0) return [];
-  const items = [];
-  for (const itemEl of itemEls.slice(0, MAX_ITEMS_PER_GROUP)) {
-    const roleEl = [...itemEl.querySelectorAll(ROLE_AVATAR_SELECTOR)].find(
-      (el) => !el.closest(MOUNT_SELECTOR)
-    ) ?? null;
-    const accent = accentOfItem(itemEl, roleEl);
-    if (roleEl) {
-      const directImg = [...roleEl.children].find(
-        (child) => child.tagName.toLowerCase() === "img"
-      );
-      const directSrc = directImg?.getAttribute("src")?.trim();
-      if (isSafeAvatarSrc(directSrc)) {
-        items.push({
-          kind: "role",
-          src: directSrc,
-          ...accent !== void 0 ? { accent } : {}
-        });
-        continue;
-      }
-      const fallbackImg = [...roleEl.querySelectorAll("img")].find(
-        (el) => !el.closest(MOUNT_SELECTOR)
-      );
-      const fallbackSrc = fallbackImg?.getAttribute("src")?.trim();
-      if (isSafeAvatarSrc(fallbackSrc)) {
-        items.push({
-          kind: "harness",
-          src: fallbackSrc,
-          ...accent !== void 0 ? { accent } : {}
-        });
-        continue;
-      }
-      const fallbackSvg = [...roleEl.querySelectorAll("svg")].find(
-        (el) => !el.closest(MOUNT_SELECTOR)
-      );
-      const vector2 = fallbackSvg ? extractVectorFromSvg(fallbackSvg) : void 0;
-      if (vector2) {
-        items.push({
-          kind: "harness",
-          ...accent !== void 0 ? { accent } : {},
-          vector: vector2
-        });
-      }
-      continue;
-    }
-    const harnessImg = [...itemEl.querySelectorAll("img")].find(
-      (el) => !el.closest(MOUNT_SELECTOR)
-    );
-    const harnessSrc = harnessImg?.getAttribute("src")?.trim();
-    if (isSafeAvatarSrc(harnessSrc)) {
-      items.push({
-        kind: "harness",
-        src: harnessSrc,
-        ...accent !== void 0 ? { accent } : {}
-      });
-      continue;
-    }
-    const harnessSvg = [...itemEl.querySelectorAll("svg")].find(
-      (el) => !el.closest(MOUNT_SELECTOR)
-    );
-    const vector = harnessSvg ? extractVectorFromSvg(harnessSvg) : void 0;
-    if (vector) {
-      items.push({
-        kind: "harness",
-        ...accent !== void 0 ? { accent } : {},
-        vector
-      });
-    }
+}
+function extractGroupAvatars(avatarsSlot) {
+  const nothing = { layout: "stack", items: [] };
+  const look = [...avatarsSlot.children].find(
+    (child) => !child.matches(MOUNT_SELECTOR) && child.getAttribute("aria-hidden") === "true"
+  );
+  if (!look) return nothing;
+  const mode = look.getAttribute("data-group-avatar-mode");
+  const itemsOf = (itemEls) => itemEls.flatMap((itemEl) => avatarItemOf(itemEl) ?? []);
+  if (mode === "preset") {
+    const picture = [...look.querySelectorAll("img")].find((img) => !img.closest(MOUNT_SELECTOR));
+    const src = picture?.getAttribute("src")?.trim();
+    return isSafeAvatarSrc(src) ? { layout: "preset", items: [{ kind: "preset", src }] } : nothing;
   }
-  return items;
+  if (mode === "mosaic") {
+    const tiles = partsOf(look).flatMap(partsOf).slice(0, MAX_MOSAIC_TILES);
+    return { layout: "mosaic", items: itemsOf(tiles) };
+  }
+  if (mode !== null && mode !== "stack") return nothing;
+  return { layout: "stack", items: itemsOf(partsOf(look).slice(0, MAX_ITEMS_PER_GROUP)) };
 }
 
 // src/web/group-seats.ts
@@ -556,6 +558,199 @@ function formerGroupOf(threadId, seats, context) {
     }
   }
   return seats.roomOf(threadId);
+}
+
+// src/web/seat-history.ts
+function isPlainRecord3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function nonEmptyId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+function seatKeyOf(roomId, memberId) {
+  return `${roomId}\0${memberId}`;
+}
+function seatFoldKey(roomId, memberId) {
+  return `group-seat:${roomId}:${memberId}`;
+}
+function parseGroupSeats(snapshot) {
+  const activeMemberThreads = /* @__PURE__ */ new Set();
+  const incumbentsBySeat = /* @__PURE__ */ new Map();
+  const seatsOfIncumbent = /* @__PURE__ */ new Map();
+  const memberships = snapshot.memberships;
+  if (isPlainRecord3(memberships)) {
+    for (const [rawThreadId, list] of Object.entries(memberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry)) continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        const status = entry.status;
+        if (!roomId || !memberId) continue;
+        if (status !== "active" && status !== "muted") continue;
+        activeMemberThreads.add(threadId);
+        const key = seatKeyOf(roomId, memberId);
+        let incumbents = incumbentsBySeat.get(key);
+        if (!incumbents) incumbentsBySeat.set(key, incumbents = []);
+        if (!incumbents.includes(threadId)) incumbents.push(threadId);
+        let seats = seatsOfIncumbent.get(threadId);
+        if (!seats) seatsOfIncumbent.set(threadId, seats = []);
+        if (!seats.some((seat) => seat.roomId === roomId && seat.memberId === memberId)) {
+          seats.push({ roomId, memberId });
+        }
+      }
+    }
+  }
+  const formerRefsByThread = /* @__PURE__ */ new Map();
+  const addFormer = (threadId, roomId, memberId, historyOrder) => {
+    let refs = formerRefsByThread.get(threadId);
+    if (!refs) formerRefsByThread.set(threadId, refs = []);
+    if (refs.some((ref) => ref.roomId === roomId && ref.memberId === memberId)) return;
+    refs.push({ roomId, memberId, historyOrder });
+  };
+  let order = 0;
+  const formerMemberships = snapshot.formerMemberships;
+  if (isPlainRecord3(formerMemberships)) {
+    for (const [rawThreadId, list] of Object.entries(formerMemberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      order += 1;
+      if (activeMemberThreads.has(threadId)) continue;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry)) continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        if (!roomId || !memberId) continue;
+        addFormer(threadId, roomId, memberId, order);
+      }
+    }
+  }
+  if (isPlainRecord3(memberships)) {
+    for (const [rawThreadId, list] of Object.entries(memberships)) {
+      const threadId = nonEmptyId(rawThreadId);
+      if (!threadId || !Array.isArray(list)) continue;
+      let hadRemoved = false;
+      for (const entry of list) {
+        if (!isPlainRecord3(entry) || entry.status !== "removed") continue;
+        const roomId = nonEmptyId(entry.roomId);
+        const memberId = nonEmptyId(entry.memberId);
+        if (!roomId || !memberId) continue;
+        if (!hadRemoved) {
+          order += 1;
+          hadRemoved = true;
+        }
+        if (activeMemberThreads.has(threadId)) continue;
+        addFormer(threadId, roomId, memberId, order);
+      }
+    }
+  }
+  return {
+    activeMemberThreads,
+    incumbentsBySeat,
+    seatsOfIncumbent,
+    formerRefsByThread,
+    maxHistoryOrder: order
+  };
+}
+function resolveFormerSeatForList(refs, foldingRoomIds, hasVisibleIncumbent, rememberedRoomId) {
+  if (refs.length === 0) return null;
+  const inFolding = refs.filter((ref) => foldingRoomIds.has(ref.roomId));
+  const candidates = inFolding.length > 0 ? inFolding : refs.filter((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId));
+  if (candidates.length === 0) return null;
+  const roomIds = [];
+  for (const ref of candidates) {
+    if (!roomIds.includes(ref.roomId)) roomIds.push(ref.roomId);
+  }
+  const winningRoomId = roomIds.length > 1 && rememberedRoomId !== null && roomIds.includes(rememberedRoomId) ? rememberedRoomId : roomIds[0];
+  if (!winningRoomId) return null;
+  const inRoom = candidates.filter((ref) => ref.roomId === winningRoomId);
+  return inRoom.find((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId)) ?? inRoom[0] ?? null;
+}
+function compareSeatOlder(left, right) {
+  const leftPlaceholder = left.placeholder === true;
+  const rightPlaceholder = right.placeholder === true;
+  if (leftPlaceholder !== rightPlaceholder) return leftPlaceholder ? 1 : -1;
+  if (left.updatedAtMs !== right.updatedAtMs) {
+    if (left.updatedAtMs === void 0) return 1;
+    if (right.updatedAtMs === void 0) return -1;
+    return right.updatedAtMs - left.updatedAtMs;
+  }
+  if (left.historyOrder !== right.historyOrder) return right.historyOrder - left.historyOrder;
+  if (left.chainOrder !== right.chainOrder) return left.chainOrder - right.chainOrder;
+  return left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0;
+}
+function referencedSeatThreads(snapshot) {
+  if (!snapshot) return [];
+  const ids = /* @__PURE__ */ new Set();
+  const former = snapshot.formerMemberships;
+  if (isPlainRecord3(former)) {
+    for (const rawId of Object.keys(former)) {
+      const id = nonEmptyId(rawId);
+      if (id) ids.add(id);
+    }
+  }
+  const memberships = snapshot.memberships;
+  if (isPlainRecord3(memberships)) {
+    for (const [rawId, list] of Object.entries(memberships)) {
+      const id = nonEmptyId(rawId);
+      if (!id || !Array.isArray(list)) continue;
+      if (list.some((entry) => isPlainRecord3(entry) && entry.status === "removed")) ids.add(id);
+    }
+  }
+  return [...ids].sort();
+}
+
+// src/web/seat-avatars.ts
+var SEAT_AVATARS_KEY = "codexhost.sidebar-thread-tree.web-seat-avatars.v1";
+var MAX_REMEMBERED_SEAT_AVATARS = 200;
+var SEAT_PORTRAIT_PX = 22;
+var SEAT_PORTRAIT_ATTRIBUTE = "data-cxh-seat-portrait";
+var seatAvatarKey = seatKeyOf;
+function createSeatAvatarStore(storage) {
+  const store = createGroupAvatarStore(
+    storage,
+    MAX_REMEMBERED_SEAT_AVATARS,
+    void 0,
+    SEAT_AVATARS_KEY
+  );
+  return {
+    get: (roomId, memberId) => store.get(seatAvatarKey(roomId, memberId))?.[0] ?? null,
+    record: (observed, seenAt) => store.record(new Map([...observed].map(([key, item]) => [key, [item]])), seenAt),
+    reload: () => store.reload()
+  };
+}
+function extractSeatAvatar(row) {
+  const role = [...row.querySelectorAll("[data-role-avatar]")].find(
+    (element) => !element.closest(MOUNT_SELECTOR)
+  );
+  if (!role) return null;
+  const image = [...role.children].find(
+    (child) => child.tagName.toLowerCase() === "img" && !child.hasAttribute("data-native-codex-icon")
+  );
+  const src = image?.getAttribute("src")?.trim();
+  if (!isSafeAvatarSrc(src)) return null;
+  const ring = role.style.getPropertyValue("--role-avatar-ring").trim();
+  return { kind: "role", src, ...ring ? { accent: ring } : {} };
+}
+function seatPortraitElement(root, item) {
+  const portrait = root.createElement("span");
+  portrait.setAttribute("data-role-avatar", "");
+  portrait.setAttribute(SEAT_PORTRAIT_ATTRIBUTE, "");
+  portrait.setAttribute("aria-hidden", "true");
+  portrait.style.width = `${String(SEAT_PORTRAIT_PX)}px`;
+  portrait.style.height = `${String(SEAT_PORTRAIT_PX)}px`;
+  if (item.accent) portrait.style.setProperty("--role-avatar-ring", item.accent);
+  const image = root.createElement("img");
+  image.setAttribute("src", item.src ?? "");
+  image.width = SEAT_PORTRAIT_PX;
+  image.height = SEAT_PORTRAIT_PX;
+  image.alt = "";
+  image.draggable = false;
+  portrait.append(image);
+  return portrait;
 }
 
 // src/web/drawn-row.ts
@@ -777,6 +972,12 @@ function drawThreadBranch(root, api, nowMs, chinese, threadId, info, options) {
         }
       }
     }
+    const agentIcon = options?.portrait ? row.querySelector(ICON_SELECTOR) : null;
+    if (options?.portrait && agentIcon) {
+      const portrait = seatPortraitElement(root, options.portrait);
+      portrait.querySelector("img")?.addEventListener("error", () => portrait.replaceWith(agentIcon), { once: true });
+      agentIcon.replaceWith(portrait);
+    }
   }
   const title = row.querySelector(TITLE_SELECTOR);
   const titleText = title?.firstElementChild ?? title;
@@ -864,7 +1065,7 @@ function createEmptyThreadLinks(provider) {
     endpoints: {}
   };
 }
-function isPlainRecord3(value) {
+function isPlainRecord4(value) {
   if (typeof value !== "object" || value === null) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -888,7 +1089,7 @@ function compareThreadLinkPriority(left, right) {
   return right.createdAtMs - left.createdAtMs || compareIds(left.target, right.target);
 }
 function parseEndpoint(value) {
-  if (!isPlainRecord3(value)) return void 0;
+  if (!isPlainRecord4(value)) return void 0;
   const { status, harnessId, title, updatedAtMs } = value;
   if (status !== "running" && status !== "waiting" && status !== "idle" && status !== "unknown")
     return void 0;
@@ -904,10 +1105,10 @@ function parseEndpoint(value) {
   return endpoint;
 }
 function validateThreadLinks(value) {
-  if (!isPlainRecord3(value) || value.version !== THREAD_LINKS_VERSION || !isThreadLinksProvider(value.provider) || value.kind !== THREAD_LINKS_KIND)
+  if (!isPlainRecord4(value) || value.version !== THREAD_LINKS_VERSION || !isThreadLinksProvider(value.provider) || value.kind !== THREAD_LINKS_KIND)
     return void 0;
   const { provider, links, endpoints } = value;
-  if (!Array.isArray(links) || links.length > MAX_THREAD_LINKS || !isPlainRecord3(endpoints))
+  if (!Array.isArray(links) || links.length > MAX_THREAD_LINKS || !isPlainRecord4(endpoints))
     return void 0;
   const endpointCount = Object.keys(endpoints).length;
   if (endpointCount > MAX_THREAD_LINK_ENDPOINTS) return void 0;
@@ -915,7 +1116,7 @@ function validateThreadLinks(value) {
   const linksByTarget = /* @__PURE__ */ new Map();
   const validEndpoints = /* @__PURE__ */ new Map();
   for (const entry of links) {
-    if (!isPlainRecord3(entry)) continue;
+    if (!isPlainRecord4(entry)) continue;
     const { target, source, createdAtMs } = entry;
     if (!isLinkThreadId(target) || !isLinkThreadId(source) || target === source || !isLinkTimestamp(createdAtMs))
       continue;
@@ -1785,149 +1986,6 @@ function activateWebPath(api, options = {}) {
   return dispose;
 }
 
-// src/web/seat-history.ts
-function isPlainRecord4(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function nonEmptyId(value) {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-function seatKeyOf(roomId, memberId) {
-  return `${roomId}\0${memberId}`;
-}
-function seatFoldKey(roomId, memberId) {
-  return `group-seat:${roomId}:${memberId}`;
-}
-function parseGroupSeats(snapshot) {
-  const activeMemberThreads = /* @__PURE__ */ new Set();
-  const incumbentsBySeat = /* @__PURE__ */ new Map();
-  const seatsOfIncumbent = /* @__PURE__ */ new Map();
-  const memberships = snapshot.memberships;
-  if (isPlainRecord4(memberships)) {
-    for (const [rawThreadId, list] of Object.entries(memberships)) {
-      const threadId = nonEmptyId(rawThreadId);
-      if (!threadId || !Array.isArray(list)) continue;
-      for (const entry of list) {
-        if (!isPlainRecord4(entry)) continue;
-        const roomId = nonEmptyId(entry.roomId);
-        const memberId = nonEmptyId(entry.memberId);
-        const status = entry.status;
-        if (!roomId || !memberId) continue;
-        if (status !== "active" && status !== "muted") continue;
-        activeMemberThreads.add(threadId);
-        const key = seatKeyOf(roomId, memberId);
-        let incumbents = incumbentsBySeat.get(key);
-        if (!incumbents) incumbentsBySeat.set(key, incumbents = []);
-        if (!incumbents.includes(threadId)) incumbents.push(threadId);
-        let seats = seatsOfIncumbent.get(threadId);
-        if (!seats) seatsOfIncumbent.set(threadId, seats = []);
-        if (!seats.some((seat) => seat.roomId === roomId && seat.memberId === memberId)) {
-          seats.push({ roomId, memberId });
-        }
-      }
-    }
-  }
-  const formerRefsByThread = /* @__PURE__ */ new Map();
-  const addFormer = (threadId, roomId, memberId, historyOrder) => {
-    let refs = formerRefsByThread.get(threadId);
-    if (!refs) formerRefsByThread.set(threadId, refs = []);
-    if (refs.some((ref) => ref.roomId === roomId && ref.memberId === memberId)) return;
-    refs.push({ roomId, memberId, historyOrder });
-  };
-  let order = 0;
-  const formerMemberships = snapshot.formerMemberships;
-  if (isPlainRecord4(formerMemberships)) {
-    for (const [rawThreadId, list] of Object.entries(formerMemberships)) {
-      const threadId = nonEmptyId(rawThreadId);
-      if (!threadId || !Array.isArray(list)) continue;
-      order += 1;
-      if (activeMemberThreads.has(threadId)) continue;
-      for (const entry of list) {
-        if (!isPlainRecord4(entry)) continue;
-        const roomId = nonEmptyId(entry.roomId);
-        const memberId = nonEmptyId(entry.memberId);
-        if (!roomId || !memberId) continue;
-        addFormer(threadId, roomId, memberId, order);
-      }
-    }
-  }
-  if (isPlainRecord4(memberships)) {
-    for (const [rawThreadId, list] of Object.entries(memberships)) {
-      const threadId = nonEmptyId(rawThreadId);
-      if (!threadId || !Array.isArray(list)) continue;
-      let hadRemoved = false;
-      for (const entry of list) {
-        if (!isPlainRecord4(entry) || entry.status !== "removed") continue;
-        const roomId = nonEmptyId(entry.roomId);
-        const memberId = nonEmptyId(entry.memberId);
-        if (!roomId || !memberId) continue;
-        if (!hadRemoved) {
-          order += 1;
-          hadRemoved = true;
-        }
-        if (activeMemberThreads.has(threadId)) continue;
-        addFormer(threadId, roomId, memberId, order);
-      }
-    }
-  }
-  return {
-    activeMemberThreads,
-    incumbentsBySeat,
-    seatsOfIncumbent,
-    formerRefsByThread,
-    maxHistoryOrder: order
-  };
-}
-function resolveFormerSeatForList(refs, foldingRoomIds, hasVisibleIncumbent, rememberedRoomId) {
-  if (refs.length === 0) return null;
-  const inFolding = refs.filter((ref) => foldingRoomIds.has(ref.roomId));
-  const candidates = inFolding.length > 0 ? inFolding : refs.filter((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId));
-  if (candidates.length === 0) return null;
-  const roomIds = [];
-  for (const ref of candidates) {
-    if (!roomIds.includes(ref.roomId)) roomIds.push(ref.roomId);
-  }
-  const winningRoomId = roomIds.length > 1 && rememberedRoomId !== null && roomIds.includes(rememberedRoomId) ? rememberedRoomId : roomIds[0];
-  if (!winningRoomId) return null;
-  const inRoom = candidates.filter((ref) => ref.roomId === winningRoomId);
-  return inRoom.find((ref) => hasVisibleIncumbent(ref.roomId, ref.memberId)) ?? inRoom[0] ?? null;
-}
-function compareSeatOlder(left, right) {
-  const leftPlaceholder = left.placeholder === true;
-  const rightPlaceholder = right.placeholder === true;
-  if (leftPlaceholder !== rightPlaceholder) return leftPlaceholder ? 1 : -1;
-  if (left.updatedAtMs !== right.updatedAtMs) {
-    if (left.updatedAtMs === void 0) return 1;
-    if (right.updatedAtMs === void 0) return -1;
-    return right.updatedAtMs - left.updatedAtMs;
-  }
-  if (left.historyOrder !== right.historyOrder) return right.historyOrder - left.historyOrder;
-  if (left.chainOrder !== right.chainOrder) return left.chainOrder - right.chainOrder;
-  return left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0;
-}
-function referencedSeatThreads(snapshot) {
-  if (!snapshot) return [];
-  const ids = /* @__PURE__ */ new Set();
-  const former = snapshot.formerMemberships;
-  if (isPlainRecord4(former)) {
-    for (const rawId of Object.keys(former)) {
-      const id = nonEmptyId(rawId);
-      if (id) ids.add(id);
-    }
-  }
-  const memberships = snapshot.memberships;
-  if (isPlainRecord4(memberships)) {
-    for (const [rawId, list] of Object.entries(memberships)) {
-      const id = nonEmptyId(rawId);
-      if (!id || !Array.isArray(list)) continue;
-      if (list.some((entry) => isPlainRecord4(entry) && entry.status === "removed")) ids.add(id);
-    }
-  }
-  return [...ids].sort();
-}
-
 // src/web/handoff-web.ts
 var BRANCH_SELECTOR2 = "[data-thread-branch]";
 var ROW_SELECTOR3 = "[data-row-key]";
@@ -1970,6 +2028,7 @@ var NATIVE_MEMBER_ID_ATTRIBUTE = "data-group-member-id";
 var NATIVE_DELEGATED_ATTRIBUTE = "data-group-delegated-thread-id";
 var NATIVE_DELEGATED_GUIDE_ATTRIBUTE = "data-delegated-guide";
 var NATIVE_THREAD_BRANCH_ATTRIBUTE = "data-group-thread-branch";
+var ACTIVITY_GROUP_KEY = "activity-group:";
 var NATIVE_MEMBER_INDENT = "48px";
 var LEVEL_ATTRIBUTE = "data-cxh-level";
 var SIBLING_ATTRIBUTE2 = "data-cxh-sibling";
@@ -1992,7 +2051,7 @@ function threadIdOfRowKey(key) {
   if (kind === "workspace" || kind === "section" || kind === "host" || kind === "overflow" || kind === "search") {
     return null;
   }
-  if (kind === "group" || kind === "recent-group" || kind === "pinned-group") {
+  if (kind === "group" || kind === "recent-group" || kind === "pinned-group" || kind === "activity-group") {
     const secondColon = key.indexOf(":", colon + 1);
     if (secondColon <= colon + 1) return null;
     const roomId = key.slice(colon + 1, secondColon);
@@ -3671,6 +3730,23 @@ function activateWebHandoffs(api, options = {}) {
             });
           });
         }
+        const activeOlderIds = (older, placeholders) => older.filter((id) => {
+          if (placeholders.has(id)) return false;
+          if (nativeInList(id) !== null) return true;
+          if ((adoptedByAncestor.get(id)?.length ?? 0) > 0) return true;
+          if (stateOf(id, copyOf(id)) !== null) return true;
+          const sub = busyBelow([id]);
+          return sub.running > 0 || sub.pending > 0;
+        });
+        const hideStandalone = (threadId) => {
+          const top = branchOf.get(threadId);
+          if (top && !groupHostBranches.has(top)) nextMarks.set(top, "hidden");
+          const nested = nestedNative.get(threadId);
+          if (nested) {
+            nextMarks.set(nested.branch, "hidden");
+            touchChildGroup(nested.parentGroup);
+          }
+        };
         const hideThreadInList = (threadId) => {
           const top = branchOf.get(threadId);
           if (top && !groupHostBranches.has(top)) nextMarks.set(top, "hidden");
@@ -3704,13 +3780,23 @@ function activateWebHandoffs(api, options = {}) {
               for (const threadId of older) addContainerSuppressed(membersContainer, threadId);
             }
           };
+          const inActivityGroup = rowKey.startsWith(ACTIVITY_GROUP_KEY);
+          const revealActiveFormer = (chainKey, older, placeholders) => {
+            if (!inActivityGroup) return;
+            const activeIds = activeOlderIds(older, placeholders);
+            revealActivity(chainKey, activeIds.length > 0 ? activeIds.join(",") : null);
+          };
           if (!expanded || !membersContainer || !membersContainer.isConnected) {
             for (const bucket of nativeSeatOlderBySeat.values()) {
               if (bucket.roomId !== roomId) continue;
               const sorted = [...bucket.entries].sort(compareSeatOlder);
               const older = sorted.map((item) => item.threadId);
               if (older.length === 0) continue;
+              const placeholders = new Set(
+                sorted.filter((item) => item.placeholder === true).map((item) => item.threadId)
+              );
               reveal(seatFoldKey(roomId, bucket.memberId), older);
+              revealActiveFormer(seatFoldKey(roomId, bucket.memberId), older, placeholders);
               commitSeatHide(older, bucket.suppressedHeads);
             }
           } else if (layout === "role-rows") {
@@ -3773,6 +3859,7 @@ function activateWebHandoffs(api, options = {}) {
               if (older.length === 0) continue;
               const chainKey = seatFoldKey(roomId, bucket.memberId);
               reveal(chainKey, older);
+              revealActiveFormer(chainKey, older, placeholders);
               const incumbents = parsed.incumbentsBySeat.get(seatKeyOf(roomId, bucket.memberId)) ?? [];
               const matchedIncumbent = incumbents.find((id) => treeBranches.has(id)) ?? null;
               const hostEntry = matchedIncumbent ? treeBranches.get(matchedIncumbent) : void 0;
@@ -3796,17 +3883,28 @@ function activateWebHandoffs(api, options = {}) {
                     stripGroupPrefix: true,
                     infoOverride: sectionInfo,
                     stateOverride: sectionStateOf,
-                    placeholders
+                    placeholders,
+                    isActivity: inActivityGroup
                   }
                 );
                 if (mounted) {
                   touchChildGroup(hostEntry.parentGroup, mounted);
                   addContainerSuppressed(membersContainer, matchedIncumbent);
                   commitSeatHide(older, bucket.suppressedHeads);
+                  if (inActivityGroup && mounted.fold.expanded) {
+                    for (const threadId of older)
+                      if (!placeholders.has(threadId)) hideStandalone(threadId);
+                  }
                 }
               } else if (incumbents.some((inc) => isReachableInTreeGroup(inc, treeBranches))) {
                 commitSeatHide(older, bucket.suppressedHeads);
               }
+            }
+          }
+          if (inActivityGroup) {
+            for (const threadId of treeBranchesByRoom.get(roomId)?.keys() ?? []) {
+              if (parsed.seatsOfIncumbent.get(threadId)?.some((seat) => seat.roomId === roomId))
+                hideStandalone(threadId);
             }
           }
           const roomOrphans = nativeOrphanByRoom.get(roomId) ?? [];
@@ -3906,14 +4004,7 @@ function activateWebHandoffs(api, options = {}) {
           const roomState = foldingRooms.get(bucket.roomId);
           const inActivity = roomState?.isActivity === true;
           if (inActivity) {
-            const activeIds = older.filter((id) => {
-              if (placeholders.has(id)) return false;
-              if (nativeInList(id) !== null) return true;
-              if ((adoptedByAncestor.get(id)?.length ?? 0) > 0) return true;
-              if (stateOf(id, copyOf(id)) !== null) return true;
-              const sub = busyBelow([id]);
-              return sub.running > 0 || sub.pending > 0;
-            });
+            const activeIds = activeOlderIds(older, placeholders);
             revealActivity(chainKey, activeIds.length > 0 ? activeIds.join(",") : null);
           }
           const commitPluginSeat = () => {
@@ -4400,6 +4491,36 @@ function activateWebHandoffs(api, options = {}) {
   return dispose;
 }
 
+// src/web/seat-badge.ts
+var SEAT_BADGE_FLUSH_ATTRIBUTE = "data-cxh-flush";
+var SEAT_BADGE_EXTRA_PROPERTY = "--cxh-seat-badge-extra";
+var TITLE_GAP_PX = 5;
+function nativeLabelGap(badge, view) {
+  const scope = badge.closest('[data-cx-region="sidebar"]') ?? badge.ownerDocument;
+  for (const label of scope.querySelectorAll('[role="treeitem"] [data-role-badge]')) {
+    if (label.closest(MOUNT_SELECTOR)) continue;
+    const gap = Number.parseFloat(view.getComputedStyle(label).marginInlineEnd);
+    if (Number.isFinite(gap)) return gap;
+  }
+  return null;
+}
+function syncSeatBadgeInset(badge, view, memory = { labelGap: null }) {
+  let group = badge.parentElement;
+  while (group && view.getComputedStyle(group).display === "contents") group = group.parentElement;
+  const style = group ? view.getComputedStyle(group) : null;
+  const inset = style ? Number.parseFloat(style.marginInlineStart || style.marginLeft) : 0;
+  const flush = Number.isFinite(inset) && inset > 0;
+  if (badge.hasAttribute(SEAT_BADGE_FLUSH_ATTRIBUTE) !== flush)
+    badge.toggleAttribute(SEAT_BADGE_FLUSH_ATTRIBUTE, flush);
+  const seen = nativeLabelGap(badge, view);
+  if (seen !== null) memory.labelGap = seen;
+  const extra = Math.max(0, (memory.labelGap ?? 0) - TITLE_GAP_PX);
+  const value = extra > 0 ? `${String(extra)}px` : "";
+  if (badge.style.getPropertyValue(SEAT_BADGE_EXTRA_PROPERTY) === value) return;
+  if (value) badge.style.setProperty(SEAT_BADGE_EXTRA_PROPERTY, value);
+  else badge.style.removeProperty(SEAT_BADGE_EXTRA_PROPERTY);
+}
+
 // src/web/nested-summary.ts
 function paintChildSummary(button, count, running, waiting, unread, chinese) {
   button.textContent = chinese ? `${count} \u4E2A\u5B50\u4F1A\u8BDD` : `${count} child sessions`;
@@ -4530,6 +4651,7 @@ function drawNestedBranch(wrapper, id, model, foldKey, depth, ctx) {
   const retained = retainedDescendants(id, model);
   const activity = descendantActivity(retained, model, tree);
   const indent = Math.min(ctx.nativeDepth ? depth : depth - 1, 3) * 24;
+  const portrait = native ? null : ctx.portraitOf?.(id) ?? null;
   const sig = JSON.stringify([
     id,
     label,
@@ -4541,7 +4663,8 @@ function drawNestedBranch(wrapper, id, model, foldKey, depth, ctx) {
     activity,
     ctx.detailed,
     chinese,
-    !native && Math.floor(ctx.now / 6e4)
+    !native && Math.floor(ctx.now / 6e4),
+    portrait
   ]);
   if (native) mirrored.add(native);
   let branch = wrapper.querySelector(":scope > [data-thread-branch]");
@@ -4551,7 +4674,7 @@ function drawNestedBranch(wrapper, id, model, foldKey, depth, ctx) {
       ...node?.title || label ? { title: node?.title || label } : {},
       ...node?.harnessId ? { agent: node.harnessId } : {},
       ...node?.updatedAtMs !== void 0 ? { updatedAt: node.updatedAtMs } : {}
-    });
+    }, { portrait });
     const row = copy?.querySelector(copySelector);
     if (!copy || !row) return;
     for (const child of [...copy.children]) if (!child.contains(row)) child.remove();
@@ -4559,6 +4682,8 @@ function drawNestedBranch(wrapper, id, model, foldKey, depth, ctx) {
     const originals = new Map([...row.querySelectorAll("button")].map((b, i) => [b, sourceButtons[i]]));
     const summary = row.querySelector("[data-thread-summary]");
     const summaryClass = summary?.className;
+    const roleLabel = expanded && children.length > 0 ? summary?.querySelector("[data-role-badge]") : null;
+    if (roleLabel) row.querySelector("[data-session-title]")?.before(roleLabel);
     summary?.remove();
     row.querySelector("[data-thread-ring]")?.remove();
     for (const prefix of row.querySelectorAll("[data-group-prefix]")) {
@@ -4705,10 +4830,18 @@ var DRAWN_AVATAR_CLASS = "cxh-group-drawn-avatar";
 var DRAWN_HARNESS_CLASS = "cxh-group-drawn-harness";
 var DRAWN_EMPTY_CLASS = "cxh-group-drawn-empty";
 var DRAWN_TITLE_CLASS = "cxh-group-drawn-title";
+var DRAWN_MOSAIC_CLASS = "cxh-group-drawn-mosaic";
+var DRAWN_MOSAIC_ROW_CLASS = "cxh-group-drawn-mosaic-row";
+var DRAWN_MOSAIC_TILE_CLASS = "cxh-group-drawn-mosaic-tile";
+var DRAWN_PRESET_CLASS = "cxh-group-drawn-preset";
+var AVATAR_MODE_ATTRIBUTE = "data-group-avatar-mode";
 var ROLE_AVATAR_SELECTOR2 = "[data-role-avatar]";
 var MAX_STACKED_AVATARS = 3;
 var DRAWN_AVATAR_PX = 18;
 var DRAWN_HARNESS_ICON_PX = 11;
+var MOSAIC_SINGLE_TILE_PX = 18;
+var MOSAIC_GRID_TILE_PX = 9;
+var PRESET_PX = 22;
 var SVG_NS2 = "http://www.w3.org/2000/svg";
 var PREFIX_ATTRIBUTE2 = "data-group-prefix";
 var PREFIX_SELECTOR2 = `[${PREFIX_ATTRIBUTE2}]`;
@@ -4743,6 +4876,7 @@ var SEAT_BADGE_CLASS = "cxh-seat-badge";
 var STATUS_DOT_ATTRIBUTE = "data-cxh-group-status";
 var RAISED_ATTRIBUTE2 = "data-cxh-raised-seat";
 var GROUPED_MARK = "data-cx-ext-sidebar-thread-tree-grouped";
+var HIDE_ROLE_AVATARS_ATTRIBUTE = "data-cx-ext-sidebar-thread-tree-hide-role-avatars";
 var CHILD_SUMMARY_ATTRIBUTE = "data-cxh-child-summary";
 var MIRROR_ROW_SELECTOR = `[${MIRROR_KEY_ATTRIBUTE}]`;
 var STATUS_MOUNT_CLASS = "cxh-group-status-mount";
@@ -5130,6 +5264,7 @@ function activateWebGroups(api, options = {}) {
   const childSummaries = /* @__PURE__ */ new Map();
   const seatBadges = /* @__PURE__ */ new Map();
   const failedRememberedAvatars = /* @__PURE__ */ new Map();
+  const seatBadgeMemory = { labelGap: null };
   const marks = /* @__PURE__ */ new Map();
   const { storage: settings } = api;
   const readsSettings = typeof settings?.get === "function" && typeof settings.onChange === "function";
@@ -5162,6 +5297,7 @@ function activateWebGroups(api, options = {}) {
   const formerActivityRevealedFor = /* @__PURE__ */ new Map();
   const seatHistory = createGroupSeatHistory(local);
   const groupAvatars = createGroupAvatarStore(local);
+  const seatAvatars = createSeatAvatarStore(local);
   let hasWatchGroups = false;
   let groupsSnapshot = null;
   let treeSnapshot = null;
@@ -5479,6 +5615,38 @@ function activateWebGroups(api, options = {}) {
     );
     return container ?? row.parentElement;
   };
+  let parsedSeats = null;
+  const seatsOfSnapshot = () => {
+    if (!groupsSnapshot) return null;
+    if (parsedSeats?.snapshot !== groupsSnapshot)
+      parsedSeats = { snapshot: groupsSnapshot, parsed: parseGroupSeats(groupsSnapshot) };
+    return parsedSeats.parsed;
+  };
+  const observedSeatAvatars = (scope) => {
+    const found = /* @__PURE__ */ new Map();
+    const seats2 = seatsOfSnapshot();
+    if (!seats2) return found;
+    for (const row of scope.querySelectorAll(
+      `[role="treeitem"][${ROW_KEY_ATTRIBUTE}]:not([${ROOM_ATTRIBUTE}])`
+    )) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const threadId = threadIdOfRow(row, row.closest(BRANCH_SELECTOR3));
+      const held = threadId ? seats2.seatsOfIncumbent.get(threadId) : void 0;
+      if (!held) continue;
+      const item = extractSeatAvatar(row);
+      if (!item) continue;
+      for (const seat of held) {
+        const key = seatAvatarKey(seat.roomId, seat.memberId);
+        if (!found.has(key)) found.set(key, item);
+      }
+    }
+    return found;
+  };
+  const seatPortraitOf = (roomId, threadId) => {
+    if (root.documentElement.hasAttribute(HIDE_ROLE_AVATARS_ATTRIBUTE)) return null;
+    const seat = seatsOfSnapshot()?.seatsOfIncumbent.get(threadId)?.find((held) => held.roomId === roomId);
+    return seat ? seatAvatars.get(roomId, seat.memberId) : null;
+  };
   const plan = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     if (!scope) {
@@ -5545,13 +5713,14 @@ function activateWebGroups(api, options = {}) {
         const avatars = candidate ? avatarsOf(candidate) : null;
         if (!avatars) continue;
         const extracted = extractGroupAvatars(avatars);
-        if (extracted.length > 0) {
+        if (extracted.items.length > 0) {
           observedAvatars.set(roomId, extracted);
           break;
         }
       }
     }
     groupAvatars.record(observedAvatars, now());
+    seatAvatars.record(observedSeatAvatars(scope), now());
     const members = /* @__PURE__ */ new Map();
     const nativeHiddenBranches = [];
     const nativeRecentMemberIds = /* @__PURE__ */ new Map();
@@ -5613,6 +5782,14 @@ function activateWebGroups(api, options = {}) {
     const claimed = options.claims?.current() ?? /* @__PURE__ */ new Set();
     const rooms = [];
     const hosted = [];
+    const domInfoForActivity = hasWatchGroups && groupsSnapshot !== null ? collectDomThreadInfo(scope) : null;
+    const activityCounts = (roomId, members2) => {
+      const counts = domInfoForActivity && deriveNativeGroupCounts(roomId, domInfoForActivity.statuses, domInfoForActivity.parents);
+      return counts ? { running: counts.running, waiting: counts.waiting } : {
+        running: members2.filter((member) => member.status === "ongoing").length,
+        waiting: members2.filter((member) => member.status === "warning").length
+      };
+    };
     for (const row of groupRows) {
       if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(RECENT_KEY)) continue;
       if (hasNativeGroupExpand(row)) continue;
@@ -5654,8 +5831,7 @@ function activateWebGroups(api, options = {}) {
         open: folding.find((member) => member.row?.getAttribute("aria-current") === "page")?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
         openFormer: null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
-        running: own.filter((member) => member.status === "ongoing").length,
-        waiting: own.filter((member) => member.status === "warning").length
+        ...activityCounts(roomId, own)
       });
     }
     const pinnedMarked = scope.querySelector(PINNED_MARK_SELECTOR2) !== null;
@@ -5663,7 +5839,6 @@ function activateWebGroups(api, options = {}) {
     if (hasWatchGroups && groupsSnapshot !== null) {
       for (const activityList of activityListsIn(scope)) candidateLists.add(activityList);
     }
-    const domInfoForActivity = hasWatchGroups && groupsSnapshot !== null ? collectDomThreadInfo(scope) : null;
     const parsedForActivity = hasWatchGroups && groupsSnapshot !== null ? parseGroupSeats(groupsSnapshot) : null;
     const mergedForActivity = hasWatchGroups && groupsSnapshot !== null ? currentMergedHandoffs() : null;
     const parentsForActivity = (() => {
@@ -5937,13 +6112,6 @@ function activateWebGroups(api, options = {}) {
           }
           if (roomMembers.length === 0 && activeOrphanIds.length === 0) continue;
           const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
-          const derivedCounts = deriveNativeGroupCounts(
-            roomId,
-            domInfoForActivity.statuses,
-            domInfoForActivity.parents
-          );
-          const running = derivedCounts !== null ? derivedCounts.running : roomMembers.filter((member) => member.status === "ongoing").length;
-          const waiting = derivedCounts !== null ? derivedCounts.waiting : roomMembers.filter((member) => member.status === "warning").length;
           const openMember = roomMembers.find(
             (member) => member.row?.getAttribute("aria-current") === "page" || member.drawn?.open === true
           )?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null);
@@ -5963,8 +6131,7 @@ function activateWebGroups(api, options = {}) {
             adoptedBranches,
             adoptedByAncestor,
             total: roomMembers.length,
-            running,
-            waiting
+            ...activityCounts(roomId, roomMembers)
           });
         }
         continue;
@@ -6005,8 +6172,7 @@ function activateWebGroups(api, options = {}) {
           open: folding.find((member) => member.row?.getAttribute("aria-current") === "page")?.threadId ?? (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
           openFormer: null,
           total: own.length,
-          running: own.filter((member) => member.status === "ongoing").length,
-          waiting: own.filter((member) => member.status === "warning").length
+          ...activityCounts(roomId, own)
         });
       }
     }
@@ -6088,7 +6254,7 @@ function activateWebGroups(api, options = {}) {
     fold.summaryMount?.dispose();
     fold.summaryMount = null;
   };
-  const nestedContext = (mirrored, nativeDepth, detailed) => ({
+  const nestedContext = (roomId, mirrored, nativeDepth, detailed) => ({
     root,
     view,
     api,
@@ -6105,7 +6271,8 @@ function activateWebGroups(api, options = {}) {
     detailed,
     chinese: chineseLocale(),
     now: now(),
-    nativeDepth
+    nativeDepth,
+    portraitOf: (threadId) => seatPortraitOf(roomId, threadId)
   });
   const pruneMoved = (copy, model) => {
     for (const branch of [...copy.querySelectorAll(BRANCH_SELECTOR3)]) {
@@ -6170,9 +6337,10 @@ function activateWebGroups(api, options = {}) {
         }
       } else if (member.drawn) {
         const drawnInfo = member.drawn;
+        const portrait = seatPortraitOf(room.roomId, member.threadId);
         const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
           Math.floor(now() / 6e4)
-        )}:${indent ?? "pad"}`;
+        )}:${indent ?? "pad"}:${JSON.stringify(portrait)}`;
         if (wrapper.dataset.signature !== signature) {
           const copy = drawThreadBranch(
             root,
@@ -6180,7 +6348,8 @@ function activateWebGroups(api, options = {}) {
             now(),
             chinese,
             member.threadId,
-            drawnInfo.info
+            drawnInfo.info,
+            { portrait }
           );
           if (copy) {
             if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
@@ -6235,7 +6404,7 @@ function activateWebGroups(api, options = {}) {
     }
     const model = room.nested;
     if (model) {
-      const ctx = nestedContext(mirrored, false, style === "summary");
+      const ctx = nestedContext(room.roomId, mirrored, false, style === "summary");
       for (const threadId of model.nested) {
         if (wrappers.has(threadId)) continue;
         let wrapper = fold.wrappers.get(threadId);
@@ -6506,7 +6675,8 @@ function activateWebGroups(api, options = {}) {
     if (container.offsetParent === null) return;
     const box = layoutOffset(container);
     const stack = fold.avatars.querySelector(':scope > [aria-hidden="true"]');
-    const first = stack?.firstElementChild;
+    const look = stack?.getAttribute(AVATAR_MODE_ATTRIBUTE) ?? null;
+    const first = look === null || look === "stack" ? stack?.firstElementChild : null;
     const avatar = first instanceof view.HTMLElement ? first : stack ?? fold.avatars;
     const avatarBox = layoutOffset(avatar);
     const slot = fold.arrowMount.container;
@@ -6997,9 +7167,8 @@ function activateWebGroups(api, options = {}) {
   const deriveNativeGroupCounts = (roomId, domStatuses, domParents) => {
     const memberships = groupsSnapshot?.memberships;
     if (!groupsSnapshot || !memberships || typeof memberships !== "object") return null;
-    const parsed = parseGroupSeats(groupsSnapshot);
-    const activeIncumbents = /* @__PURE__ */ new Set();
-    const incumbentThreads = /* @__PURE__ */ new Set();
+    const currentThreads = /* @__PURE__ */ new Set();
+    const activeThreads = /* @__PURE__ */ new Set();
     const seenMemberIds = /* @__PURE__ */ new Set();
     let activeCount = 0;
     for (const [threadId, entries] of Object.entries(memberships)) {
@@ -7013,30 +7182,22 @@ function activateWebGroups(api, options = {}) {
           seenMemberIds.add(memberId);
         }
         activeCount += 1;
-        incumbentThreads.add(threadId);
-        if (entry.status === "active") activeIncumbents.add(threadId);
+        currentThreads.add(threadId);
+        if (entry.status === "active") activeThreads.add(threadId);
       }
     }
-    const belongsToOtherRoom = (threadId) => parsed.activeMemberThreads.has(threadId) && !incumbentThreads.has(threadId);
-    const formerThreads = /* @__PURE__ */ new Set();
+    if (activeCount === 0 && !groupsSnapshot.groups?.[roomId]) return null;
+    const owned = new Set(currentThreads);
     const formerMemberships = groupsSnapshot.formerMemberships;
     if (formerMemberships && typeof formerMemberships === "object") {
       for (const [threadId, entries] of Object.entries(formerMemberships)) {
-        if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
-        if (entries.some((entry) => entry && typeof entry === "object" && entry.roomId === roomId)) {
-          formerThreads.add(threadId);
-        }
+        if (!threadId || !Array.isArray(entries)) continue;
+        const ofLiveSeat = entries.some(
+          (entry) => entry && typeof entry === "object" && entry.roomId === roomId && typeof entry.memberId === "string" && seenMemberIds.has(entry.memberId.trim())
+        );
+        if (ofLiveSeat) owned.add(threadId);
       }
     }
-    for (const [threadId, entries] of Object.entries(memberships)) {
-      if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
-      if (entries.some(
-        (entry) => entry && typeof entry === "object" && entry.roomId === roomId && entry.status === "removed"
-      )) {
-        formerThreads.add(threadId);
-      }
-    }
-    if (activeCount === 0 && formerThreads.size === 0) return null;
     const parents = /* @__PURE__ */ new Map();
     const treeParents = treeSnapshot?.parents;
     if (treeParents && typeof treeParents === "object") {
@@ -7047,45 +7208,21 @@ function activateWebGroups(api, options = {}) {
     for (const [child, parent] of domParents) {
       if (!parents.has(child)) parents.set(child, parent);
     }
-    const seatAndChainThreads = /* @__PURE__ */ new Set([...incumbentThreads, ...formerThreads]);
-    const mergedHandoffs = currentMergedHandoffs();
-    if (mergedHandoffs.links.length > 0) {
-      const chains = handoffChains(mergedHandoffs.links, () => true, (id) => parents.get(id));
-      for (const chain of chains) {
-        let earliestSeedIndex = -1;
-        for (let i = 0; i < chain.length; i += 1) {
-          const id = chain[i];
-          if (id !== void 0 && seatAndChainThreads.has(id)) {
-            earliestSeedIndex = i;
-            break;
-          }
-        }
-        if (earliestSeedIndex < 0) continue;
-        for (let j = earliestSeedIndex + 1; j < chain.length; j += 1) {
-          const earlier = chain[j];
-          if (earlier !== void 0 && !belongsToOtherRoom(earlier)) {
-            seatAndChainThreads.add(earlier);
-          }
-        }
-      }
-    }
-    const allOwnedThreads = new Set(seatAndChainThreads);
     for (const candidateId of parents.keys()) {
-      if (allOwnedThreads.has(candidateId) || belongsToOtherRoom(candidateId)) continue;
+      if (owned.has(candidateId)) continue;
       const visited = /* @__PURE__ */ new Set([candidateId]);
       let cursor = parents.get(candidateId);
-      let ownedByRoom = false;
       while (cursor !== void 0 && !visited.has(cursor)) {
-        visited.add(cursor);
-        if (seatAndChainThreads.has(cursor)) {
-          ownedByRoom = true;
+        if (owned.has(cursor)) {
+          owned.add(candidateId);
           break;
         }
+        visited.add(cursor);
         cursor = parents.get(cursor);
       }
-      if (ownedByRoom) allOwnedThreads.add(candidateId);
     }
     const nodes = treeSnapshot?.nodes;
+    const mergedHandoffs = currentMergedHandoffs();
     const activityOf = (threadId) => {
       const node = nodes && typeof nodes === "object" && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
       const isArchived = node?.archived === true;
@@ -7101,8 +7238,8 @@ function activateWebGroups(api, options = {}) {
     };
     let running = 0;
     let waiting = 0;
-    for (const threadId of allOwnedThreads) {
-      if (incumbentThreads.has(threadId) && !activeIncumbents.has(threadId)) continue;
+    for (const threadId of currentThreads) owned.delete(threadId);
+    for (const threadId of [...activeThreads, ...owned]) {
       const state = activityOf(threadId);
       if (state === "waiting") waiting += 1;
       else if (state === "running") running += 1;
@@ -7662,7 +7799,105 @@ function activateWebGroups(api, options = {}) {
     empty.append(svg);
     return empty;
   };
-  const buildRememberedAvatarStack = (items, onImageError) => {
+  const buildRememberedMember = (entry, px, onImageError) => {
+    if (entry.kind === "role" && entry.src) {
+      const role = root.createElement("span");
+      role.setAttribute("data-role-avatar", "");
+      role.setAttribute("aria-hidden", "true");
+      role.style.width = `${String(px)}px`;
+      role.style.height = `${String(px)}px`;
+      if (entry.accent) role.style.setProperty("--role-avatar-ring", entry.accent);
+      const img = root.createElement("img");
+      img.setAttribute("src", entry.src);
+      img.width = px;
+      img.height = px;
+      img.alt = "";
+      img.draggable = false;
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      role.append(img);
+      return role;
+    }
+    const chip = root.createElement("span");
+    chip.className = DRAWN_HARNESS_CLASS;
+    chip.setAttribute("aria-hidden", "true");
+    if (entry.accent) chip.style.setProperty("--group-accent", entry.accent);
+    const small = px !== DRAWN_AVATAR_PX;
+    const icon = small ? px < 14 ? Math.max(6, Math.min(px - 2, Math.round(px * 0.68))) : Math.max(10, Math.round(px * 0.62)) : DRAWN_HARNESS_ICON_PX;
+    if (small) {
+      chip.style.width = `${String(px)}px`;
+      chip.style.height = `${String(px)}px`;
+    }
+    const sizeIcon = (element) => {
+      if (!small) return;
+      element.style.width = `${String(icon)}px`;
+      element.style.height = `${String(icon)}px`;
+    };
+    if (entry.src) {
+      const img = root.createElement("img");
+      img.setAttribute("src", entry.src);
+      img.width = icon;
+      img.height = icon;
+      img.alt = "";
+      img.draggable = false;
+      sizeIcon(img);
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      chip.append(img);
+    } else if (entry.vector) {
+      const svg = root.createElementNS(SVG_NS2, "svg");
+      svg.setAttribute("viewBox", entry.vector.viewBox);
+      svg.setAttribute("width", String(icon));
+      svg.setAttribute("height", String(icon));
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("focusable", "false");
+      sizeIcon(svg);
+      if (entry.vector.fill) svg.style.fill = entry.vector.fill;
+      for (const pathSpec of entry.vector.paths) {
+        const pathEl = root.createElementNS(SVG_NS2, "path");
+        pathEl.setAttribute("d", pathSpec.d);
+        if (pathSpec.fill) pathEl.setAttribute("fill", pathSpec.fill);
+        if (pathSpec.fillRule) pathEl.setAttribute("fill-rule", pathSpec.fillRule);
+        svg.append(pathEl);
+      }
+      chip.append(svg);
+    }
+    return chip;
+  };
+  const buildRememberedAvatars = (avatars, onImageError) => {
+    const { items } = avatars;
+    if (avatars.layout === "preset") {
+      const picture = root.createElement("span");
+      picture.className = DRAWN_PRESET_CLASS;
+      picture.setAttribute(AVATAR_MODE_ATTRIBUTE, "preset");
+      picture.setAttribute("aria-hidden", "true");
+      const img = root.createElement("img");
+      img.setAttribute("src", items[0]?.src ?? "");
+      img.width = PRESET_PX;
+      img.height = PRESET_PX;
+      img.alt = "";
+      img.draggable = false;
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      picture.append(img);
+      return picture;
+    }
+    if (avatars.layout === "mosaic") {
+      const mosaic = root.createElement("span");
+      mosaic.className = DRAWN_MOSAIC_CLASS;
+      mosaic.setAttribute(AVATAR_MODE_ATTRIBUTE, "mosaic");
+      mosaic.setAttribute("aria-hidden", "true");
+      const px = items.length === 1 ? MOSAIC_SINGLE_TILE_PX : MOSAIC_GRID_TILE_PX;
+      for (const rowItems of mosaicRows(items)) {
+        const row = root.createElement("span");
+        row.className = DRAWN_MOSAIC_ROW_CLASS;
+        for (const entry of rowItems) {
+          const tile = root.createElement("span");
+          tile.className = DRAWN_MOSAIC_TILE_CLASS;
+          tile.append(buildRememberedMember(entry, px, onImageError));
+          row.append(tile);
+        }
+        mosaic.append(row);
+      }
+      return mosaic;
+    }
     const stack = root.createElement("span");
     stack.className = DRAWN_STACK_CLASS;
     stack.setAttribute("aria-hidden", "true");
@@ -7671,55 +7906,7 @@ function activateWebGroups(api, options = {}) {
       item.className = DRAWN_AVATAR_CLASS;
       item.style.zIndex = String(items.length - index);
       if (entry.accent) item.style.setProperty("--group-accent", entry.accent);
-      if (entry.kind === "role" && entry.src) {
-        const role = root.createElement("span");
-        role.setAttribute("data-role-avatar", "");
-        role.setAttribute("aria-hidden", "true");
-        role.style.width = `${String(DRAWN_AVATAR_PX)}px`;
-        role.style.height = `${String(DRAWN_AVATAR_PX)}px`;
-        if (entry.accent) role.style.setProperty("--role-avatar-ring", entry.accent);
-        const img = root.createElement("img");
-        img.setAttribute("src", entry.src);
-        img.width = DRAWN_AVATAR_PX;
-        img.height = DRAWN_AVATAR_PX;
-        img.alt = "";
-        img.draggable = false;
-        img.addEventListener("error", onImageError, { once: true, signal: api.signal });
-        role.append(img);
-        item.append(role);
-      } else {
-        const chip = root.createElement("span");
-        chip.className = DRAWN_HARNESS_CLASS;
-        chip.setAttribute("aria-hidden", "true");
-        if (entry.accent) chip.style.setProperty("--group-accent", entry.accent);
-        if (entry.src) {
-          const img = root.createElement("img");
-          img.setAttribute("src", entry.src);
-          img.width = DRAWN_HARNESS_ICON_PX;
-          img.height = DRAWN_HARNESS_ICON_PX;
-          img.alt = "";
-          img.draggable = false;
-          img.addEventListener("error", onImageError, { once: true, signal: api.signal });
-          chip.append(img);
-        } else if (entry.vector) {
-          const svg = root.createElementNS(SVG_NS2, "svg");
-          svg.setAttribute("viewBox", entry.vector.viewBox);
-          svg.setAttribute("width", String(DRAWN_HARNESS_ICON_PX));
-          svg.setAttribute("height", String(DRAWN_HARNESS_ICON_PX));
-          svg.setAttribute("aria-hidden", "true");
-          svg.setAttribute("focusable", "false");
-          if (entry.vector.fill) svg.style.fill = entry.vector.fill;
-          for (const pathSpec of entry.vector.paths) {
-            const pathEl = root.createElementNS(SVG_NS2, "path");
-            pathEl.setAttribute("d", pathSpec.d);
-            if (pathSpec.fill) pathEl.setAttribute("fill", pathSpec.fill);
-            if (pathSpec.fillRule) pathEl.setAttribute("fill-rule", pathSpec.fillRule);
-            svg.append(pathEl);
-          }
-          chip.append(svg);
-        }
-        item.append(chip);
-      }
+      item.append(buildRememberedMember(entry, DRAWN_AVATAR_PX, onImageError));
       stack.append(item);
     });
     return stack;
@@ -7736,7 +7923,7 @@ function activateWebGroups(api, options = {}) {
     const avatars = root.createElement("span");
     avatars.className = DRAWN_AVATARS_CLASS;
     if (avatarContent.kind === "remembered") {
-      avatars.append(buildRememberedAvatarStack(avatarContent.items, avatarContent.onImageError));
+      avatars.append(buildRememberedAvatars(avatarContent.avatars, avatarContent.onImageError));
     } else if (avatarContent.sources.length === 0) {
       avatars.append(emptyGroupIcon());
     } else {
@@ -7831,9 +8018,9 @@ function activateWebGroups(api, options = {}) {
       }
     } else {
       const templateClass = templateClassForDrawn(scope);
-      const rememberedItems = groupAvatars.get(room.roomId);
-      const rememberedSig = rememberedItems ? groupAvatarsSignature(rememberedItems) : null;
-      const useRemembered = rememberedItems !== null && rememberedItems.length > 0 && rememberedSig !== null && failedRememberedAvatars.get(room.key) !== rememberedSig;
+      const remembered2 = groupAvatars.getAvatars(room.roomId);
+      const rememberedSig = remembered2 ? groupAvatarsSignature(remembered2) : null;
+      const useRemembered = remembered2 !== null && remembered2.items.length > 0 && rememberedSig !== null && failedRememberedAvatars.get(room.key) !== rememberedSig;
       if (useRemembered) {
         const signature = `drawn:remembered:${templateClass}:${rememberedSig}`;
         if (!seat.place || seat.source !== null || seat.signature !== signature) {
@@ -7845,7 +8032,7 @@ function activateWebGroups(api, options = {}) {
           };
           const { row, avatars } = buildDrawnRow(room, templateClass, {
             kind: "remembered",
-            items: rememberedItems,
+            avatars: remembered2,
             onImageError
           });
           replaceRow(row, avatars);
@@ -7875,7 +8062,7 @@ function activateWebGroups(api, options = {}) {
     if (host.lastElementChild !== seat.mount.container) host.append(seat.mount.container);
     return seat.place;
   };
-  const liftNativeSeats = (rowKey, container, model, seatIndex, style, out) => {
+  const liftNativeSeats = (roomId, rowKey, container, model, seatIndex, style, out) => {
     const tops = /* @__PURE__ */ new Map();
     for (const child of container.children) {
       if (!(child instanceof view.HTMLElement) || child.matches(MOUNT_SELECTOR)) continue;
@@ -7884,7 +8071,7 @@ function activateWebGroups(api, options = {}) {
       const threadId = row ? threadIdOfRow(row, child) : null;
       if (threadId) tops.set(threadId, child);
     }
-    const ctx = nestedContext(out.mirrored, true, style === "summary");
+    const ctx = nestedContext(roomId, out.mirrored, true, style === "summary");
     const byThread = /* @__PURE__ */ new Map();
     const sequence = model.reliableOrder ? model.order : [...model.order.filter((id) => !model.nested.has(id)), ...[...model.nested]];
     let previous = model.reliableOrder ? null : [...tops.values()].at(-1) ?? null;
@@ -8227,7 +8414,7 @@ function activateWebGroups(api, options = {}) {
           options.groupHandoffs?.folded()
         );
         if (!model) continue;
-        liftNativeSeats(nativeGroup.rowKey, container, model, seatIndex, style, {
+        liftNativeSeats(nativeGroup.roomId, nativeGroup.rowKey, container, model, seatIndex, style, {
           nextMarks,
           mirrored,
           liveRaised,
@@ -8359,6 +8546,8 @@ function activateWebGroups(api, options = {}) {
     }
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     for (const [element, mark] of nextMarks) setMark(element, mark);
+    for (const badge of root.querySelectorAll(`[${SEAT_BADGE_ATTRIBUTE}]`))
+      syncSeatBadgeInset(badge, view, seatBadgeMemory);
     for (const room of rooms) {
       const fold = folds.get(room.key);
       if (fold) measure(fold);
@@ -8520,7 +8709,7 @@ function activateWebGroups(api, options = {}) {
   });
   langObserver.observe(root.documentElement, {
     attributes: true,
-    attributeFilter: ["lang"],
+    attributeFilter: ["lang", HIDE_ROLE_AVATARS_ATTRIBUTE],
     subtree: false
   });
   const stopClaims = options.claims?.subscribe(schedule);
@@ -8594,7 +8783,7 @@ function activateWebGroups(api, options = {}) {
   const onStorage = (event) => {
     if (disposed) return;
     const key = event.key;
-    if (key !== null && key !== GROUP_SEATS_KEY && key !== GROUP_AVATARS_KEY && key !== WEB_PREFERENCES_KEY)
+    if (key !== null && key !== GROUP_SEATS_KEY && key !== GROUP_AVATARS_KEY && key !== SEAT_AVATARS_KEY && key !== WEB_PREFERENCES_KEY)
       return;
     let changed = false;
     if ((key === null || key === GROUP_SEATS_KEY) && seatHistory.reload()) {
@@ -8605,6 +8794,7 @@ function activateWebGroups(api, options = {}) {
       failedRememberedAvatars.clear();
       changed = true;
     }
+    if ((key === null || key === SEAT_AVATARS_KEY) && seatAvatars.reload()) changed = true;
     if (key === null || key === WEB_PREFERENCES_KEY) changed = true;
     if (changed) schedule();
   };
@@ -8969,6 +9159,85 @@ function activateWebRoleRows(api, options = {}) {
   return dispose;
 }
 
+// src/web/time-web.ts
+var TIME_HIDDEN_AT_REST_MARK = "time-hidden-at-rest";
+var SAMPLE_SIZE = 6;
+var ROW_ACTIONS_SELECTOR2 = "[data-row-actions]";
+function plainTimeCells(scope) {
+  const cells = [];
+  for (const actions of scope.querySelectorAll(`[data-row-key] ${ROW_ACTIONS_SELECTOR2}`)) {
+    const row = actions.closest("[data-row-key]");
+    if (!row || row.closest(MOUNT_SELECTOR) || !row.hasAttribute("data-thread-depth")) continue;
+    const cell = actions.parentElement?.firstElementChild;
+    if (!cell || cell === actions || cell.nodeType !== 1) continue;
+    if (cell.hasAttribute("data-session-status") || !cell.textContent?.trim()) continue;
+    if (row.matches(":hover, :focus-within")) continue;
+    cells.push(cell);
+    if (cells.length >= SAMPLE_SIZE) break;
+  }
+  return cells;
+}
+function collapsedAtRest(scope, view) {
+  const cells = plainTimeCells(scope);
+  if (cells.length === 0) return null;
+  return cells.some((cell) => {
+    const style = view.getComputedStyle(cell);
+    return Number.parseFloat(style.maxWidth) === 0 || Number(style.opacity) === 0;
+  });
+}
+function activateWebRowTimes(api) {
+  const root = document;
+  const view = root.defaultView ?? window;
+  let disposed = false;
+  let marked = false;
+  let scheduled = false;
+  let rafId;
+  const read = () => {
+    scheduled = false;
+    rafId = void 0;
+    if (disposed || api.signal.aborted) return;
+    const collapsed = collapsedAtRest(root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root, view);
+    if (collapsed === null || collapsed === marked) return;
+    marked = collapsed;
+    if (marked) api.dom.mark(root.documentElement, TIME_HIDDEN_AT_REST_MARK);
+    else api.dom.unmark(root.documentElement, TIME_HIDDEN_AT_REST_MARK);
+  };
+  const schedule = () => {
+    if (disposed || scheduled) return;
+    scheduled = true;
+    if (typeof view.requestAnimationFrame === "function") rafId = view.requestAnimationFrame(read);
+    else queueMicrotask(read);
+  };
+  const isOwnMutation = (mutation) => {
+    if (mutation.type === "attributes" && mutation.attributeName?.startsWith("data-cx")) return true;
+    const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+    if (target?.closest(MOUNT_SELECTOR)) return true;
+    return mutation.type === "childList" && [...mutation.addedNodes, ...mutation.removedNodes].every(
+      (node) => node.nodeType === 1 && node.matches(MOUNT_SELECTOR)
+    );
+  };
+  const sidebarObserver = createSidebarObserver(root, view, {
+    attributeFilter: ["data-row-key", "data-row-actions", "data-session-status", "data-thread-depth"],
+    onMutations(mutations) {
+      if (mutations.some((mutation) => !isOwnMutation(mutation))) schedule();
+    },
+    onSidebarChange() {
+      schedule();
+    }
+  });
+  schedule();
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    sidebarObserver.stop();
+    if (rafId !== void 0) view.cancelAnimationFrame?.(rafId);
+    if (!api.signal.aborted && marked) api.dom.unmark(root.documentElement, TIME_HIDDEN_AT_REST_MARK);
+    marked = false;
+  };
+  api.track(dispose);
+  return dispose;
+}
+
 // src/web/index.ts
 function activate(api) {
   const claims = createThreadClaims();
@@ -8977,7 +9246,8 @@ function activate(api) {
     activateWebHandoffs(api, { onClaims: claims.publish, groupHandoffs }),
     activateWebGroups(api, { claims, groupHandoffs }),
     activateWebPath(api),
-    activateWebRoleRows(api)
+    activateWebRoleRows(api),
+    activateWebRowTimes(api)
   ];
   return () => {
     for (const stop of stops) stop();

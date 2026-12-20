@@ -10,7 +10,9 @@ import {
   createGroupAvatarStore,
   extractGroupAvatars,
   groupAvatarsSignature,
+  mosaicRows,
   type RememberedGroupAvatarItem,
+  type RememberedGroupAvatars,
 } from "./group-avatars.js";
 import {
   FORMER_MEMBER_ATTRIBUTE,
@@ -39,6 +41,13 @@ import {
   type MergedHandoffSnapshot,
 } from "../handoff.js";
 import { parseGroupSeats, seatKeyOf, type ParsedGroupSeats } from "./seat-history.js";
+import {
+  SEAT_AVATARS_KEY,
+  createSeatAvatarStore,
+  extractSeatAvatar,
+  seatAvatarKey,
+} from "./seat-avatars.js";
+import { syncSeatBadgeInset, type SeatBadgeMemory } from "./seat-badge.js";
 import {
   MIRROR_KEY_ATTRIBUTE,
   MOUNT_SELECTOR,
@@ -176,11 +185,22 @@ const DRAWN_AVATAR_CLASS = "cxh-group-drawn-avatar";
 const DRAWN_HARNESS_CLASS = "cxh-group-drawn-harness";
 const DRAWN_EMPTY_CLASS = "cxh-group-drawn-empty";
 const DRAWN_TITLE_CLASS = "cxh-group-drawn-title";
+const DRAWN_MOSAIC_CLASS = "cxh-group-drawn-mosaic";
+const DRAWN_MOSAIC_ROW_CLASS = "cxh-group-drawn-mosaic-row";
+const DRAWN_MOSAIC_TILE_CLASS = "cxh-group-drawn-mosaic-tile";
+const DRAWN_PRESET_CLASS = "cxh-group-drawn-preset";
+/** What codexhost 0.51 marks a group's avatar with: `mosaic`, `stack` or `preset`. */
+const AVATAR_MODE_ATTRIBUTE = "data-group-avatar-mode";
 const ROLE_AVATAR_SELECTOR = "[data-role-avatar]";
 /** Compact group avatar stacks show up to three members, matching codexhost's GroupAvatarStack. */
 const MAX_STACKED_AVATARS = 3;
 const DRAWN_AVATAR_PX = 18;
 const DRAWN_HARNESS_ICON_PX = 11;
+/** The tiles of 0.51's mosaic at the sidebar's size: a single one fills the square, four share it. */
+const MOSAIC_SINGLE_TILE_PX = 18;
+const MOSAIC_GRID_TILE_PX = 9;
+/** The side of the square a group's mosaic or preset picture stands in. */
+const PRESET_PX = 22;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const PREFIX_ATTRIBUTE = "data-group-prefix";
 const PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
@@ -228,6 +248,8 @@ const STATUS_DOT_ATTRIBUTE = "data-cxh-group-status";
 const RAISED_ATTRIBUTE = "data-cxh-raised-seat";
 /** The attribute codexhost writes for this extension's `grouped` mark. */
 const GROUPED_MARK = "data-cx-ext-sidebar-thread-tree-grouped";
+/** What role-web.ts marks the document with while `hideRoleAvatars` is on. */
+const HIDE_ROLE_AVATARS_ATTRIBUTE = "data-cx-ext-sidebar-thread-tree-hide-role-avatars";
 const CHILD_SUMMARY_ATTRIBUTE = "data-cxh-child-summary";
 const MIRROR_ROW_SELECTOR = `[${MIRROR_KEY_ATTRIBUTE}]`;
 const STATUS_MOUNT_CLASS = "cxh-group-status-mount";
@@ -1143,6 +1165,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const seatBadges = new Map<HTMLElement, SeatBadge>();
   /** Drawn rows whose remembered avatar stack hit an image load error, keyed by `room.key -> sig`. */
   const failedRememberedAvatars = new Map<string, string>();
+  /** What the sidebar's Role labels of codexhost's showed of the gap before a title (seat-badge.ts). */
+  const seatBadgeMemory: SeatBadgeMemory = { labelGap: null };
   const marks = new Map<Element, Mark>();
   const { storage: settings } = api as WebExtensionApi & SettingsApi;
   const readsSettings =
@@ -1192,6 +1216,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   const formerActivityRevealedFor = new Map<string, string>();
   const seatHistory = createGroupSeatHistory(local);
   const groupAvatars = createGroupAvatarStore(local);
+  const seatAvatars = createSeatAvatarStore(local);
   let hasWatchGroups = false;
   let groupsSnapshot: ThreadGroupsSnapshot | null = null;
   let treeSnapshot: ThreadTreeSnapshot | null = null;
@@ -1699,6 +1724,51 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return container ?? row.parentElement;
   };
 
+  /** The seats of the latest `watchGroups` snapshot, parsed once per snapshot. */
+  let parsedSeats: { snapshot: ThreadGroupsSnapshot; parsed: ParsedGroupSeats } | null = null;
+  const seatsOfSnapshot = (): ParsedGroupSeats | null => {
+    if (!groupsSnapshot) return null;
+    if (parsedSeats?.snapshot !== groupsSnapshot)
+      parsedSeats = { snapshot: groupsSnapshot, parsed: parseGroupSeats(groupsSnapshot) };
+    return parsedSeats.parsed;
+  };
+
+  /**
+   * The Role portraits codexhost's own rows show for the Threads that hold a seat, by seat. Any
+   * native row counts, wherever it stands: a member row of a group, a row in a delegator's tree.
+   */
+  const observedSeatAvatars = (scope: Element): Map<string, RememberedGroupAvatarItem> => {
+    const found = new Map<string, RememberedGroupAvatarItem>();
+    const seats = seatsOfSnapshot();
+    if (!seats) return found;
+    for (const row of scope.querySelectorAll<HTMLElement>(
+      `[role="treeitem"][${ROW_KEY_ATTRIBUTE}]:not([${ROOM_ATTRIBUTE}])`,
+    )) {
+      if (row.closest(MOUNT_SELECTOR)) continue;
+      const threadId = threadIdOfRow(row, row.closest(BRANCH_SELECTOR));
+      const held = threadId ? seats.seatsOfIncumbent.get(threadId) : undefined;
+      if (!held) continue;
+      const item = extractSeatAvatar(row);
+      if (!item) continue;
+      for (const seat of held) {
+        const key = seatAvatarKey(seat.roomId, seat.memberId);
+        if (!found.has(key)) found.set(key, item);
+      }
+    }
+    return found;
+  };
+
+  /**
+   * The Role portrait to draw for the Thread that holds a seat of `roomId`: the one remembered for
+   * that seat, whichever Thread showed it. None while Role avatars are hidden, as Web's own rows
+   * show none then, or for a Thread that holds no seat there or a seat never seen with a portrait.
+   */
+  const seatPortraitOf = (roomId: string, threadId: string): RememberedGroupAvatarItem | null => {
+    if (root.documentElement.hasAttribute(HIDE_ROLE_AVATARS_ATTRIBUTE)) return null;
+    const seat = seatsOfSnapshot()?.seatsOfIncumbent.get(threadId)?.find((held) => held.roomId === roomId);
+    return seat ? seatAvatars.get(roomId, seat.memberId) : null;
+  };
+
   /**
    * The group chats whose members fold, in Recent under the group's row, and in a project folder
    * or custom section under a copied or drawn group row where its first member stands, plus every
@@ -1775,7 +1845,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       }
     }
     recordObservedSeats(scope);
-    const observedAvatars = new Map<string, readonly RememberedGroupAvatarItem[]>();
+    const observedAvatars = new Map<string, RememberedGroupAvatars>();
     for (const [roomId, rows] of rowsOfRoom) {
       for (const keyPrefix of COPY_KEYS) {
         const candidate = rows.find((row) =>
@@ -1784,13 +1854,14 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         const avatars = candidate ? avatarsOf(candidate) : null;
         if (!avatars) continue;
         const extracted = extractGroupAvatars(avatars);
-        if (extracted.length > 0) {
+        if (extracted.items.length > 0) {
           observedAvatars.set(roomId, extracted);
           break;
         }
       }
     }
     groupAvatars.record(observedAvatars, now());
+    seatAvatars.record(observedSeatAvatars(scope), now());
     const members = new Map<Element, Member[]>();
     const nativeHiddenBranches: HTMLElement[] = [];
     const nativeRecentMemberIds = new Map<Element, Set<string>>();
@@ -1862,6 +1933,19 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const claimed = options.claims?.current() ?? new Set<string>();
     const rooms: Room[] = [];
     const hosted: HostedSeat[] = [];
+    const domInfoForActivity =
+      hasWatchGroups && groupsSnapshot !== null ? collectDomThreadInfo(scope) : null;
+    const activityCounts = (roomId: string, members: readonly Member[]) => {
+      const counts =
+        domInfoForActivity &&
+        deriveNativeGroupCounts(roomId, domInfoForActivity.statuses, domInfoForActivity.parents);
+      return counts
+        ? { running: counts.running, waiting: counts.waiting }
+        : {
+            running: members.filter((member) => member.status === "ongoing").length,
+            waiting: members.filter((member) => member.status === "warning").length,
+          };
+    };
     for (const row of groupRows) {
       if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(RECENT_KEY)) continue;
       // Leave expansion, collapse and memory to codexhost whenever the group row has its own button.
@@ -1918,8 +2002,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
         openFormer: null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
-        running: own.filter((member) => member.status === "ongoing").length,
-        waiting: own.filter((member) => member.status === "warning").length,
+        ...activityCounts(roomId, own),
       });
     }
     // The lists of a project folder, custom section or Activity view hold members and no row of
@@ -1934,8 +2017,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     if (hasWatchGroups && groupsSnapshot !== null) {
       for (const activityList of activityListsIn(scope)) candidateLists.add(activityList);
     }
-    const domInfoForActivity =
-      hasWatchGroups && groupsSnapshot !== null ? collectDomThreadInfo(scope) : null;
     const parsedForActivity: ParsedGroupSeats | null =
       hasWatchGroups && groupsSnapshot !== null ? parseGroupSeats(groupsSnapshot) : null;
     const mergedForActivity =
@@ -2300,19 +2381,6 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
 
           if (roomMembers.length === 0 && activeOrphanIds.length === 0) continue;
           const handoffOpen = options.groupHandoffs?.openInFold(key) ?? null;
-          const derivedCounts = deriveNativeGroupCounts(
-            roomId,
-            domInfoForActivity.statuses,
-            domInfoForActivity.parents,
-          );
-          const running =
-            derivedCounts !== null
-              ? derivedCounts.running
-              : roomMembers.filter((member) => member.status === "ongoing").length;
-          const waiting =
-            derivedCounts !== null
-              ? derivedCounts.waiting
-              : roomMembers.filter((member) => member.status === "warning").length;
           const openMember =
             roomMembers.find(
               (member) =>
@@ -2336,8 +2404,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
             adoptedBranches,
             adoptedByAncestor,
             total: roomMembers.length,
-            running,
-            waiting,
+            ...activityCounts(roomId, roomMembers),
           });
         }
         continue;
@@ -2387,8 +2454,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
             (handoffOpen && !handoffOpen.former ? handoffOpen.threadId : null),
           openFormer: null,
           total: own.length,
-          running: own.filter((member) => member.status === "ongoing").length,
-          waiting: own.filter((member) => member.status === "warning").length,
+          ...activityCounts(roomId, own),
         });
       }
     }
@@ -2482,6 +2548,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   };
 
   const nestedContext = (
+    roomId: string,
     mirrored: Set<HTMLElement>,
     nativeDepth: boolean,
     detailed: boolean,
@@ -2503,6 +2570,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     chinese: chineseLocale(),
     now: now(),
     nativeDepth,
+    portraitOf: (threadId) => seatPortraitOf(roomId, threadId),
   });
 
   /**
@@ -2587,9 +2655,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         }
       } else if (member.drawn) {
         const drawnInfo = member.drawn;
+        const portrait = seatPortraitOf(room.roomId, member.threadId);
         const signature = `drawn:${JSON.stringify(drawnInfo.info)}:${chinese ? "zh" : "en"}:${String(
           Math.floor(now() / 60_000),
-        )}:${indent ?? "pad"}`;
+        )}:${indent ?? "pad"}:${JSON.stringify(portrait)}`;
         if (wrapper.dataset.signature !== signature) {
           const copy = drawThreadBranch(
             root,
@@ -2598,6 +2667,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
             chinese,
             member.threadId,
             drawnInfo.info,
+            { portrait },
           );
           if (copy) {
             if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
@@ -2652,7 +2722,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     const model = room.nested;
     if (model) {
-      const ctx = nestedContext(mirrored, false, style === "summary");
+      const ctx = nestedContext(room.roomId, mirrored, false, style === "summary");
       for (const threadId of model.nested) {
         if (wrappers.has(threadId)) continue;
         let wrapper = fold.wrappers.get(threadId);
@@ -2956,9 +3026,12 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     if (container.offsetParent === null) return;
     const box = layoutOffset(container);
     // The arrow takes the place of the group's first avatar, where the guides leave from its
-    // middle, as Web's leave a parent's icon.
+    // middle, as Web's leave a parent's icon. A stack is made of avatars, the first of which is the
+    // one; codexhost 0.51's mosaic and preset are one picture (it marks the look), which the arrow
+    // takes whole, so that the guides leave from the middle of the square and below all of it.
     const stack = fold.avatars.querySelector<HTMLElement>(':scope > [aria-hidden="true"]');
-    const first = stack?.firstElementChild;
+    const look = stack?.getAttribute(AVATAR_MODE_ATTRIBUTE) ?? null;
+    const first = look === null || look === "stack" ? stack?.firstElementChild : null;
     const avatar = first instanceof view.HTMLElement ? first : (stack ?? fold.avatars);
     const avatarBox = layoutOffset(avatar);
     const slot = fold.arrowMount.container;
@@ -3521,13 +3594,15 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   };
 
   /**
-   * Derives `(total, running, waiting)` for a group from `watchGroups`, `watchTree`, merged handoff
-   * chains, and live DOM statuses:
-   * - `total`: non-removed current seats (`status !== "removed"`) in `watchGroups` (`activeCount`).
-   * - `running` / `waiting`: deduplicated once per Thread across current seats (`active`, while
-   *   muted seats' own status stays excluded as in codexhost), former seats (`formerMemberships`
-   *   and `removed` memberships), earlier Threads on any of their handoff chains, and recursive
-   *   delegated descendants (`watchTree.parents` + DOM parent hints) at any depth.
+   * Derives `(total, running, waiting)` for a group in the scope of codexhost 0.50's
+   * `deriveRoomActivity`, from `watchGroups`, `watchTree` and live DOM statuses:
+   * - `total`: non-removed seats in `watchGroups`, one per seat (`activeCount`).
+   * - `running` / `waiting`: each Thread once, over the Threads holding a seat (a muted seat's own
+   *   status stays out, as in codexhost), the earlier Threads of the seats still in the group
+   *   (`formerMemberships` entries of a non-removed seat, codexhost's `formerThreadIds`), and the
+   *   delegated descendants of both (`watchTree.parents` + DOM parent hints) at any depth.
+   * A removed member's Threads and the earlier Threads of a handoff chain that no seat lists are
+   * left out; the handed-off lines still report them.
    */
   const deriveNativeGroupCounts = (
     roomId: string,
@@ -3536,9 +3611,8 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   ): { total: number; running: number; waiting: number } | null => {
     const memberships = groupsSnapshot?.memberships;
     if (!groupsSnapshot || !memberships || typeof memberships !== "object") return null;
-    const parsed = parseGroupSeats(groupsSnapshot);
-    const activeIncumbents = new Set<string>();
-    const incumbentThreads = new Set<string>();
+    const currentThreads = new Set<string>();
+    const activeThreads = new Set<string>();
     const seenMemberIds = new Set<string>();
     let activeCount = 0;
     for (const [threadId, entries] of Object.entries(memberships)) {
@@ -3552,40 +3626,29 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           seenMemberIds.add(memberId);
         }
         activeCount += 1;
-        incumbentThreads.add(threadId);
-        if (entry.status === "active") activeIncumbents.add(threadId);
+        currentThreads.add(threadId);
+        if (entry.status === "active") activeThreads.add(threadId);
       }
     }
+    if (activeCount === 0 && !groupsSnapshot.groups?.[roomId]) return null;
 
-    const belongsToOtherRoom = (threadId: string): boolean =>
-      parsed.activeMemberThreads.has(threadId) && !incumbentThreads.has(threadId);
-
-    const formerThreads = new Set<string>();
+    // Roots: the seats' Threads, and the earlier Threads of the seats that are still in the group.
+    const owned = new Set<string>(currentThreads);
     const formerMemberships = groupsSnapshot.formerMemberships;
     if (formerMemberships && typeof formerMemberships === "object") {
       for (const [threadId, entries] of Object.entries(formerMemberships)) {
-        if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
-        if (entries.some((entry) => entry && typeof entry === "object" && entry.roomId === roomId)) {
-          formerThreads.add(threadId);
-        }
-      }
-    }
-    for (const [threadId, entries] of Object.entries(memberships)) {
-      if (!threadId || !Array.isArray(entries) || belongsToOtherRoom(threadId)) continue;
-      if (
-        entries.some(
+        if (!threadId || !Array.isArray(entries)) continue;
+        const ofLiveSeat = entries.some(
           (entry) =>
             entry &&
             typeof entry === "object" &&
             entry.roomId === roomId &&
-            entry.status === "removed",
-        )
-      ) {
-        formerThreads.add(threadId);
+            typeof entry.memberId === "string" &&
+            seenMemberIds.has(entry.memberId.trim()),
+        );
+        if (ofLiveSeat) owned.add(threadId);
       }
     }
-
-    if (activeCount === 0 && formerThreads.size === 0) return null;
 
     const parents = new Map<string, string>();
     const treeParents = treeSnapshot?.parents;
@@ -3598,49 +3661,24 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       if (!parents.has(child)) parents.set(child, parent);
     }
 
-    const seatAndChainThreads = new Set<string>([...incumbentThreads, ...formerThreads]);
-    const mergedHandoffs = currentMergedHandoffs();
-    if (mergedHandoffs.links.length > 0) {
-      const chains = handoffChains(mergedHandoffs.links, () => true, (id) => parents.get(id));
-      for (const chain of chains) {
-        let earliestSeedIndex = -1;
-        for (let i = 0; i < chain.length; i += 1) {
-          const id = chain[i];
-          if (id !== undefined && seatAndChainThreads.has(id)) {
-            earliestSeedIndex = i;
-            break;
-          }
-        }
-        if (earliestSeedIndex < 0) continue;
-        for (let j = earliestSeedIndex + 1; j < chain.length; j += 1) {
-          const earlier = chain[j];
-          if (earlier !== undefined && !belongsToOtherRoom(earlier)) {
-            seatAndChainThreads.add(earlier);
-          }
-        }
-      }
-    }
-
-    const allOwnedThreads = new Set<string>(seatAndChainThreads);
     for (const candidateId of parents.keys()) {
-      if (allOwnedThreads.has(candidateId) || belongsToOtherRoom(candidateId)) continue;
+      if (owned.has(candidateId)) continue;
       const visited = new Set<string>([candidateId]);
       let cursor = parents.get(candidateId);
-      let ownedByRoom = false;
       while (cursor !== undefined && !visited.has(cursor)) {
-        visited.add(cursor);
-        if (seatAndChainThreads.has(cursor)) {
-          ownedByRoom = true;
+        if (owned.has(cursor)) {
+          owned.add(candidateId);
           break;
         }
+        visited.add(cursor);
         cursor = parents.get(cursor);
       }
-      if (ownedByRoom) allOwnedThreads.add(candidateId);
     }
 
     const nodes = treeSnapshot?.nodes as
       | Readonly<Record<string, { readonly status?: unknown; readonly archived?: unknown }>>
       | undefined;
+    const mergedHandoffs = currentMergedHandoffs();
     const activityOf = (threadId: string): "running" | "waiting" | "idle" => {
       const node =
         nodes && typeof nodes === "object" && Object.hasOwn(nodes, threadId)
@@ -3660,9 +3698,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
 
     let running = 0;
     let waiting = 0;
-    for (const threadId of allOwnedThreads) {
-      // Muted current incumbents stay muted themselves, while their chains and descendants still count.
-      if (incumbentThreads.has(threadId) && !activeIncumbents.has(threadId)) continue;
+    // A seat's Thread counts by its own status only while the seat is active; codexhost counts
+    // every other Thread below the roots once, a seat's own descendants included.
+    for (const threadId of currentThreads) owned.delete(threadId);
+    for (const threadId of [...activeThreads, ...owned]) {
       const state = activityOf(threadId);
       if (state === "waiting") waiting += 1;
       else if (state === "running") running += 1;
@@ -4294,11 +4333,127 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return empty;
   };
 
-  /** Reconstructs a group's remembered avatar stack using DOM methods only (never `innerHTML`). */
-  const buildRememberedAvatarStack = (
-    items: readonly RememberedGroupAvatarItem[],
+  /**
+   * One remembered member's avatar, `px` wide: its Role portrait, or the chip of its Harness icon.
+   * A stack shows it at 18px, a mosaic at 18px alone and at 9px among others; the chip's own CSS is
+   * the 18px one, so a smaller chip and its icon (as codexhost's `MemberAvatar` sizes it) are sized
+   * inline.
+   */
+  const buildRememberedMember = (
+    entry: RememberedGroupAvatarItem,
+    px: number,
     onImageError: () => void,
   ): HTMLElement => {
+    if (entry.kind === "role" && entry.src) {
+      const role = root.createElement("span");
+      role.setAttribute("data-role-avatar", "");
+      role.setAttribute("aria-hidden", "true");
+      role.style.width = `${String(px)}px`;
+      role.style.height = `${String(px)}px`;
+      if (entry.accent) role.style.setProperty("--role-avatar-ring", entry.accent);
+      const img = root.createElement("img");
+      img.setAttribute("src", entry.src);
+      img.width = px;
+      img.height = px;
+      img.alt = "";
+      img.draggable = false;
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      role.append(img);
+      return role;
+    }
+    const chip = root.createElement("span");
+    chip.className = DRAWN_HARNESS_CLASS;
+    chip.setAttribute("aria-hidden", "true");
+    if (entry.accent) chip.style.setProperty("--group-accent", entry.accent);
+    const small = px !== DRAWN_AVATAR_PX;
+    const icon = small
+      ? px < 14
+        ? Math.max(6, Math.min(px - 2, Math.round(px * 0.68)))
+        : Math.max(10, Math.round(px * 0.62))
+      : DRAWN_HARNESS_ICON_PX;
+    if (small) {
+      chip.style.width = `${String(px)}px`;
+      chip.style.height = `${String(px)}px`;
+    }
+    const sizeIcon = (element: HTMLElement | SVGElement): void => {
+      if (!small) return;
+      element.style.width = `${String(icon)}px`;
+      element.style.height = `${String(icon)}px`;
+    };
+    if (entry.src) {
+      const img = root.createElement("img");
+      img.setAttribute("src", entry.src);
+      img.width = icon;
+      img.height = icon;
+      img.alt = "";
+      img.draggable = false;
+      sizeIcon(img);
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      chip.append(img);
+    } else if (entry.vector) {
+      const svg = root.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", entry.vector.viewBox);
+      svg.setAttribute("width", String(icon));
+      svg.setAttribute("height", String(icon));
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("focusable", "false");
+      sizeIcon(svg);
+      if (entry.vector.fill) svg.style.fill = entry.vector.fill;
+      for (const pathSpec of entry.vector.paths) {
+        const pathEl = root.createElementNS(SVG_NS, "path");
+        pathEl.setAttribute("d", pathSpec.d);
+        if (pathSpec.fill) pathEl.setAttribute("fill", pathSpec.fill);
+        if (pathSpec.fillRule) pathEl.setAttribute("fill-rule", pathSpec.fillRule);
+        svg.append(pathEl);
+      }
+      chip.append(svg);
+    }
+    return chip;
+  };
+
+  /**
+   * Reconstructs a group's remembered avatar in the look codexhost drew it in, using DOM methods
+   * only (never `innerHTML`): the overlapping stack, the mosaic of its tiles, or the preset picture.
+   */
+  const buildRememberedAvatars = (
+    avatars: RememberedGroupAvatars,
+    onImageError: () => void,
+  ): HTMLElement => {
+    const { items } = avatars;
+    if (avatars.layout === "preset") {
+      const picture = root.createElement("span");
+      picture.className = DRAWN_PRESET_CLASS;
+      picture.setAttribute(AVATAR_MODE_ATTRIBUTE, "preset");
+      picture.setAttribute("aria-hidden", "true");
+      const img = root.createElement("img");
+      img.setAttribute("src", items[0]?.src ?? "");
+      img.width = PRESET_PX;
+      img.height = PRESET_PX;
+      img.alt = "";
+      img.draggable = false;
+      img.addEventListener("error", onImageError, { once: true, signal: api.signal });
+      picture.append(img);
+      return picture;
+    }
+    if (avatars.layout === "mosaic") {
+      const mosaic = root.createElement("span");
+      mosaic.className = DRAWN_MOSAIC_CLASS;
+      mosaic.setAttribute(AVATAR_MODE_ATTRIBUTE, "mosaic");
+      mosaic.setAttribute("aria-hidden", "true");
+      const px = items.length === 1 ? MOSAIC_SINGLE_TILE_PX : MOSAIC_GRID_TILE_PX;
+      for (const rowItems of mosaicRows(items)) {
+        const row = root.createElement("span");
+        row.className = DRAWN_MOSAIC_ROW_CLASS;
+        for (const entry of rowItems) {
+          const tile = root.createElement("span");
+          tile.className = DRAWN_MOSAIC_TILE_CLASS;
+          tile.append(buildRememberedMember(entry, px, onImageError));
+          row.append(tile);
+        }
+        mosaic.append(row);
+      }
+      return mosaic;
+    }
     const stack = root.createElement("span");
     stack.className = DRAWN_STACK_CLASS;
     stack.setAttribute("aria-hidden", "true");
@@ -4307,55 +4462,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       item.className = DRAWN_AVATAR_CLASS;
       item.style.zIndex = String(items.length - index);
       if (entry.accent) item.style.setProperty("--group-accent", entry.accent);
-      if (entry.kind === "role" && entry.src) {
-        const role = root.createElement("span");
-        role.setAttribute("data-role-avatar", "");
-        role.setAttribute("aria-hidden", "true");
-        role.style.width = `${String(DRAWN_AVATAR_PX)}px`;
-        role.style.height = `${String(DRAWN_AVATAR_PX)}px`;
-        if (entry.accent) role.style.setProperty("--role-avatar-ring", entry.accent);
-        const img = root.createElement("img");
-        img.setAttribute("src", entry.src);
-        img.width = DRAWN_AVATAR_PX;
-        img.height = DRAWN_AVATAR_PX;
-        img.alt = "";
-        img.draggable = false;
-        img.addEventListener("error", onImageError, { once: true, signal: api.signal });
-        role.append(img);
-        item.append(role);
-      } else {
-        const chip = root.createElement("span");
-        chip.className = DRAWN_HARNESS_CLASS;
-        chip.setAttribute("aria-hidden", "true");
-        if (entry.accent) chip.style.setProperty("--group-accent", entry.accent);
-        if (entry.src) {
-          const img = root.createElement("img");
-          img.setAttribute("src", entry.src);
-          img.width = DRAWN_HARNESS_ICON_PX;
-          img.height = DRAWN_HARNESS_ICON_PX;
-          img.alt = "";
-          img.draggable = false;
-          img.addEventListener("error", onImageError, { once: true, signal: api.signal });
-          chip.append(img);
-        } else if (entry.vector) {
-          const svg = root.createElementNS(SVG_NS, "svg");
-          svg.setAttribute("viewBox", entry.vector.viewBox);
-          svg.setAttribute("width", String(DRAWN_HARNESS_ICON_PX));
-          svg.setAttribute("height", String(DRAWN_HARNESS_ICON_PX));
-          svg.setAttribute("aria-hidden", "true");
-          svg.setAttribute("focusable", "false");
-          if (entry.vector.fill) svg.style.fill = entry.vector.fill;
-          for (const pathSpec of entry.vector.paths) {
-            const pathEl = root.createElementNS(SVG_NS, "path");
-            pathEl.setAttribute("d", pathSpec.d);
-            if (pathSpec.fill) pathEl.setAttribute("fill", pathSpec.fill);
-            if (pathSpec.fillRule) pathEl.setAttribute("fill-rule", pathSpec.fillRule);
-            svg.append(pathEl);
-          }
-          chip.append(svg);
-        }
-        item.append(chip);
-      }
+      item.append(buildRememberedMember(entry, DRAWN_AVATAR_PX, onImageError));
       stack.append(item);
     });
     return stack;
@@ -4366,7 +4473,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     room: Room,
     templateClass: string,
     avatarContent:
-      | { readonly kind: "remembered"; readonly items: readonly RememberedGroupAvatarItem[]; readonly onImageError: () => void }
+      | { readonly kind: "remembered"; readonly avatars: RememberedGroupAvatars; readonly onImageError: () => void }
       | { readonly kind: "members"; readonly sources: readonly AvatarSource[] },
   ): { row: HTMLElement; avatars: HTMLElement } => {
     const row = root.createElement("div");
@@ -4381,7 +4488,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const avatars = root.createElement("span");
     avatars.className = DRAWN_AVATARS_CLASS;
     if (avatarContent.kind === "remembered") {
-      avatars.append(buildRememberedAvatarStack(avatarContent.items, avatarContent.onImageError));
+      avatars.append(buildRememberedAvatars(avatarContent.avatars, avatarContent.onImageError));
     } else if (avatarContent.sources.length === 0) {
       avatars.append(emptyGroupIcon());
     } else {
@@ -4490,11 +4597,11 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       }
     } else {
       const templateClass = templateClassForDrawn(scope);
-      const rememberedItems = groupAvatars.get(room.roomId);
-      const rememberedSig = rememberedItems ? groupAvatarsSignature(rememberedItems) : null;
+      const remembered = groupAvatars.getAvatars(room.roomId);
+      const rememberedSig = remembered ? groupAvatarsSignature(remembered) : null;
       const useRemembered =
-        rememberedItems !== null &&
-        rememberedItems.length > 0 &&
+        remembered !== null &&
+        remembered.items.length > 0 &&
         rememberedSig !== null &&
         failedRememberedAvatars.get(room.key) !== rememberedSig;
       if (useRemembered) {
@@ -4508,7 +4615,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           };
           const { row, avatars } = buildDrawnRow(room, templateClass, {
             kind: "remembered",
-            items: rememberedItems,
+            avatars: remembered,
             onImageError,
           });
           replaceRow(row, avatars);
@@ -4546,6 +4653,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
    * tree under it, is hidden, and its delegator's summary stops counting it.
    */
   const liftNativeSeats = (
+    roomId: string,
     rowKey: string,
     container: HTMLElement,
     model: NestedSeats,
@@ -4567,7 +4675,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       const threadId = row ? threadIdOfRow(row, child) : null;
       if (threadId) tops.set(threadId, child);
     }
-    const ctx = nestedContext(out.mirrored, true, style === "summary");
+    const ctx = nestedContext(roomId, out.mirrored, true, style === "summary");
     const byThread = new Map<string, HTMLElement>();
     // Without a reliable order of seats, lifted seats follow Web's own member rows.
     const sequence = model.reliableOrder
@@ -4970,7 +5078,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
           options.groupHandoffs?.folded(),
         );
         if (!model) continue;
-        liftNativeSeats(nativeGroup.rowKey, container, model, seatIndex, style, {
+        liftNativeSeats(nativeGroup.roomId, nativeGroup.rowKey, container, model, seatIndex, style, {
           nextMarks,
           mirrored,
           liveRaised,
@@ -5116,6 +5224,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     }
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     for (const [element, mark] of nextMarks) setMark(element, mark);
+    // Seat badges, mounted on native rows and drawn in copies, take the gap to the icon from the
+    // layout they stand in; the measures below read their positions.
+    for (const badge of root.querySelectorAll<HTMLElement>(`[${SEAT_BADGE_ATTRIBUTE}]`))
+      syncSeatBadgeInset(badge, view, seatBadgeMemory);
     for (const room of rooms) {
       const fold = folds.get(room.key);
       if (fold) measure(fold);
@@ -5308,7 +5420,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
   });
   langObserver.observe(root.documentElement, {
     attributes: true,
-    attributeFilter: ["lang"],
+    attributeFilter: ["lang", HIDE_ROLE_AVATARS_ATTRIBUTE],
     subtree: false,
   });
   const stopClaims = options.claims?.subscribe(schedule);
@@ -5389,6 +5501,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       key !== null &&
       key !== GROUP_SEATS_KEY &&
       key !== GROUP_AVATARS_KEY &&
+      key !== SEAT_AVATARS_KEY &&
       key !== WEB_PREFERENCES_KEY
     )
       return;
@@ -5401,6 +5514,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       failedRememberedAvatars.clear();
       changed = true;
     }
+    if ((key === null || key === SEAT_AVATARS_KEY) && seatAvatars.reload()) changed = true;
     if (key === null || key === WEB_PREFERENCES_KEY) changed = true;
     if (changed) schedule();
   };
