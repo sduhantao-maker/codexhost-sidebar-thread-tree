@@ -1,4 +1,83 @@
 (() => {
+  // src/desktop-role.ts
+  var AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
+  var ROLE_AVATAR_ATTRIBUTE = "data-codexhost-sidebar-role-avatar";
+  var ROLE_BADGE_ATTRIBUTE = "data-codexhost-sidebar-role-badge";
+  var DECORATIONS = `[${AGENT_ICON_ATTRIBUTE}], [${ROLE_BADGE_ATTRIBUTE}]`;
+  var roleMutations = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributeFilter: [
+      AGENT_ICON_ATTRIBUTE,
+      ROLE_AVATAR_ATTRIBUTE,
+      ROLE_BADGE_ATTRIBUTE,
+      "src",
+      "style",
+      "title",
+      "aria-label"
+    ]
+  };
+  function readRole(row, signature) {
+    const slot = row.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`);
+    const avatar = slot?.querySelector(`:scope > [${ROLE_AVATAR_ATTRIBUTE}]`);
+    if (!slot || !avatar) return void 0;
+    const sibling = slot.nextElementSibling;
+    const badge = sibling?.hasAttribute(ROLE_BADGE_ATTRIBUTE) ? sibling : null;
+    return { slot, avatar, badge, signature };
+  }
+  function containsDecoration(node) {
+    if (node.nodeType !== 1) return false;
+    const element = node;
+    return element.matches(DECORATIONS) || element.querySelector(DECORATIONS) !== null;
+  }
+  function observeDesktopRoles(Observer, schedule) {
+    let sources = /* @__PURE__ */ new Map();
+    let revision = 0;
+    function invalidate(records) {
+      let changed = false;
+      for (const record of records) {
+        const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        if (!target) continue;
+        if (!target.closest(DECORATIONS) && record.attributeName !== AGENT_ICON_ATTRIBUTE && record.attributeName !== ROLE_BADGE_ATTRIBUTE && ![...record.addedNodes, ...record.removedNodes].some(containsDecoration)) continue;
+        for (let row = target; row; row = row.parentElement) {
+          if (sources.delete(row)) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      return changed;
+    }
+    const observer = Observer ? new Observer((records) => {
+      if (invalidate(records)) schedule();
+    }) : null;
+    return {
+      beginRead() {
+        if (observer) invalidate(observer.takeRecords());
+        observer?.disconnect();
+        const previous = sources;
+        sources = /* @__PURE__ */ new Map();
+        return (rows) => {
+          for (const row of rows ?? []) {
+            if (!sources.has(row)) {
+              observer?.observe(row, roleMutations);
+              const role2 = observer && previous.has(row) ? previous.get(row) : readRole(row, ++revision);
+              sources.set(row, role2);
+            }
+            const role = sources.get(row);
+            if (role) return role;
+          }
+          return void 0;
+        };
+      },
+      disconnect() {
+        observer?.disconnect();
+        sources.clear();
+      }
+    };
+  }
+
   // src/thread-links.ts
   var THREAD_LINKS_EVENT = "codexhost:thread-links";
   var THREAD_LINKS_REQUEST_EVENT = "codexhost:thread-links:request";
@@ -435,105 +514,6 @@
   function handedOffLabel(title, fold, chinese) {
     const said = fold.expanded ? handedOffCount(fold.count, chinese) : handedOffParts(fold, chinese).map((part) => `${part.lead ?? ""}${part.text}`).join(HANDED_OFF_SEPARATOR);
     return chinese ? `${title}\uFF0C${said}\uFF0C${fold.expanded ? "\u6536\u8D77" : "\u5C55\u5F00"}` : `${title}, ${said}, ${fold.expanded ? "collapse" : "expand"}`;
-  }
-
-  // src/desktop-role.ts
-  var AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
-  var ROLE_AVATAR_ATTRIBUTE = "data-codexhost-sidebar-role-avatar";
-  var ROLE_BADGE_ATTRIBUTE = "data-codexhost-sidebar-role-badge";
-  var DECORATIONS = `[${AGENT_ICON_ATTRIBUTE}], [${ROLE_BADGE_ATTRIBUTE}]`;
-  var roleMutations = {
-    childList: true,
-    subtree: true,
-    characterData: true,
-    attributeFilter: [
-      AGENT_ICON_ATTRIBUTE,
-      ROLE_AVATAR_ATTRIBUTE,
-      ROLE_BADGE_ATTRIBUTE,
-      "src",
-      "style",
-      "title",
-      "aria-label"
-    ]
-  };
-  function readRole(row, signature) {
-    const slot = row.querySelector(`[${AGENT_ICON_ATTRIBUTE}]`);
-    const avatar = slot?.querySelector(`:scope > [${ROLE_AVATAR_ATTRIBUTE}]`);
-    if (!slot || !avatar) return void 0;
-    const sibling = slot.nextElementSibling;
-    const badge = sibling?.hasAttribute(ROLE_BADGE_ATTRIBUTE) ? sibling : null;
-    return { slot, avatar, badge, signature };
-  }
-  function containsDecoration(node) {
-    if (node.nodeType !== 1) return false;
-    const element = node;
-    return element.matches(DECORATIONS) || element.querySelector(DECORATIONS) !== null;
-  }
-  function observeDesktopRoles(Observer, schedule) {
-    let sources = /* @__PURE__ */ new Map();
-    let revision = 0;
-    function invalidate(records) {
-      let changed = false;
-      for (const record of records) {
-        const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
-        if (!target) continue;
-        if (!target.closest(DECORATIONS) && record.attributeName !== AGENT_ICON_ATTRIBUTE && record.attributeName !== ROLE_BADGE_ATTRIBUTE && ![...record.addedNodes, ...record.removedNodes].some(containsDecoration)) continue;
-        for (let row = target; row; row = row.parentElement) {
-          if (sources.delete(row)) {
-            changed = true;
-            break;
-          }
-        }
-      }
-      return changed;
-    }
-    const observer = Observer ? new Observer((records) => {
-      if (invalidate(records)) schedule();
-    }) : null;
-    return {
-      beginRead() {
-        if (observer) invalidate(observer.takeRecords());
-        observer?.disconnect();
-        const previous = sources;
-        sources = /* @__PURE__ */ new Map();
-        return (rows) => {
-          for (const row of rows ?? []) {
-            if (!sources.has(row)) {
-              observer?.observe(row, roleMutations);
-              const role2 = observer && previous.has(row) ? previous.get(row) : readRole(row, ++revision);
-              sources.set(row, role2);
-            }
-            const role = sources.get(row);
-            if (role) return role;
-          }
-          return void 0;
-        };
-      },
-      disconnect() {
-        observer?.disconnect();
-        sources.clear();
-      }
-    };
-  }
-
-  // src/delegation.ts
-  var NO_DELEGATION_TIME = -1;
-  function isRecord2(value) {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-  }
-  function delegationTimesOfTree(tree) {
-    const times = /* @__PURE__ */ new Map();
-    const delegations = tree?.delegations;
-    if (!tree || !isRecord2(delegations) || !isRecord2(tree.parents)) return times;
-    for (const [threadId, entry] of Object.entries(delegations)) {
-      if (!Object.hasOwn(tree.parents, threadId) || !isRecord2(entry)) continue;
-      const at = entry.createdAtMs;
-      if (typeof at === "number" && Number.isFinite(at) && at >= 0) times.set(threadId, at);
-    }
-    return times;
-  }
-  function delegationOrder(times, threadId) {
-    return times.get(threadId) ?? NO_DELEGATION_TIME;
   }
 
   // src/motion.ts
@@ -2361,6 +2341,158 @@
     for (const node of root.querySelectorAll(SIDEBAR_TREE_OWNED_SELECTOR)) node.remove();
   }
 
+  // src/attach.ts
+  function installThreadAttach(api, doc, rows, parents, reveal, chinese) {
+    const attach = api.threads.attach;
+    const view = doc.defaultView;
+    if (!attach || !view) return () => {
+    };
+    const controller = new view.AbortController();
+    const { signal } = controller;
+    const options = { capture: true, signal };
+    const status = doc.createElement("div");
+    status.className = "cxh-tree-drop-status";
+    status.setAttribute("role", "status");
+    status.hidden = true;
+    api.dom.mount(status, doc.body);
+    let timer;
+    let active;
+    let marked;
+    let pending = false;
+    const identify = (element) => {
+      const row = element?.closest(
+        `[${SIDEBAR_TREE_NODE_ATTRIBUTE}], [data-app-action-sidebar-thread-row]`
+      );
+      if (!row) return;
+      const id = row.getAttribute(SIDEBAR_TREE_NODE_ATTRIBUTE) ?? rows().find((r) => r.element === row && r.isLocal && r.isConnected())?.threadId;
+      if (id) return { row, id };
+    };
+    const target = (event) => {
+      if (!active || Math.hypot(event.clientX - active.x, event.clientY - active.y) < 6) return;
+      const hit = identify(doc.elementFromPoint(event.clientX, event.clientY));
+      if (!hit) return;
+      const tree = parents();
+      if (tree[active.id] === hit.id) return;
+      const seen = /* @__PURE__ */ new Set([active.id]);
+      for (let id = hit.id; id; id = Object.hasOwn(tree, id) ? tree[id] : void 0) {
+        if (seen.has(id)) return;
+        seen.add(id);
+      }
+      return hit;
+    };
+    const mark = (row) => {
+      if (marked === row) return;
+      if (marked && !api.signal.aborted) api.dom.unmark(marked, "drop-target");
+      marked = row;
+      if (row) api.dom.mark(row, "drop-target");
+    };
+    const cancel = () => {
+      if (!active) return;
+      const { pointer } = active;
+      active = void 0;
+      if (doc.body.hasPointerCapture(pointer)) doc.body.releasePointerCapture(pointer);
+      mark();
+      status.hidden = true;
+    };
+    const move2 = async (child, parent) => {
+      pending = true;
+      try {
+        await attach(child, parent);
+        if (!signal.aborted) reveal(parent);
+      } catch {
+        if (signal.aborted) return;
+        status.textContent = chinese() ? "\u65E0\u6CD5\u79FB\u52A8\u4F1A\u8BDD\uFF0C\u8BF7\u91CD\u8BD5" : "Could not move thread. Try again.";
+        status.hidden = false;
+        timer = view.setTimeout(() => {
+          status.hidden = true;
+        }, 3e3);
+      } finally {
+        pending = false;
+      }
+    };
+    view.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (active || pending || !event.altKey || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.pointerType === "touch")
+          return;
+        const el = event.target;
+        if (!(el instanceof view.Element) || el.closest("input, textarea, [contenteditable=true]") || !el.closest(
+          `[data-thread-title], [data-interactive-row-button], [data-interactive-row-link], .${SIDEBAR_TREE_TITLE_CLASS}`
+        ))
+          return;
+        const source = identify(el);
+        if (!source) return;
+        event.preventDefault();
+        event.stopPropagation();
+        view.clearTimeout(timer);
+        doc.body.setPointerCapture(event.pointerId);
+        active = { id: source.id, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+        status.textContent = chinese() ? "\u62D6\u5230\u7236\u4F1A\u8BDD\u4E0A \xB7 Esc \u53D6\u6D88" : "Drop on a parent \xB7 Esc to cancel";
+        status.hidden = false;
+      },
+      options
+    );
+    view.addEventListener(
+      "pointermove",
+      (event) => {
+        if (event.pointerId !== active?.pointer) return;
+        if (!(event.buttons & 1)) return cancel();
+        mark(target(event)?.row);
+      },
+      options
+    );
+    view.addEventListener(
+      "pointerup",
+      (event) => {
+        if (!active || event.pointerId !== active.pointer) return;
+        const child = active.id;
+        const hit = target(event);
+        cancel();
+        if (hit) void move2(child, hit.id);
+      },
+      options
+    );
+    view.addEventListener(
+      "keydown",
+      (event) => {
+        if (active && event.key === "Escape") {
+          event.stopPropagation();
+          cancel();
+        }
+      },
+      options
+    );
+    view.addEventListener("blur", cancel, { signal });
+    doc.body.addEventListener("lostpointercapture", cancel, { signal });
+    view.addEventListener("pointercancel", cancel, options);
+    return () => {
+      controller.abort();
+      cancel();
+      view.clearTimeout(timer);
+      status.remove();
+    };
+  }
+
+  // src/delegation.ts
+  var NO_DELEGATION_TIME = -1;
+  function isRecord2(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function delegationTimesOfTree(tree) {
+    const times = /* @__PURE__ */ new Map();
+    const delegations = tree?.delegations;
+    if (!tree || !isRecord2(delegations) || !isRecord2(tree.parents)) return times;
+    for (const [threadId, entry] of Object.entries(delegations)) {
+      if (!Object.hasOwn(tree.parents, threadId) || !isRecord2(entry)) continue;
+      const at = entry.createdAtMs;
+      if (typeof at === "number" && Number.isFinite(at) && at >= 0) times.set(threadId, at);
+    }
+    return times;
+  }
+  function delegationOrder(times, threadId) {
+    return times.get(threadId) ?? NO_DELEGATION_TIME;
+  }
+
   // src/sidebar-tree.ts
   var SIDEBAR_SELECTOR = "[data-app-action-sidebar-scroll]";
   var PROJECT_LIST_SELECTOR = "[data-app-action-sidebar-project-list-id]";
@@ -3463,7 +3595,20 @@
       }
       stopThreadLinks = null;
     };
+    const stopAttach = installThreadAttach(
+      api,
+      root,
+      () => observedRows,
+      () => snapshot?.parents ?? {},
+      (id) => {
+        revealed.add(id);
+        apply();
+      },
+      () => detectLocale(root) === "zh-CN"
+    );
+    api.track(stopAttach);
     const cleanup = () => {
+      stopAttach();
       if (disposed) return;
       disposed = true;
       cancelScheduledApply();

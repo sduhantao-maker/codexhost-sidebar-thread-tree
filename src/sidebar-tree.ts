@@ -1,3 +1,4 @@
+import { installThreadAttach } from "./attach.js";
 import type {
   DesktopExtensionApiV1,
   DesktopExtensionStorageApi,
@@ -1690,7 +1691,21 @@ export function activate(
     stopThreadLinks = null;
   };
 
+  const stopAttach = installThreadAttach(
+    api,
+    root,
+    () => observedRows,
+    () => snapshot?.parents ?? {},
+    (id) => {
+      revealed.add(id);
+      apply();
+    },
+    () => detectLocale(root) === "zh-CN",
+  );
+  api.track(stopAttach);
+
   const cleanup = (): void => {
+    stopAttach();
     if (disposed) return;
     disposed = true;
     cancelScheduledApply();

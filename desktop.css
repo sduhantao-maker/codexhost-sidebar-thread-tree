@@ -705,3 +705,24 @@ button.cxh-tree-identity {
     animation: none;
   }
 }
+
+[data-cx-sidebar-thread-tree-drop-target] {
+  outline: 2px solid var(--color-text-link, Highlight);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--color-text-link, Highlight) 12%, transparent);
+  border-radius: 6px;
+}
+
+.cxh-tree-drop-status:not([hidden]) {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  z-index: 10000;
+  padding: 6px 10px;
+  color: var(--color-text-primary, CanvasText);
+  background: var(--color-background-surface, Canvas);
+  border: 1px solid var(--color-border-default, color-mix(in srgb, currentColor 16%, transparent));
+  border-radius: 8px;
+  font-size: 12px;
+  pointer-events: none;
+}
