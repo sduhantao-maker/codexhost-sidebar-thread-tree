@@ -2720,6 +2720,60 @@ describe("Desktop's native unread state", () => {
     expect(drawnRow(parent.item, "child")?.querySelector(".cxh-tree-status")).toBeNull();
   });
 
+  it("pauses running indicators outside the scrollport and releases them on fold and teardown", () => {
+    const observed = new Set<Element>();
+    let intersect!: (target: Element, isIntersecting: boolean) => void;
+    class Observer {
+      constructor(callback: (entries: { target: Element; isIntersecting: boolean }[]) => void) {
+        intersect = (target, isIntersecting) => callback([{ target, isIntersecting }]);
+      }
+      observe(target: Element) {
+        observed.add(target);
+      }
+      unobserve(target: Element) {
+        observed.delete(target);
+      }
+      disconnect() {
+        observed.clear();
+      }
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    try {
+      const { harness, list } = setup("en");
+      const parent = makeListRow(list, "parent", "Parent");
+      harness.setRows([parent.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { run: "parent", wait: "parent" },
+        nodes: {
+          parent: makeNode(PI, "idle", "Parent"),
+          run: makeNode(CODEX, "running", "Run"),
+          wait: makeNode(CODEX, "waiting", "Wait"),
+        },
+      });
+      const toggle = must(
+        parent.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_TOGGLE_ATTRIBUTE}]`),
+      );
+      toggle.click();
+      const status = must(drawnRow(parent.item, "run")?.querySelector(".cxh-tree-status"));
+      expect([...observed]).toEqual([status]);
+      intersect(status, false);
+      expect(status.hasAttribute("data-offscreen")).toBe(true);
+      expect(status.getAttribute("data-status")).toBe("running");
+      intersect(status, true);
+      expect(status.hasAttribute("data-offscreen")).toBe(false);
+      toggle.click();
+      expect(observed.size).toBe(0);
+      toggle.click();
+      expect(observed.size).toBe(1);
+      harness.abortFromHost();
+      expect(observed.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows a running or waiting Thread's state instead of its unread mark", async () => {
     const { harness, list } = setup("en");
     const parent = makeListRow(list, "parent", "Parent");

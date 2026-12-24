@@ -119,16 +119,16 @@ describe("the color of the way to the open Thread", () => {
       expect(text).not.toMatch(/\b35\b/u);
     }
     // Nor does anything else in src.
-    const sources = (dir: URL): string[] =>
+    const sources = (dir: URL): URL[] =>
       readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
         entry.isDirectory()
           ? sources(new URL(`${entry.name}/`, dir))
-          : [new URL(entry.name, dir).pathname],
+          : [new URL(entry.name, dir)],
       );
     const writing = sources(new URL("../src/", import.meta.url)).filter((file) =>
       /\b35\b/u.test(readFileSync(file, "utf8")),
     );
-    expect(writing.map((file) => file.replace(/^.*\/src\//u, "src/"))).toEqual([
+    expect(writing.map((file) => file.pathname.replace(/^.*\/src\//u, "src/"))).toEqual([
       "src/path-color.ts",
     ]);
   });

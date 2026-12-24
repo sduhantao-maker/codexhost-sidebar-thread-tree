@@ -532,6 +532,15 @@ export function activate(
   let disposed = false;
   const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
   const roles = observeDesktopRoles(ObserverCtor, () => scheduleApply());
+  const runningIndicators = new Set<Element>();
+  // Observe the fixed status slot, not the rotating SVG inside it.
+  const spinnerObserver = view.IntersectionObserver
+    ? new view.IntersectionObserver((entries) => {
+        for (const { target, isIntersecting } of entries) {
+          if (runningIndicators.has(target)) target.toggleAttribute("data-offscreen", !isIntersecting);
+        }
+      })
+    : null;
   const inert = createSidebarThreadTreeInert(api.id);
   let observedRows: readonly DesktopSidebarRow[] = [];
   /** Every sidebar, and every list of a reported row outside one: wherever rows are hidden. */
@@ -843,6 +852,11 @@ export function activate(
   // A row press only opens: on the Web it also folds the open Thread, but on Desktop the first
   // press of a double-click on the open row's title is the start of a rename.
   const handlers: SidebarThreadTreeHandlers = {
+    observeRunning(indicator) {
+      if (!spinnerObserver) return;
+      runningIndicators.add(indicator);
+      spinnerObserver.observe(indicator);
+    },
     toggle,
     open: navigate,
     native: nativeRow,
@@ -1333,6 +1347,11 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
     lastTouchedRows = touched;
+    for (const indicator of runningIndicators) {
+      if (indicator.isConnected) continue;
+      spinnerObserver?.unobserve(indicator);
+      runningIndicators.delete(indicator);
+    }
     syncInert();
     syncObserverScope();
   };
@@ -1589,6 +1608,8 @@ export function activate(
   };
 
   const disconnectObservers = (): void => {
+    spinnerObserver?.disconnect();
+    runningIndicators.clear();
     roles.disconnect();
     sidebarObserver?.disconnect();
     inert.clearSelfMutations();

@@ -2078,6 +2078,14 @@
       SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE
     ) ?? null : null;
     container.replaceChildren(...build());
+    const observeRunning = currentHandlers.get(container)?.observeRunning;
+    if (observeRunning) {
+      for (const indicator of container.querySelectorAll(
+        `.${SIDEBAR_TREE_STATUS_CLASS}[data-status="running"]`
+      )) {
+        observeRunning(indicator);
+      }
+    }
     if (focusedFold !== null) {
       for (const fold of container.querySelectorAll(
         `[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`
@@ -2598,6 +2606,12 @@
     let disposed = false;
     const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
     const roles = observeDesktopRoles(ObserverCtor, () => scheduleApply());
+    const runningIndicators = /* @__PURE__ */ new Set();
+    const spinnerObserver = view.IntersectionObserver ? new view.IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (runningIndicators.has(target)) target.toggleAttribute("data-offscreen", !isIntersecting);
+      }
+    }) : null;
     const inert = createSidebarThreadTreeInert(api.id);
     let observedRows = [];
     const syncInert = () => {
@@ -2821,6 +2835,11 @@
       }
     };
     const handlers = {
+      observeRunning(indicator) {
+        if (!spinnerObserver) return;
+        runningIndicators.add(indicator);
+        spinnerObserver.observe(indicator);
+      },
       toggle,
       open: navigate,
       native: nativeRow,
@@ -3193,6 +3212,11 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
+      for (const indicator of runningIndicators) {
+        if (indicator.isConnected) continue;
+        spinnerObserver?.unobserve(indicator);
+        runningIndicators.delete(indicator);
+      }
       syncInert();
       syncObserverScope();
     };
@@ -3380,6 +3404,8 @@
       }
     };
     const disconnectObservers = () => {
+      spinnerObserver?.disconnect();
+      runningIndicators.clear();
       roles.disconnect();
       sidebarObserver?.disconnect();
       inert.clearSelfMutations();

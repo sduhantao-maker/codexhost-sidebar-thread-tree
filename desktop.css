@@ -358,6 +358,10 @@ button.cxh-tree-identity {
   animation: cxh-tree-spin 1s linear infinite;
 }
 
+.cxh-tree-status[data-status="running"][data-offscreen] > svg {
+  animation-play-state: paused;
+}
+
 .cxh-tree-status[data-status="pending"]::before {
   content: "";
   width: 8px;

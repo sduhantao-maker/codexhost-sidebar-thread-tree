@@ -221,6 +221,7 @@ export interface SidebarThreadTreeLabels {
 }
 
 export interface SidebarThreadTreeHandlers {
+  observeRunning?(indicator: Element): void;
   /**
    * `source` is the element the user acted on, so motion can follow its list. With `wholeTree`,
    * every Thread below that has Threads of its own expands or collapses along with `threadId`;
@@ -1555,6 +1556,15 @@ function rebuild(container: HTMLElement, presentation: string, build: () => Node
         ) ?? null)
       : null;
   container.replaceChildren(...build());
+  // Only newly drawn rows need registration, not every sidebar refresh.
+  const observeRunning = currentHandlers.get(container)?.observeRunning;
+  if (observeRunning) {
+    for (const indicator of container.querySelectorAll(
+      `.${SIDEBAR_TREE_STATUS_CLASS}[data-status="running"]`,
+    )) {
+      observeRunning(indicator);
+    }
+  }
   if (focusedFold !== null) {
     for (const fold of container.querySelectorAll<HTMLElement>(
       `[${SIDEBAR_TREE_HANDOFF_FOLD_ATTRIBUTE}]`,
