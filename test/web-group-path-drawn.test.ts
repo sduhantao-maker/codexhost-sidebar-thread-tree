@@ -175,11 +175,13 @@ function drawnGroup(spec: Spec): { item: HTMLElement; fold: HTMLElement; row: HT
 /** Web's sidebar, with the lists given, in the order given. */
 function sidebar(...lists: readonly HTMLElement[][]): HTMLElement {
   const region = div("", { "data-cx-region": "sidebar" });
+  const tree = div("", { role: "tree" });
   for (const items of lists) {
     const list = div("", { role: "group" });
     list.append(...items);
-    region.append(list);
+    tree.append(list);
   }
+  region.append(tree);
   document.body.append(region);
   return region;
 }
@@ -583,5 +585,72 @@ describe("the group chat the extension draws, as drawn by web.css", () => {
     start(null);
     await settle();
     expect(new Set(Object.values(paints(item)))).toEqual(new Set(["full"]));
+  });
+
+  it("raises plugin-drawn group member, group handoff copy, former-seat fold and former-seat row guides above rows", async () => {
+    const codexhost061StackCss = `
+[role="treeitem"] {
+  position: relative;
+  z-index: 1;
+}
+.children[data-thread-guide]:has(> .branch)::before,
+.children[data-thread-guide] > .branch::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+}
+`;
+    const { item } = drawnGroup({
+      members: MEMBERS,
+      former: [["f1", [["f1-kid"]]], ["f2"]],
+    });
+    const other = branch(OTHER);
+    sidebar([item, other]);
+    const web = start("m2");
+    await settle();
+
+    for (const openId of ["m2", "solo-kid"] as const) {
+      await web.open(openId);
+      const pseudo = usePseudoPaint(`${WEB_CSS}\n${codexhost061StackCss}`);
+      try {
+        const rowLevel = Number(
+          getComputedStyle(must(item.querySelector('[role="treeitem"]'), "row")).zIndex,
+        );
+        expect(rowLevel).toBe(1);
+
+        const member1 = must(item.querySelector('.cxh-group-member[data-thread="m1"]'), "member m1");
+        const member3 = must(item.querySelector('.cxh-group-member[data-thread="m3"]'), "member m3");
+        const groupHandoffCopy = must(
+          item.querySelector('[data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]'),
+          "group handoff older copy",
+        );
+        const formerSection = must(item.querySelector(".cxh-group-former"), "former section");
+        const formerFold = must(
+          item.querySelector('.cxh-group-former[data-expanded="true"] > .cxh-group-former-fold'),
+          "expanded former fold",
+        );
+        const formerRow1 = must(item.querySelector('.cxh-group-former-row[data-thread="f1"]'), "former row f1");
+        const formerRow2 = must(item.querySelector('.cxh-group-former-row[data-thread="f2"]'), "former row f2");
+
+        for (const [label, el] of [
+          [`drawn group member (${openId})`, member1],
+          [`last drawn group member (${openId})`, member3],
+          [`group-level handoff older copy (${openId})`, groupHandoffCopy],
+          [`expanded former-seat fold (${openId})`, formerFold],
+          [`former-seat row (${openId})`, formerRow1],
+          [`last former-seat row (${openId})`, formerRow2],
+        ] as const) {
+          expect(Number(pseudo.level(el, "before")), label).toBeGreaterThan(rowLevel);
+        }
+
+        // Collapsed former-seat fold draws no stem and stays unset.
+        formerSection.setAttribute("data-expanded", "false");
+        expect(pseudo.level(formerFold, "before"), `collapsed former fold (${openId})`).toBe("auto");
+        formerSection.setAttribute("data-expanded", "true");
+      } finally {
+        pseudo.remove();
+      }
+    }
   });
 });

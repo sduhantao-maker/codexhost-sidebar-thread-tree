@@ -132,7 +132,6 @@
   position: absolute;
   inset-inline-start: var(--cxh-guide-x, 15.5px);
   pointer-events: none;
-  z-index: 1;
   background: var(--cxh-tone, var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent)));
 }
 
@@ -1178,7 +1177,6 @@ body[data-ds-dark-theme] .cxh-seat-badge {
   bottom: -2px;
   width: var(--cxh-elbow-w, 10px);
   pointer-events: none;
-  z-index: 1;
   background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
   mask:
     linear-gradient(transparent var(--cxh-stem-start, 0px), black 0) 0 0 / 1px 100% no-repeat,
@@ -1247,7 +1245,6 @@ body[data-ds-dark-theme] .cxh-seat-badge {
   bottom: -2px;
   width: 1px;
   pointer-events: none;
-  z-index: 1;
   background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
 }
 
@@ -1321,7 +1318,6 @@ body[data-ds-dark-theme] .cxh-seat-badge {
   bottom: -2px;
   width: var(--cxh-elbow-w, 10px);
   pointer-events: none;
-  z-index: 1;
   background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
   mask:
     linear-gradient(black, black) 0 0 / 1px 100% no-repeat,
@@ -1366,7 +1362,6 @@ body[data-ds-dark-theme] .cxh-seat-badge {
   height: 8px;
   width: var(--cxh-elbow-w, 10px);
   pointer-events: none;
-  z-index: 1;
   background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
   mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
     0 0 / 100% 8px no-repeat;
@@ -1388,6 +1383,27 @@ body[data-ds-dark-theme] .cxh-seat-badge {
 .cxh-native-group-former .cxh-group-former-fold::before,
 .cxh-native-group-former .cxh-group-former-row::before {
   display: none;
+}
+
+/*
+ * Paint every tree guide above the rows it runs past. codexhost gives both a guide's ::before and
+ * the row that follows it in the DOM z-index: 1, so a selected, menu-open or focused row's opaque
+ * surface covers the line. Web's sidebar list isolates its own stacking context and no resting
+ * item inside it sits at 2. Scoping Web's two guide selectors to `[data-cx-region="sidebar"]
+ * [role="tree"]` (both present since codexhost 0.24) gives them (0,4,1) and (0,5,1), strictly
+ * above codexhost's (0,3,1) rules regardless of stylesheet order, and covers uncolored trees too.
+ */
+[data-cx-region="sidebar"] [role="tree"] [role="group"][data-thread-guide]::before,
+[data-cx-region="sidebar"]
+  [role="tree"]
+  [role="group"][data-thread-guide]
+  > :is([data-thread-branch], [data-cxh-raised-seat], [data-thread])::before,
+[data-cxh-level="child"][data-cxh-lead]::before,
+[data-cxh-guides] > [data-cxh-sibling="older"]::before,
+.cxh-group-member::before,
+.cxh-group-former[data-expanded="true"] > .cxh-group-former-fold::before,
+.cxh-group-former-row::before {
+  z-index: 2;
 }
 
 /*

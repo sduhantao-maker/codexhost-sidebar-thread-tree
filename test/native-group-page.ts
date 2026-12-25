@@ -353,6 +353,7 @@ export function sidebar048(options: {
     region.append(pane);
   }
 
+  const sessionsTree = element('<div role="tree" aria-label="会话"></div>');
   if (options.pinned) {
     const pinnedHolder = element(
       '<div data-sidebar-pinned="true"><div role="group" aria-label="置顶" class="pinnedList"></div></div>',
@@ -373,7 +374,7 @@ export function sidebar048(options: {
       registerTree(branch, pinnedBranches);
       list.append(branch);
     }
-    region.append(pinnedHolder);
+    sessionsTree.append(pinnedHolder);
   }
 
   if (options.groupChats) {
@@ -391,7 +392,7 @@ export function sidebar048(options: {
         ),
       );
     }
-    region.append(section);
+    sessionsTree.append(section);
   }
 
   const recent = element(
@@ -423,7 +424,8 @@ export function sidebar048(options: {
   recentList.append(
     element('<button type="button" data-row-key="overflow:" tabindex="-1">展开显示</button>'),
   );
-  region.append(recent);
+  sessionsTree.append(recent);
+  region.append(sessionsTree);
   document.body.append(region);
 
   return {

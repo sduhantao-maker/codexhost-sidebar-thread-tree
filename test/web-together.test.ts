@@ -12,6 +12,7 @@ import {
 import { WEB_HANDOFF_FOLDS_KEY } from "../src/web/handoff-web.js";
 import { activate } from "../src/web/index.js";
 import { afterFrames as settle } from "./after-frames.js";
+import { usePseudoPaint } from "./pseudo-paint.js";
 
 /**
  * The extension's three parts on Web together: handoff groups (handoff-web.ts), the way to the open
@@ -150,9 +151,12 @@ function rowHtml(thread: WebThread, style: TreeStyle): string {
 function webSidebar(trees: readonly WebThread[], style: TreeStyle = "summary") {
   const region = document.createElement("div");
   region.setAttribute("data-cx-region", "sidebar");
+  const tree = document.createElement("div");
+  tree.setAttribute("role", "tree");
   const list = document.createElement("div");
   list.setAttribute("role", "group");
-  region.append(list);
+  tree.append(list);
+  region.append(tree);
   document.body.append(region);
   const presses: string[] = [];
 
@@ -1258,6 +1262,75 @@ describe("handoffs between children of one parent on Web", () => {
     expect(
       find((selector) => selector.includes('[data-cxh-sibling="older"]') && selector.includes('[data-cxh-path="turn"]')).join(),
     ).toContain("var(--cxh-path)");
+  });
+
+  it("raises the child handoff lead stem and older copy guide above rows alongside codexhost's guides", async () => {
+    const codexhost061StackCss = `
+.sessionRow {
+  position: relative;
+  z-index: 1;
+}
+.children[data-thread-guide]:has(> .branch)::before,
+.children[data-thread-guide] > .branch::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+}
+`;
+    const web = webSidebar([
+      { id: "p", expanded: true, children: ["a2", "a3", "a1"].map((id) => must(CHILDREN[id], id)) },
+      { id: "other", expanded: true, children: [{ id: "other-kid" }] },
+    ]);
+    layOut(web.list, placeIn(web.list));
+    webApi(
+      tree(
+        ["p", "a1", "a2", "a3", "other", "other-kid"],
+        A2_CONTINUES_A1,
+        { ...P_PARENTS, "other-kid": "other" },
+      ),
+      { open: "a1" },
+    );
+    await settle();
+
+    const handoff = must(
+      web.branch("a2").querySelector<HTMLElement>(':scope > .cxh-handoff[data-cxh-level="child"]'),
+      "child handoff group",
+    );
+    expect(handoff.hasAttribute("data-cxh-lead")).toBe(true);
+    expect(handoff.hasAttribute("data-cxh-guides")).toBe(true);
+    const olderCopy = must(
+      handoff.querySelector<HTMLElement>(':scope > [data-cxh-sibling="older"]'),
+      "older handoff copy",
+    );
+    const pGroup = must(
+      web.branch("p").querySelector<HTMLElement>(':scope > [role="group"][data-thread-guide]'),
+      "p's children",
+    );
+    const otherGroup = must(
+      web.branch("other").querySelector<HTMLElement>(':scope > [role="group"][data-thread-guide]'),
+      "other's children",
+    );
+    expect(way(web.branch("other"))).toEqual([]);
+
+    const pseudo = usePseudoPaint(`${WEB_CSS}\n${codexhost061StackCss}`);
+    try {
+      const rowLevel = Number(getComputedStyle(web.row("a2")).zIndex);
+      expect(rowLevel).toBe(1);
+      for (const [label, el] of [
+        ["child handoff lead stem", handoff],
+        ["child handoff older copy", olderCopy],
+        ["colored parent-to-child stem", pGroup],
+        ["colored host branch", web.branch("a2")],
+        ["colored sibling branch", web.branch("a3")],
+        ["uncolored parent-to-child stem", otherGroup],
+        ["uncolored child branch", web.branch("other-kid")],
+      ] as const) {
+        expect(Number(pseudo.level(el, "before")), label).toBeGreaterThan(rowLevel);
+      }
+    } finally {
+      pseudo.remove();
+    }
   });
 
   it("leaves Web's tree exactly as it was when turned off", async () => {

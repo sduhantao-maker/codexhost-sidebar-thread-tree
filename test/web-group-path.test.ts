@@ -718,3 +718,120 @@ describe("the group chat as drawn by web.css", () => {
     expect(new Set(Object.values(found))).toEqual(new Set(["full"]));
   });
 });
+
+/**
+ * codexhost 0.61's real guide and row stacking rules (ThreadTreeControls.module.css,
+ * Rows.module.css, GroupSidebar.module.css). Placed after web.css so web.css only wins when its
+ * selectors have strictly higher specificity.
+ */
+const CODEXHOST_061_STACK_CSS = `
+.sessionRow,
+.groupRow {
+  position: relative;
+  z-index: 1;
+}
+.children[data-thread-guide]:has(> .branch)::before,
+.children[data-thread-guide] > .branch::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+}
+`;
+
+describe("guide stacking above rows in web.css", () => {
+  it("raises codexhost's parent-to-child stem and branch guides above rows, for both colored and uncolored trees", async () => {
+    const s = await scenario();
+    await s.open("cora-kid");
+    // solo belongs to no group and is not open: its guides stay uncolored.
+    expect(marked(s.solo())).toBe(0);
+
+    const pseudo = usePseudoPaint(`${WEB_CSS}\n${CODEXHOST_061_STACK_CSS}`);
+    try {
+      const sessionRowLevel = Number(
+        getComputedStyle(must(s.group().querySelector(".sessionRow"), "session row")).zIndex,
+      );
+      const groupRowLevel = Number(
+        getComputedStyle(must(s.group().querySelector(".groupRow"), "group row")).zIndex,
+      );
+      expect(sessionRowLevel).toBe(1);
+      expect(groupRowLevel).toBe(1);
+
+      const trunk = must(
+        s.group().querySelector(':scope > [role="group"][data-thread-guide]'),
+        "group trunk",
+      );
+      const coraGroup = must(
+        s.group().querySelector('[data-thread-branch="cora"] > [role="group"][data-thread-guide]'),
+        "cora's children",
+      );
+      const soloGroup = must(
+        s.solo().querySelector(':scope > [role="group"][data-thread-guide]'),
+        "solo's children",
+      );
+      const atlas = must(s.group().querySelector('[data-thread-branch="atlas"]'), "atlas");
+      const cora = must(s.group().querySelector('[data-thread-branch="cora"]'), "cora");
+      const coraKid = must(s.group().querySelector('[data-thread-branch="cora-kid"]'), "cora-kid");
+      const soloKid = must(s.solo().querySelector('[data-thread-branch="solo-kid"]'), "solo-kid");
+
+      for (const [label, el] of [
+        ["colored group trunk stem", trunk],
+        ["colored member children stem", coraGroup],
+        ["uncolored tree children stem", soloGroup],
+        ["colored group member branch", atlas],
+        ["colored parent branch", cora],
+        ["colored child branch", coraKid],
+        ["uncolored tree branch", soloKid],
+      ] as const) {
+        expect(Number(pseudo.level(el, "before")), label).toBeGreaterThan(sessionRowLevel);
+      }
+    } finally {
+      pseudo.remove();
+    }
+  });
+
+  it("raises lifted seats and items of a lifted seat's tree above rows despite codexhost's .branch rule", async () => {
+    const s = await scenario();
+    must(
+      s.group().querySelector<HTMLElement>('[data-cxh-raised-seat="ember"] [data-cxh-nested-toggle]'),
+      "toggle of the lifted seat's tree",
+    ).click();
+    await settle();
+
+    for (const openId of ["ember-kid", "solo-kid"] as const) {
+      await s.open(openId);
+      const pseudo = usePseudoPaint(`${WEB_CSS}\n${CODEXHOST_061_STACK_CSS}`);
+      try {
+        const rowLevel = Number(
+          getComputedStyle(must(s.group().querySelector(".sessionRow"), "session row")).zIndex,
+        );
+        expect(rowLevel).toBe(1);
+        const raised = must(
+          s.group().querySelector('[data-cxh-raised-seat="ember"]'),
+          "lifted seat ember",
+        );
+        const nestedGroup = must(
+          raised.querySelector('[data-cxh-nested-children][role="group"][data-thread-guide]'),
+          "lifted seat's children group",
+        );
+        const nestedItem = must(
+          nestedGroup.querySelector(':scope > [data-thread="ember-kid"]'),
+          "lifted seat's child item",
+        );
+        expect(raised.classList.contains("branch")).toBe(true);
+        expect(nestedGroup.classList.contains("children")).toBe(true);
+        expect(nestedItem.classList.contains("branch")).toBe(true);
+
+        for (const [label, el] of [
+          [`lifted seat (${openId})`, raised],
+          [`lifted seat children stem (${openId})`, nestedGroup],
+          [`lifted seat child item (${openId})`, nestedItem],
+        ] as const) {
+          expect(Number(pseudo.level(el, "before")), label).toBeGreaterThan(rowLevel);
+        }
+      } finally {
+        pseudo.remove();
+      }
+    }
+  });
+});

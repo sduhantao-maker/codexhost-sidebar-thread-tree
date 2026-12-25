@@ -104,26 +104,31 @@ export function probedStylesheet(css: string): string {
  * Puts `css` in the document, cascaded for its pseudo-elements, until `remove` is called.
  * `paint(element, pseudo)` is the background the browser gives that pseudo-element of `element`,
  * with every `var()` filled in, or `none` when no rule draws it.
+ * `level(element, pseudo)` is the winning `z-index` for that pseudo-element, or `auto` when none
+ * applies.
  */
 export function usePseudoPaint(css: string): {
   paint(element: Element, pseudo: Pseudo): string;
+  level(element: Element, pseudo: Pseudo): string;
   remove(): void;
 } {
   const style = document.createElement("style");
   style.setAttribute("data-pseudo-paint", "");
   style.textContent = probedStylesheet(css);
   document.head.append(style);
+  const read = (element: Element, pseudo: Pseudo, property: string): string => {
+    const probe = document.createElement("i");
+    probe.setAttribute(PROBE, pseudo);
+    element.append(probe);
+    try {
+      return resolve(getComputedStyle(probe).getPropertyValue(property), probe);
+    } finally {
+      probe.remove();
+    }
+  };
   return {
-    paint(element, pseudo) {
-      const probe = document.createElement("i");
-      probe.setAttribute(PROBE, pseudo);
-      element.append(probe);
-      try {
-        return resolve(getComputedStyle(probe).getPropertyValue(PAINT), probe);
-      } finally {
-        probe.remove();
-      }
-    },
+    paint: (element, pseudo) => read(element, pseudo, PAINT),
+    level: (element, pseudo) => read(element, pseudo, "z-index") || "auto",
     remove: () => style.remove(),
   };
 }
