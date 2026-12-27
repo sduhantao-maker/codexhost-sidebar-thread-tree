@@ -2770,27 +2770,44 @@ function activateWebHandoffs(api, options = {}) {
     if (status === "warning") return "pending";
     return status === "done" ? "unread" : null;
   };
-  const treeNodeInfo = (threadId) => {
-    if (Object.hasOwn(handoffs.threads, threadId)) return handoffs.threads[threadId];
-    const nodes = latestTree?.nodes;
-    const node = isRecord2(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
+  const readNodeInfo = (node) => {
     if (!isRecord2(node)) return void 0;
     const result = {};
     if (typeof node.title === "string" && node.title.trim().length > 0) result.title = node.title;
     if (typeof node.harnessId === "string" && node.harnessId.trim().length > 0)
       result.agent = node.harnessId;
-    if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+    if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs) && node.updatedAtMs >= 0)
       result.updatedAt = node.updatedAtMs;
     if (node.archived === true) result.archived = true;
     return result;
   };
-  const updatedAtOf = (threadId) => {
+  const groupThreadSummaryOf = (snapshot, threadId) => {
+    const groupThreads = snapshot?.threads;
+    if (!isRecord2(groupThreads) || !Object.hasOwn(groupThreads, threadId)) return void 0;
+    const summary = groupThreads[threadId];
+    return isRecord2(summary) ? summary : void 0;
+  };
+  const treeNodeInfo = (threadId, groupSnapshot) => {
+    if (Object.hasOwn(handoffs.threads, threadId)) return handoffs.threads[threadId];
     const nodes = latestTree?.nodes;
-    const node = isRecord2(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : void 0;
-    if (isRecord2(node) && typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
-      return node.updatedAtMs;
+    if (isRecord2(nodes) && Object.hasOwn(nodes, threadId) && isRecord2(nodes[threadId])) {
+      return readNodeInfo(nodes[threadId]);
+    }
+    return readNodeInfo(groupThreadSummaryOf(groupSnapshot, threadId));
+  };
+  const updatedAtOf = (threadId, groupSnapshot) => {
+    const nodes = latestTree?.nodes;
+    const hasTreeNode = isRecord2(nodes) && Object.hasOwn(nodes, threadId) && isRecord2(nodes[threadId]);
+    if (hasTreeNode) {
+      const node = nodes[threadId];
+      if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+        return node.updatedAtMs;
+    }
     const fromHandoffs = Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId]?.updatedAt : void 0;
-    return typeof fromHandoffs === "number" && Number.isFinite(fromHandoffs) ? fromHandoffs : void 0;
+    if (typeof fromHandoffs === "number" && Number.isFinite(fromHandoffs)) return fromHandoffs;
+    if (hasTreeNode) return void 0;
+    const summary = groupThreadSummaryOf(groupSnapshot, threadId);
+    return summary && typeof summary.updatedAtMs === "number" && Number.isFinite(summary.updatedAtMs) && summary.updatedAtMs >= 0 ? summary.updatedAtMs : void 0;
   };
   const titleOf = (threadId, native, info) => {
     const described = info(threadId);
@@ -2828,7 +2845,9 @@ function activateWebHandoffs(api, options = {}) {
     const seatHistoryActive = Boolean(
       groupContext?.hasWatchGroups && groupContext.enabled && groupContext.snapshot !== null
     );
-    const info = (threadId) => seatHistoryActive ? treeNodeInfo(threadId) : Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
+    const groupSnapshot = seatHistoryActive ? groupContext?.snapshot ?? null : null;
+    const info = (threadId) => seatHistoryActive ? treeNodeInfo(threadId, groupSnapshot) : Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
+    const seatUpdatedAtOf = (threadId) => updatedAtOf(threadId, groupSnapshot);
     const corroborated = new Set(handoffs.corroborated);
     const describable = (threadId) => {
       const described = info(threadId);
@@ -3537,7 +3556,7 @@ function activateWebHandoffs(api, options = {}) {
                 consumed.add(id);
                 bucket.entries.push({
                   threadId: id,
-                  updatedAtMs: placeholder ? void 0 : updatedAtOf(id),
+                  updatedAtMs: placeholder ? void 0 : seatUpdatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
                   placeholder
@@ -3555,7 +3574,7 @@ function activateWebHandoffs(api, options = {}) {
                 consumed.add(id);
                 listForRoom.push({
                   threadId: id,
-                  updatedAtMs: placeholder ? void 0 : updatedAtOf(id),
+                  updatedAtMs: placeholder ? void 0 : seatUpdatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
                   placeholder
@@ -3588,7 +3607,7 @@ function activateWebHandoffs(api, options = {}) {
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: placeholder ? void 0 : updatedAtOf(id),
+                updatedAtMs: placeholder ? void 0 : seatUpdatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
                 placeholder
@@ -3622,7 +3641,7 @@ function activateWebHandoffs(api, options = {}) {
               placedConsumed.add(id);
               listForRoom.push({
                 threadId: id,
-                updatedAtMs: placeholder ? void 0 : updatedAtOf(id),
+                updatedAtMs: placeholder ? void 0 : seatUpdatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
                 placeholder
@@ -3664,7 +3683,7 @@ function activateWebHandoffs(api, options = {}) {
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: seatUpdatedAtOf(id),
                 historyOrder: parsed.maxHistoryOrder + 1,
                 chainOrder: idx
               });
@@ -3706,7 +3725,7 @@ function activateWebHandoffs(api, options = {}) {
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: seatUpdatedAtOf(id),
                 historyOrder: parsed.maxHistoryOrder + 1,
                 chainOrder: idx
               });
@@ -3724,7 +3743,7 @@ function activateWebHandoffs(api, options = {}) {
             consumed.add(id);
             bucket.entries.push({
               threadId: id,
-              updatedAtMs: updatedAtOf(id),
+              updatedAtMs: seatUpdatedAtOf(id),
               historyOrder: parsed.maxHistoryOrder + 1,
               chainOrder: idx
             });

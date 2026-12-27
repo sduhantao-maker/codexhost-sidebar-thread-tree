@@ -85,7 +85,7 @@ export const threadTreeSnapshotSchema = z
   );
 export type ThreadTreeSnapshot = z.infer<typeof threadTreeSnapshotSchema>;
 
-/** `packages/shared-contracts/src/thread-groups-watch.ts` (codexhost 0.47.0 and later). */
+/** `packages/shared-contracts/src/thread-groups-watch.ts` (codexhost 0.47.0+; `threads` in 0.60.0+). */
 export const threadGroupSummarySchema = z.strictObject({
   roomId: opaqueIdSchema,
   title: z.string(),
@@ -117,6 +117,8 @@ export const threadGroupsSnapshotSchema = z.strictObject({
   groups: z.record(opaqueIdSchema, threadGroupSummarySchema),
   memberships: z.record(opaqueIdSchema, z.array(threadGroupMembershipSchema)),
   formerMemberships: z.record(opaqueIdSchema, z.array(threadGroupFormerMembershipSchema)).optional(),
+  /** Current and former local seat Threads, including those without a tree edge (codexhost 0.60.0+). */
+  threads: z.record(opaqueIdSchema, threadTreeNodeSchema).optional(),
 });
 export type ThreadGroupsSnapshot = z.infer<typeof threadGroupsSnapshotSchema>;
 

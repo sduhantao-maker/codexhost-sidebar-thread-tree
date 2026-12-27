@@ -1,4 +1,5 @@
 import type {
+  ThreadGroupsSnapshot,
   ThreadTreeSnapshot,
   WebExtensionApi,
   WebExtensionMount,
@@ -1245,33 +1246,74 @@ export function activateWebHandoffs(
     return status === "done" ? "unread" : null;
   };
 
-  /** Thread metadata from merged handoffs, falling back to `latestTree.nodes` for seat-history rows. */
-  const treeNodeInfo = (threadId: string): HandoffThreadInfo | undefined => {
-    if (Object.hasOwn(handoffs.threads, threadId)) return handoffs.threads[threadId];
-    const nodes: unknown = latestTree?.nodes;
-    const node = isRecord(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
+  /** Extracts display metadata (never live `status`) from a `watchTree` node or `watchGroups.threads` summary. */
+  const readNodeInfo = (node: unknown): HandoffThreadInfo | undefined => {
     if (!isRecord(node)) return undefined;
     const result: HandoffThreadInfo = {};
     if (typeof node.title === "string" && node.title.trim().length > 0) result.title = node.title;
     if (typeof node.harnessId === "string" && node.harnessId.trim().length > 0)
       result.agent = node.harnessId;
-    if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+    if (
+      typeof node.updatedAtMs === "number" &&
+      Number.isFinite(node.updatedAtMs) &&
+      node.updatedAtMs >= 0
+    )
       result.updatedAt = node.updatedAtMs;
     if (node.archived === true) result.archived = true;
     return result;
   };
 
-  /** Activity timestamp from `watchTree.nodes` (or external handoff endpoints). */
-  const updatedAtOf = (threadId: string): number | undefined => {
+  const groupThreadSummaryOf = (
+    snapshot: ThreadGroupsSnapshot | null | undefined,
+    threadId: string,
+  ): Record<string, unknown> | undefined => {
+    const groupThreads: unknown = snapshot?.threads;
+    if (!isRecord(groupThreads) || !Object.hasOwn(groupThreads, threadId)) return undefined;
+    const summary = groupThreads[threadId];
+    return isRecord(summary) ? summary : undefined;
+  };
+
+  /**
+   * Thread metadata for seat-history rows in strict priority order:
+   * merged handoffs (`watchTree` / external links) > `watchTree.nodes` > `watchGroups.threads`.
+   * Live `status` is never read from `watchGroups.threads`.
+   */
+  const treeNodeInfo = (
+    threadId: string,
+    groupSnapshot?: ThreadGroupsSnapshot | null,
+  ): HandoffThreadInfo | undefined => {
+    if (Object.hasOwn(handoffs.threads, threadId)) return handoffs.threads[threadId];
     const nodes: unknown = latestTree?.nodes;
-    const node = isRecord(nodes) && Object.hasOwn(nodes, threadId) ? nodes[threadId] : undefined;
-    if (isRecord(node) && typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
-      return node.updatedAtMs;
+    if (isRecord(nodes) && Object.hasOwn(nodes, threadId) && isRecord(nodes[threadId])) {
+      return readNodeInfo(nodes[threadId]);
+    }
+    return readNodeInfo(groupThreadSummaryOf(groupSnapshot, threadId));
+  };
+
+  /** Activity timestamp: `watchTree.nodes` > merged handoffs > `watchGroups.threads` (when absent from `watchTree`). */
+  const updatedAtOf = (
+    threadId: string,
+    groupSnapshot?: ThreadGroupsSnapshot | null,
+  ): number | undefined => {
+    const nodes: unknown = latestTree?.nodes;
+    const hasTreeNode =
+      isRecord(nodes) && Object.hasOwn(nodes, threadId) && isRecord(nodes[threadId]);
+    if (hasTreeNode) {
+      const node = nodes[threadId] as Record<string, unknown>;
+      if (typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs))
+        return node.updatedAtMs;
+    }
     const fromHandoffs = Object.hasOwn(handoffs.threads, threadId)
       ? handoffs.threads[threadId]?.updatedAt
       : undefined;
-    return typeof fromHandoffs === "number" && Number.isFinite(fromHandoffs)
-      ? fromHandoffs
+    if (typeof fromHandoffs === "number" && Number.isFinite(fromHandoffs)) return fromHandoffs;
+    if (hasTreeNode) return undefined;
+    const summary = groupThreadSummaryOf(groupSnapshot, threadId);
+    return summary &&
+      typeof summary.updatedAtMs === "number" &&
+      Number.isFinite(summary.updatedAtMs) &&
+      summary.updatedAtMs >= 0
+      ? summary.updatedAtMs
       : undefined;
   };
 
@@ -1334,13 +1376,17 @@ export function activateWebHandoffs(
     const seatHistoryActive = Boolean(
       groupContext?.hasWatchGroups && groupContext.enabled && groupContext.snapshot !== null,
     );
-    // Threads Web shows in no list are drawn from what the Thread tree or link snapshot says of them.
+    const groupSnapshot = seatHistoryActive ? (groupContext?.snapshot ?? null) : null;
+    // Threads Web shows in no list are drawn from what the Thread tree, link snapshot, or
+    // `watchGroups.threads` summary says of them.
     const info = (threadId: string): HandoffThreadInfo | undefined =>
       seatHistoryActive
-        ? treeNodeInfo(threadId)
+        ? treeNodeInfo(threadId, groupSnapshot)
         : Object.hasOwn(handoffs.threads, threadId)
           ? handoffs.threads[threadId]
           : undefined;
+    const seatUpdatedAtOf = (threadId: string): number | undefined =>
+      updatedAtOf(threadId, groupSnapshot);
     const corroborated = new Set(handoffs.corroborated);
     /** Whether a row can be drawn for a Thread: it is not archived, and has a title or a witness. */
     const describable = (threadId: string): boolean => {
@@ -2270,7 +2316,7 @@ export function activateWebHandoffs(
                 consumed.add(id);
                 bucket.entries.push({
                   threadId: id,
-                  updatedAtMs: placeholder ? undefined : updatedAtOf(id),
+                  updatedAtMs: placeholder ? undefined : seatUpdatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
                   placeholder,
@@ -2288,7 +2334,7 @@ export function activateWebHandoffs(
                 consumed.add(id);
                 listForRoom.push({
                   threadId: id,
-                  updatedAtMs: placeholder ? undefined : updatedAtOf(id),
+                  updatedAtMs: placeholder ? undefined : seatUpdatedAtOf(id),
                   historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                   chainOrder: idx,
                   placeholder,
@@ -2325,7 +2371,7 @@ export function activateWebHandoffs(
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: placeholder ? undefined : updatedAtOf(id),
+                updatedAtMs: placeholder ? undefined : seatUpdatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
                 placeholder,
@@ -2366,7 +2412,7 @@ export function activateWebHandoffs(
               placedConsumed.add(id);
               listForRoom.push({
                 threadId: id,
-                updatedAtMs: placeholder ? undefined : updatedAtOf(id),
+                updatedAtMs: placeholder ? undefined : seatUpdatedAtOf(id),
                 historyOrder: historyOrderFor(id, target.historyOrder, target.roomId),
                 chainOrder: idx,
                 placeholder,
@@ -2417,7 +2463,7 @@ export function activateWebHandoffs(
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: seatUpdatedAtOf(id),
                 historyOrder: parsed.maxHistoryOrder + 1,
                 chainOrder: idx,
               });
@@ -2468,7 +2514,7 @@ export function activateWebHandoffs(
               consumed.add(id);
               bucket.entries.push({
                 threadId: id,
-                updatedAtMs: updatedAtOf(id),
+                updatedAtMs: seatUpdatedAtOf(id),
                 historyOrder: parsed.maxHistoryOrder + 1,
                 chainOrder: idx,
               });
@@ -2492,7 +2538,7 @@ export function activateWebHandoffs(
             consumed.add(id);
             bucket.entries.push({
               threadId: id,
-              updatedAtMs: updatedAtOf(id),
+              updatedAtMs: seatUpdatedAtOf(id),
               historyOrder: parsed.maxHistoryOrder + 1,
               chainOrder: idx,
             });
